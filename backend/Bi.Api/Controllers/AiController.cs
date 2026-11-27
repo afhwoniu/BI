@@ -1,4 +1,3 @@
-using System.Data.Common;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -10,10 +9,7 @@ using Bi.Domain.Entities;
 using Bi.Infrastructure.Data;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
-using MySqlConnector;
-using Npgsql;
 
 namespace Bi.Api.Controllers;
 
@@ -502,28 +498,22 @@ public class AiController : ControllerBase
                 }
             }
 
-            // ★ 性能优化：多查询模式并行执行SQL
+            // ★ 性能优化：多查询模式并行执行SQL（只读安全校验由统一网关执行时强制进行）
             if (response.Queries != null && response.Queries.Count > 0)
             {
-                // 先进行安全检查，标记不安全的SQL
-                foreach (var query in response.Queries)
-                {
-                    if (string.IsNullOrEmpty(query.Sql)) continue;
-                    if (!IsSafeSelectSql(query.Sql))
-                    {
-                        query.Error = "SQL不安全，已拒绝执行";
-                    }
-                }
-
-                // 并行执行所有安全的SQL查询
-                var safeQueries = response.Queries.Where(q => !string.IsNullOrEmpty(q.Sql) && string.IsNullOrEmpty(q.Error)).ToList();
+                var safeQueries = response.Queries.Where(q => !string.IsNullOrEmpty(q.Sql)).ToList();
                 if (safeQueries.Count > 0)
                 {
                     var queryTasks = safeQueries.Select(async query =>
                     {
                         try
                         {
-                            query.Data = await ExecuteSqlAsync(datasource.Type, datasource.ConnString, query.Sql!);
+                            query.Data = await ExecuteSqlAsync(datasource.Type, datasource.ConnString, query.Sql!,
+                                datasource.Id, null, null, "AiChatQuery");
+                        }
+                        catch (BusinessSqlRejectException ex)
+                        {
+                            query.Error = ex.Message;
                         }
                         catch (Exception ex)
                         {
@@ -537,15 +527,15 @@ public class AiController : ControllerBase
             // 兼容旧版单SQL模式
             else if (!string.IsNullOrEmpty(response.Sql))
             {
-                if (!IsSafeSelectSql(response.Sql))
+                try
                 {
-                    response.Error = "生成的SQL不安全，已拒绝执行";
-                    response.Data = null;
+                    response.Data = await ExecuteSqlAsync(datasource.Type, datasource.ConnString, response.Sql,
+                        datasource.Id, null, null, "AiChatQuery");
                 }
-                else
+                catch (BusinessSqlRejectException ex)
                 {
-                    var data = await ExecuteSqlAsync(datasource.Type, datasource.ConnString, response.Sql);
-                    response.Data = data;
+                    response.Error = ex.Message;
+                    response.Data = null;
                 }
             }
 
@@ -1095,31 +1085,26 @@ public class AiController : ControllerBase
                         }
 
                         // 报表模式限制最多返回10000行，避免数据量过大导致前端卡死
+                        // 行数限制由统一网关按方言包装（同时修复SQL Server不支持LIMIT的问题）
                         var reportMaxRows = 10000;
-                        var limitedSql = sql.TrimEnd(';', ' ', '\n', '\r');
-                        if (limitedSql.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase))
-                        {
-                            limitedSql = $"SELECT * FROM ({limitedSql}) t LIMIT {reportMaxRows}";
-                        }
 
                         sheetData.Sql = sql;
 
-                        if (IsSafeSelectSql(limitedSql))
+                        try
                         {
-                            try
-                            {
-                                sheetData.Rows = await ExecuteSqlAsync(datasource.Type, datasource.ConnString, limitedSql);
-                                _logger.LogInformation("报表页签 '{Title}' 查询成功，{Count} 行数据（限制{Max}行）", sheetData.Title, sheetData.Rows.Count, reportMaxRows);
-                            }
-                            catch (Exception ex)
-                            {
-                                _logger.LogWarning(ex, "报表页签 '{Title}' SQL执行失败", sheetData.Title);
-                                sheetData.Rows = new List<Dictionary<string, object?>>();
-                            }
+                            sheetData.Rows = await ExecuteSqlAsync(datasource.Type, datasource.ConnString, sql,
+                                datasource.Id, null, reportMaxRows, "AiReport");
+                            _logger.LogInformation("报表页签 '{Title}' 查询成功，{Count} 行数据（限制{Max}行）", sheetData.Title, sheetData.Rows.Count, reportMaxRows);
                         }
-                        else
+                        catch (BusinessSqlRejectException ex)
                         {
-                            _logger.LogWarning("报表页签 '{Title}' SQL不安全，已拒绝执行", sheetData.Title);
+                            _logger.LogWarning("报表页签 '{Title}' SQL未通过安全校验: {Reason}", sheetData.Title, ex.Message);
+                            sheetData.Rows = new List<Dictionary<string, object?>>();
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger.LogWarning(ex, "报表页签 '{Title}' SQL执行失败", sheetData.Title);
+                            sheetData.Rows = new List<Dictionary<string, object?>>();
                         }
                     }
 
@@ -1132,7 +1117,7 @@ public class AiController : ControllerBase
                             summarySql = ReplaceDateParameters(summarySql, parsedStartDate.Value, parsedEndDate.Value);
                         }
 
-                        if (IsSafeSelectSql(summarySql))
+                        if (SqlSafetyValidator.Validate(summarySql).IsSafe)
                         {
                             try
                             {
@@ -3196,7 +3181,7 @@ public class AiController : ControllerBase
                     sql = ReplaceDateParameters(sql, DateTime.Parse(startDate), DateTime.Parse(endDate));
                 }
 
-                if (IsSafeSelectSql(sql))
+                if (SqlSafetyValidator.Validate(sql).IsSafe)
                 {
                     var rows = await ExecuteSqlAsync(datasource.Type, datasource.ConnString, sql);
                     var columns = new List<ReportColumnDef>();
@@ -6526,28 +6511,6 @@ LIMIT 20";
         }
 
         return sb.ToString();
-    }
-
-    /// <summary>
-    /// 验证SQL是否安全（仅允许SELECT）
-    /// </summary>
-    private static bool IsSafeSelectSql(string sql)
-    {
-        var normalized = sql.Trim().ToUpper();
-
-        // 必须以SELECT开头
-        if (!normalized.StartsWith("SELECT"))
-            return false;
-
-        // 禁止危险关键字
-        var dangerousKeywords = new[] { "INSERT", "UPDATE", "DELETE", "DROP", "TRUNCATE", "ALTER", "CREATE", "EXEC", "EXECUTE", "GRANT", "REVOKE" };
-        foreach (var keyword in dangerousKeywords)
-        {
-            if (Regex.IsMatch(normalized, $@"\b{keyword}\b"))
-                return false;
-        }
-
-        return true;
     }
 
     #endregion
