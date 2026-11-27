@@ -5,6 +5,7 @@ using System.Text.RegularExpressions;
 using Bi.Api.Models;
 using Bi.Api.Services;
 using Bi.Application.Services;
+using Bi.Application.Sql;
 using Bi.Domain.Entities;
 using Bi.Infrastructure.Data;
 using Microsoft.AspNetCore.Authorization;
@@ -32,6 +33,7 @@ public class AiController : ControllerBase
     private readonly IConfigService _configService;
     private readonly IAsrService _asrService;
     private readonly PptGeneratorService _pptGenerator;
+    private readonly IBusinessSqlGateway _sqlGateway;
     private readonly ILogger<AiController> _logger;
 
     public AiController(
@@ -43,6 +45,7 @@ public class AiController : ControllerBase
         IConfigService configService,
         IAsrService asrService,
         PptGeneratorService pptGenerator,
+        IBusinessSqlGateway sqlGateway,
         ILogger<AiController> logger)
     {
         _db = db;
@@ -53,6 +56,7 @@ public class AiController : ControllerBase
         _configService = configService;
         _asrService = asrService;
         _pptGenerator = pptGenerator;
+        _sqlGateway = sqlGateway;
         _logger = logger;
     }
     
@@ -6708,31 +6712,25 @@ LIMIT 20";
     #region SQL执行
 
     /// <summary>
-    /// 执行SQL查询
+    /// 执行SQL查询（经由统一业务SQL网关：安全校验/行数上限/超时/审计）
+    /// 保留旧签名以覆盖既有调用点；datasourceId/userId/maxRows/purpose 用于审计与限行。
     /// </summary>
-    private static async Task<List<Dictionary<string, object?>>> ExecuteSqlAsync(string dbType, string connString, string sql)
+    private async Task<List<Dictionary<string, object?>>> ExecuteSqlAsync(
+        string dbType, string connString, string sql,
+        long datasourceId = 0, long? userId = null, int? maxRows = null, string purpose = "AiQuery")
     {
-        using var conn = CreateConnection(dbType, connString);
-        await conn.OpenAsync();
-
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = sql;
-        cmd.CommandTimeout = 30;
-
-        using var reader = await cmd.ExecuteReaderAsync();
-        var result = new List<Dictionary<string, object?>>();
-
-        while (await reader.ReadAsync())
+        var request = new BusinessQueryRequest
         {
-            var row = new Dictionary<string, object?>();
-            for (int i = 0; i < reader.FieldCount; i++)
-            {
-                row[reader.GetName(i)] = reader.IsDBNull(i) ? null : reader.GetValue(i);
-            }
-            result.Add(row);
-        }
-
-        return result;
+            Sql = sql,
+            MaxRows = maxRows,
+            DatasourceType = dbType,
+            ConnString = connString,
+            DatasourceId = datasourceId,
+            Purpose = purpose,
+            UserId = userId ?? CurrentUser.Id(HttpContext)
+        };
+        var result = await _sqlGateway.ExecuteAsync(request, HttpContext.RequestAborted);
+        return result.Rows;
     }
 
     private static DbConnection CreateConnection(string type, string connString)
