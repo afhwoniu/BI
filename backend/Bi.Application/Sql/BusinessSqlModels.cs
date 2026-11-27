@@ -79,6 +79,9 @@ public sealed class BusinessQueryResult
 {
     public List<string> Columns { get; set; } = new();
 
+    /// <summary>各列的数据库类型名（与 Columns 一一对应）</summary>
+    public List<string> ColumnTypes { get; set; } = new();
+
     public List<Dictionary<string, object?>> Rows { get; set; } = new();
 
     public int RowCount => Rows.Count;

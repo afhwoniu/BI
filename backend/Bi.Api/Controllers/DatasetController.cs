@@ -1,14 +1,10 @@
 using Bi.Api.Models;
+using Bi.Application.Sql;
 using Bi.Domain.Entities;
 using Bi.Infrastructure.Data;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
-using System.Data.Common;
-using System.Text.RegularExpressions;
-using Npgsql;
-using Microsoft.Data.SqlClient;
-using MySqlConnector;
 
 namespace Bi.Api.Controllers;
 
@@ -21,10 +17,12 @@ namespace Bi.Api.Controllers;
 public partial class DatasetController : ControllerBase
 {
     private readonly BiDbContext _db;
+    private readonly IBusinessSqlGateway _sqlGateway;
 
-    public DatasetController(BiDbContext db)
+    public DatasetController(BiDbContext db, IBusinessSqlGateway sqlGateway)
     {
         _db = db;
+        _sqlGateway = sqlGateway;
     }
 
     /// <summary>
@@ -89,9 +87,10 @@ public partial class DatasetController : ControllerBase
     [HttpPost]
     public async Task<ActionResult<ApiResponse<long>>> Create([FromBody] DatasetCreateDto dto)
     {
-        // SQL安全校验
-        if (!IsSafeSelectSql(dto.SqlText))
-            return Ok(ApiResponse<long>.Fail("SQL语句仅允许SELECT查询"));
+        // SQL安全校验（统一网关校验器）
+        var validation = SqlSafetyValidator.Validate(dto.SqlText);
+        if (!validation.IsSafe)
+            return Ok(ApiResponse<long>.Fail($"SQL语句仅允许SELECT查询（{validation.Reason}）"));
 
         var entity = new Dataset
         {
@@ -134,8 +133,9 @@ public partial class DatasetController : ControllerBase
     [HttpPut("{id}")]
     public async Task<ActionResult<ApiResponse<bool>>> Update(long id, [FromBody] DatasetUpdateDto dto)
     {
-        if (!IsSafeSelectSql(dto.SqlText))
-            return Ok(ApiResponse<bool>.Fail("SQL语句仅允许SELECT查询"));
+        var validation = SqlSafetyValidator.Validate(dto.SqlText);
+        if (!validation.IsSafe)
+            return Ok(ApiResponse<bool>.Fail($"SQL语句仅允许SELECT查询（{validation.Reason}）"));
 
         var entity = await _db.Datasets.Include(d => d.Fields).FirstOrDefaultAsync(d => d.Id == id);
         if (entity == null)
@@ -198,8 +198,9 @@ public partial class DatasetController : ControllerBase
     [HttpPost("preview")]
     public async Task<ActionResult<ApiResponse<DatasetPreviewResult>>> Preview([FromBody] DatasetPreviewDto dto)
     {
-        if (!IsSafeSelectSql(dto.SqlText))
-            return Ok(ApiResponse<DatasetPreviewResult>.Fail("SQL语句仅允许SELECT查询"));
+        var validation = SqlSafetyValidator.Validate(dto.SqlText);
+        if (!validation.IsSafe)
+            return Ok(ApiResponse<DatasetPreviewResult>.Fail($"SQL语句仅允许SELECT查询（{validation.Reason}）"));
 
         var datasource = await _db.Datasources.FindAsync(dto.DatasourceId);
         if (datasource == null)
@@ -207,97 +208,43 @@ public partial class DatasetController : ControllerBase
 
         try
         {
-            using var conn = CreateConnection(datasource.Type, datasource.ConnString);
-            await conn.OpenAsync();
-
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = WrapSqlWithLimit(dto.SqlText, datasource.Type, dto.MaxRows);
-            cmd.CommandTimeout = 30;
-
-            using var reader = await cmd.ExecuteReaderAsync();
-            var result = new DatasetPreviewResult();
-
-            // 读取列信息
-            for (int i = 0; i < reader.FieldCount; i++)
+            // 行数上限钳制 1..10000
+            var maxRows = Math.Clamp(dto.MaxRows <= 0 ? 100 : dto.MaxRows, 1, 10000);
+            var request = new BusinessQueryRequest
             {
-                result.Columns.Add(new ColumnInfo
+                Sql = dto.SqlText,
+                MaxRows = maxRows,
+                RowLimitMode = BusinessRowLimitMode.Append,
+                TimeoutSeconds = 30,
+                DatasourceType = datasource.Type,
+                ConnString = datasource.ConnString,
+                DatasourceId = datasource.Id,
+                Purpose = "DatasetPreview",
+                UserId = CurrentUser.Id(HttpContext)
+            };
+            var result = await _sqlGateway.ExecuteAsync(request);
+
+            var preview = new DatasetPreviewResult();
+            for (int i = 0; i < result.Columns.Count; i++)
+            {
+                preview.Columns.Add(new ColumnInfo
                 {
-                    Name = reader.GetName(i),
-                    DataType = reader.GetDataTypeName(i)
+                    Name = result.Columns[i],
+                    DataType = i < result.ColumnTypes.Count ? result.ColumnTypes[i] : ""
                 });
             }
+            preview.Rows = result.Rows;
+            preview.TotalRows = result.Rows.Count;
 
-            // 读取数据行
-            while (await reader.ReadAsync())
-            {
-                var row = new Dictionary<string, object?>();
-                for (int i = 0; i < reader.FieldCount; i++)
-                {
-                    var value = reader.IsDBNull(i) ? null : reader.GetValue(i);
-                    row[reader.GetName(i)] = value;
-                }
-                result.Rows.Add(row);
-            }
-            result.TotalRows = result.Rows.Count;
-
-            return Ok(ApiResponse<DatasetPreviewResult>.Success(result));
+            return Ok(ApiResponse<DatasetPreviewResult>.Success(preview));
+        }
+        catch (BusinessSqlRejectException ex)
+        {
+            return Ok(ApiResponse<DatasetPreviewResult>.Fail(ex.Message));
         }
         catch (Exception ex)
         {
             return Ok(ApiResponse<DatasetPreviewResult>.Fail($"执行失败: {ex.Message}"));
         }
-    }
-
-    /// <summary>
-    /// SQL安全校验：仅允许SELECT
-    /// </summary>
-    private static bool IsSafeSelectSql(string sql)
-    {
-        if (string.IsNullOrWhiteSpace(sql)) return false;
-        var normalized = sql.Trim().ToUpperInvariant();
-        // 禁止危险关键字
-        var forbidden = new[] { "INSERT ", "UPDATE ", "DELETE ", "DROP ", "TRUNCATE ", "ALTER ", "CREATE ", "EXEC ", "EXECUTE ", "GRANT ", "REVOKE " };
-        foreach (var kw in forbidden)
-        {
-            if (normalized.Contains(kw)) return false;
-        }
-        // 必须以SELECT开头
-        return normalized.StartsWith("SELECT ");
-    }
-
-    /// <summary>
-    /// 包装SQL限制返回行数
-    /// </summary>
-    private static string WrapSqlWithLimit(string sql, string dbType, int maxRows)
-    {
-        var trimmed = sql.Trim().TrimEnd(';');
-        return dbType.ToLower() switch
-        {
-            "postgres" or "postgresql" or "mysql" or "doris" => $"{trimmed} LIMIT {maxRows}",
-            "sqlserver" or "mssql" => $"SELECT TOP {maxRows} * FROM ({trimmed}) AS __subquery",
-            _ => trimmed
-        };
-    }
-
-    private static DbConnection CreateConnection(string type, string connString)
-    {
-        return type.ToLower() switch
-        {
-            "postgres" or "postgresql" => new NpgsqlConnection(connString),
-            "sqlserver" or "mssql" => new SqlConnection(connString),
-            "mysql" => new MySqlConnection(EnsureMySqlConnStringParams(connString)),
-            "doris" => new MySqlConnection(EnsureMySqlConnStringParams(connString)),
-            _ => throw new ArgumentException($"不支持的数据源类型: {type}")
-        };
-    }
-
-    /// <summary>
-    /// 确保MySQL连接字符串包含必要的参数，避免COM_RESET_CONNECTION错误
-    /// </summary>
-    private static string EnsureMySqlConnStringParams(string connString)
-    {
-        if (connString.Contains("ConnectionReset", StringComparison.OrdinalIgnoreCase))
-            return connString;
-        return connString.TrimEnd(';') + ";ConnectionReset=false;AllowUserVariables=true;CharSet=utf8mb4";
     }
 }

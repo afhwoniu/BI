@@ -1,12 +1,9 @@
-using System.Data.Common;
 using System.Text.Json;
+using Bi.Application.Sql;
 using Bi.Domain.Entities;
 using Bi.Infrastructure.Data;
-using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
-using MySqlConnector;
-using Npgsql;
 
 namespace Bi.Application.Services;
 
@@ -43,12 +40,14 @@ public class AlertEngineService : IAlertEngineService
 {
     private readonly BiDbContext _db;
     private readonly IConfigService _configService;
+    private readonly IBusinessSqlGateway _sqlGateway;
     private readonly ILogger<AlertEngineService> _logger;
 
-    public AlertEngineService(BiDbContext db, IConfigService configService, ILogger<AlertEngineService> logger)
+    public AlertEngineService(BiDbContext db, IConfigService configService, IBusinessSqlGateway sqlGateway, ILogger<AlertEngineService> logger)
     {
         _db = db;
         _configService = configService;
+        _sqlGateway = sqlGateway;
         _logger = logger;
     }
 
@@ -189,12 +188,22 @@ public class AlertEngineService : IAlertEngineService
                     return new AlertMeasureResult { Success = false, Message = "未关联数据源，无法执行 calcSql" };
                 }
 
-                if (!ValidateReadOnlySql(rule.CalcSql, out var sqlMessage))
+                // 统一网关安全校验（只读单语句）
+                var validation = SqlSafetyValidator.Validate(rule.CalcSql);
+                if (!validation.IsSafe)
                 {
-                    return new AlertMeasureResult { Success = false, Message = sqlMessage };
+                    return new AlertMeasureResult { Success = false, Message = validation.Reason };
                 }
 
-                currentValue = await ExecuteScalarAsync(datasource.Type, datasource.ConnString, rule.CalcSql, ct);
+                currentValue = ToDecimal(await _sqlGateway.ExecuteScalarAsync(new BusinessQueryRequest
+                {
+                    Sql = rule.CalcSql,
+                    DatasourceType = datasource.Type,
+                    ConnString = datasource.ConnString,
+                    DatasourceId = datasource.Id,
+                    Purpose = "AlertRule",
+                    UserId = rule.OwnerUserId
+                }, ct));
                 evidence["source"] = "calc_sql";
             }
             else if (rule.ChartId.HasValue)
@@ -495,38 +504,28 @@ public class AlertEngineService : IAlertEngineService
         if (string.IsNullOrWhiteSpace(aggType) || aggType == "none")
             aggType = "sum";
 
-        var sql = $"SELECT {aggType.ToUpper()}({metricField}) AS metric_value FROM ({baseSql}) t";
-        return await ExecuteScalarAsync(datasource.Type, datasource.ConnString, sql, ct);
-    }
-
-    private async Task<decimal?> ExecuteScalarAsync(string dbType, string connString, string sql, CancellationToken ct)
-    {
-        using var conn = CreateConnection(dbType, connString);
-        await conn.OpenAsync(ct);
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = sql;
-        cmd.CommandTimeout = 60;
-        var value = await cmd.ExecuteScalarAsync(ct);
-        return ToDecimal(value);
-    }
-
-    private static DbConnection CreateConnection(string type, string connString)
-    {
-        return type.ToLower() switch
+        // 字段与聚合函数走白名单校验（整条SQL随后仍会经网关再次校验）
+        if (!SqlIdentifier.IsValidName(metricField))
         {
-            "postgres" or "postgresql" => new NpgsqlConnection(connString),
-            "sqlserver" or "mssql" => new SqlConnection(connString),
-            "mysql" => new MySqlConnection(EnsureMySqlConnStringParams(connString)),
-            _ => throw new ArgumentException($"不支持的数据源类型: {type}")
-        };
-    }
+            _logger.LogWarning("预警图表度量字段不合法，已跳过: chartId={ChartId}, field={Field}", chart.Id, metricField);
+            return null;
+        }
+        if (!SqlIdentifier.TryNormalizeAggregate(aggType, out var agg))
+        {
+            _logger.LogWarning("预警图表聚合函数不在白名单，已按SUM处理: chartId={ChartId}, agg={Agg}", chart.Id, aggType);
+            agg = "SUM";
+        }
 
-    private static string EnsureMySqlConnStringParams(string connString)
-    {
-        if (connString.Contains("ConnectionReset", StringComparison.OrdinalIgnoreCase))
-            return connString;
-
-        return connString.TrimEnd(';') + ";ConnectionReset=false;AllowUserVariables=true;CharSet=utf8mb4";
+        var sql = $"SELECT {agg}({metricField}) AS metric_value FROM ({baseSql}) t";
+        return ToDecimal(await _sqlGateway.ExecuteScalarAsync(new BusinessQueryRequest
+        {
+            Sql = sql,
+            DatasourceType = datasource.Type,
+            ConnString = datasource.ConnString,
+            DatasourceId = datasource.Id,
+            ChartId = chart.Id,
+            Purpose = "AlertRuleChart"
+        }, ct));
     }
 
     private static decimal? ToDecimal(object? value)
@@ -553,28 +552,6 @@ public class AlertEngineService : IAlertEngineService
             "!=" or "<>" => value != target,
             _ => value >= target
         };
-    }
-
-    private static bool ValidateReadOnlySql(string sql, out string message)
-    {
-        var trimmed = sql.TrimStart();
-        if (!trimmed.StartsWith("SELECT", StringComparison.OrdinalIgnoreCase)
-            && !trimmed.StartsWith("WITH", StringComparison.OrdinalIgnoreCase))
-        {
-            message = "仅允许执行 SELECT/WITH 查询";
-            return false;
-        }
-
-        var forbidden = new[] { "INSERT ", "UPDATE ", "DELETE ", "DROP ", "ALTER ", "TRUNCATE ", "CREATE " };
-        var upper = trimmed.ToUpperInvariant();
-        if (forbidden.Any(f => upper.Contains(f)))
-        {
-            message = "检测到非查询语句，已拒绝执行";
-            return false;
-        }
-
-        message = "ok";
-        return true;
     }
 
     private static JsonDocument ParseJsonObject(string? json)

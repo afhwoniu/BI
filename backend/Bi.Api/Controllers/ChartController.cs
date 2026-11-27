@@ -1,15 +1,12 @@
 using Bi.Api.Models;
 using Bi.Application.Services;
+using Bi.Application.Sql;
 using Bi.Domain.Entities;
 using Bi.Infrastructure.Data;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
-using System.Data.Common;
 using System.Text.Json;
-using Npgsql;
-using Microsoft.Data.SqlClient;
-using MySqlConnector;
 
 namespace Bi.Api.Controllers;
 
@@ -23,11 +20,15 @@ public class ChartController : ControllerBase
 {
     private readonly BiDbContext _db;
     private readonly IChartCacheService _cacheService;
+    private readonly IBusinessSqlGateway _sqlGateway;
+    private readonly ILogger<ChartController> _logger;
 
-    public ChartController(BiDbContext db, IChartCacheService cacheService)
+    public ChartController(BiDbContext db, IChartCacheService cacheService, IBusinessSqlGateway sqlGateway, ILogger<ChartController> logger)
     {
         _db = db;
         _cacheService = cacheService;
+        _sqlGateway = sqlGateway;
+        _logger = logger;
     }
 
     /// <summary>
@@ -171,6 +172,7 @@ public class ChartController : ControllerBase
         // 检查是否跳过缓存
         var skipCache = dto?.SkipCache ?? false;
         var filterJson = dto?.Filters != null ? JsonSerializer.Serialize(dto.Filters) : null;
+        var userId = CurrentUser.Id(HttpContext);
 
         try
         {
@@ -178,6 +180,7 @@ public class ChartController : ControllerBase
             var config = JsonSerializer.Deserialize<ChartConfig>(chart.ConfigJson, jsonOptions) ?? new ChartConfig();
             var ds = chart.Dataset;
             var datasource = ds.Datasource;
+            var allowedFields = BuildAllowedFields(ds.Fields);
 
             // 尝试从缓存获取（命中后也要组装 categories/series，否则前端无法渲染柱状图/折线图）
             if (!skipCache)
@@ -193,43 +196,51 @@ public class ChartController : ControllerBase
 
                     if (config.Compare != null && !string.IsNullOrEmpty(config.Compare.DateField))
                     {
-                        await CalculateCompareData(cachedResult, config, ds.SqlText, datasource, dto?.Filters);
+                        await CalculateCompareData(cachedResult, config, ds.SqlText, datasource, dto?.Filters, allowedFields, userId);
                     }
 
                     return Ok(ApiResponse<ChartQueryResult>.Success(cachedResult, "来自缓存"));
                 }
             }
 
-            // 构建聚合SQL
-            var sql = BuildAggregationSql(ds.SqlText, config, ds.Fields.ToList(), datasource.Type, dto?.Filters);
-
-            using var conn = CreateConnection(datasource.Type, datasource.ConnString);
-            await conn.OpenAsync();
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = sql;
-            cmd.CommandTimeout = 60;
-
-            using var reader = await cmd.ExecuteReaderAsync();
-            var result = new ChartQueryResult();
-            var rawData = new List<Dictionary<string, object?>>();
-
-            while (await reader.ReadAsync())
+            // 构建聚合SQL（字段白名单 + 筛选参数化，经由统一网关执行）
+            var spec = new ChartSqlSpec
             {
-                var row = new Dictionary<string, object?>();
-                for (int i = 0; i < reader.FieldCount; i++)
-                {
-                    row[reader.GetName(i)] = reader.IsDBNull(i) ? null : reader.GetValue(i);
-                }
-                rawData.Add(row);
-            }
+                BaseSql = ds.SqlText,
+                DbType = datasource.Type,
+                Dimensions = config.Dimensions?.Select(d => d.Field).ToList() ?? new List<string>(),
+                Measures = config.Measures?.Select(m => new ChartMeasureSpec { Field = m.Field, Agg = m.AggType ?? "sum" }).ToList() ?? new List<ChartMeasureSpec>(),
+                PreFilters = config.PreFilters?.Where(p => p.Enabled)
+                    .Select(p => new ChartFilterSpec { Field = p.Field, Operator = p.Operator, Value = p.Value }).ToList()
+                    ?? new List<ChartFilterSpec>(),
+                Filters = dto?.Filters?
+                    .Select(f => new ChartFilterSpec { Field = f.Field, Operator = f.Operator, Value = f.Value }).ToList()
+                    ?? new List<ChartFilterSpec>(),
+                AllowedFields = allowedFields
+            };
+            var built = ChartSqlBuilder.Build(spec, msg => _logger.LogWarning("图表 {ChartId} 查询条件已跳过: {Reason}", id, msg));
 
-            result.RawData = rawData;
+            var queryRequest = new BusinessQueryRequest
+            {
+                Sql = built.Sql,
+                Parameters = built.Parameters,
+                MaxRows = 5000,
+                DatasourceType = datasource.Type,
+                ConnString = datasource.ConnString,
+                DatasourceId = datasource.Id,
+                ChartId = id,
+                Purpose = "ChartQuery",
+                UserId = userId
+            };
+            var queryResult = await _sqlGateway.ExecuteAsync(queryRequest);
+
+            var result = new ChartQueryResult { RawData = queryResult.Rows };
             FillSeriesFromRawData(result, config);
 
             // 同环比计算
             if (config.Compare != null && !string.IsNullOrEmpty(config.Compare.DateField))
             {
-                await CalculateCompareData(result, config, ds.SqlText, datasource, dto?.Filters);
+                await CalculateCompareData(result, config, ds.SqlText, datasource, dto?.Filters, allowedFields, userId);
             }
 
             // 缓存结果（转换为可序列化格式）
@@ -237,6 +248,10 @@ public class ChartController : ControllerBase
             await _cacheService.SetAsync(id, filterJson, cacheData);
 
             return Ok(ApiResponse<ChartQueryResult>.Success(result));
+        }
+        catch (BusinessSqlRejectException ex)
+        {
+            return Ok(ApiResponse<ChartQueryResult>.Fail(ex.Message));
         }
         catch (Exception ex)
         {
@@ -306,196 +321,23 @@ public class ChartController : ControllerBase
     }
 
     /// <summary>
-    /// 构建聚合SQL - 使用新的维度/度量配置格式
+    /// 构建数据集字段白名单（字段名 + 别名）
     /// </summary>
-    private static string BuildAggregationSql(string baseSql, ChartConfig config, List<DatasetField> fields, string dbType, List<FilterCondition>? filters)
+    private static HashSet<string>? BuildAllowedFields(IEnumerable<DatasetField> fields)
     {
-        var dims = config.Dimensions ?? new List<DimensionConfig>();
-        var measures = config.Measures ?? new List<MeasureConfig>();
-
-        if (dims.Count == 0 && measures.Count == 0)
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var f in fields)
         {
-            // 无配置则返回原SQL限制行数
-            return $"SELECT * FROM ({baseSql.Trim().TrimEnd(';')}) AS t LIMIT 1000";
+            if (!string.IsNullOrWhiteSpace(f.FieldName)) set.Add(f.FieldName);
+            if (!string.IsNullOrWhiteSpace(f.FieldAlias)) set.Add(f.FieldAlias);
         }
-
-        var selectParts = new List<string>();
-        var groupParts = new List<string>();
-
-        // 维度字段
-        foreach (var dim in dims)
-        {
-            selectParts.Add(dim.Field);
-            groupParts.Add(dim.Field);
-        }
-
-        // 度量字段 - 使用配置中的聚合类型
-        foreach (var m in measures)
-        {
-            var agg = m.AggType ?? "sum";
-            if (string.IsNullOrEmpty(agg) || agg == "none") agg = "sum";
-            selectParts.Add($"{agg.ToUpper()}({m.Field}) AS {m.Field}");
-        }
-
-        var sql = $"SELECT {string.Join(", ", selectParts)} FROM ({baseSql.Trim().TrimEnd(';')}) AS t";
-
-        // 收集所有筛选条件
-        var whereParts = new List<string>();
-
-        // 1. 预筛选条件（图表内置）
-        if (config.PreFilters != null)
-        {
-            foreach (var pf in config.PreFilters.Where(p => p.Enabled))
-            {
-                var condition = BuildFilterCondition(pf.Field, pf.Operator, pf.Value);
-                if (!string.IsNullOrEmpty(condition))
-                    whereParts.Add(condition);
-            }
-        }
-
-        // 2. 外部传入筛选条件
-        if (filters != null)
-        {
-            foreach (var f in filters)
-            {
-                var condition = BuildFilterCondition(f.Field, f.Operator, f.Value);
-                if (!string.IsNullOrEmpty(condition))
-                    whereParts.Add(condition);
-            }
-        }
-
-        if (whereParts.Count > 0)
-        {
-            sql += $" WHERE {string.Join(" AND ", whereParts)}";
-        }
-
-        if (groupParts.Count > 0)
-        {
-            sql += $" GROUP BY {string.Join(", ", groupParts)}";
-        }
-
-        return sql;
-    }
-
-    /// <summary>
-    /// 构建单个筛选条件SQL片段
-    /// </summary>
-    private static string BuildFilterCondition(string field, string op, object? value)
-    {
-        if (string.IsNullOrEmpty(field)) return "";
-
-        var sqlOp = op.ToLower() switch
-        {
-            "=" => "=",
-            "!=" or "<>" => "<>",
-            ">" => ">",
-            "<" => "<",
-            ">=" => ">=",
-            "<=" => "<=",
-            "like" => "LIKE",
-            "in" => "IN",
-            "between" => "BETWEEN",
-            "notnull" => "IS NOT NULL",
-            "isnull" => "IS NULL",
-            _ => "="
-        };
-
-        // 特殊处理无值操作符
-        if (sqlOp == "IS NOT NULL" || sqlOp == "IS NULL")
-        {
-            return $"{field} {sqlOp}";
-        }
-
-        // IN操作符处理
-        if (sqlOp == "IN")
-        {
-            if (value is System.Text.Json.JsonElement je && je.ValueKind == System.Text.Json.JsonValueKind.Array)
-            {
-                var vals = new List<string>();
-                foreach (var item in je.EnumerateArray())
-                {
-                    vals.Add(item.ValueKind == System.Text.Json.JsonValueKind.String
-                        ? $"'{item.GetString()?.Replace("'", "''")}'"
-                        : item.ToString());
-                }
-                return $"{field} IN ({string.Join(", ", vals)})";
-            }
-            else if (value is IEnumerable<object> list)
-            {
-                var vals = list.Select(v => v is string s ? $"'{s.Replace("'", "''")}'" : v.ToString()).ToList();
-                return $"{field} IN ({string.Join(", ", vals)})";
-            }
-        }
-
-        // BETWEEN操作符处理
-        if (sqlOp == "BETWEEN")
-        {
-            if (value is System.Text.Json.JsonElement je && je.ValueKind == System.Text.Json.JsonValueKind.Array)
-            {
-                var arr = je.EnumerateArray().ToList();
-                if (arr.Count >= 2)
-                {
-                    var v1 = arr[0].ValueKind == System.Text.Json.JsonValueKind.String
-                        ? $"'{arr[0].GetString()?.Replace("'", "''")}'"
-                        : arr[0].ToString();
-                    var v2 = arr[1].ValueKind == System.Text.Json.JsonValueKind.String
-                        ? $"'{arr[1].GetString()?.Replace("'", "''")}'"
-                        : arr[1].ToString();
-                    return $"{field} BETWEEN {v1} AND {v2}";
-                }
-            }
-        }
-
-        // 普通值处理
-        string sqlVal;
-        if (value is System.Text.Json.JsonElement jsonEl)
-        {
-            sqlVal = jsonEl.ValueKind == System.Text.Json.JsonValueKind.String
-                ? $"'{jsonEl.GetString()?.Replace("'", "''")}'"
-                : jsonEl.ToString();
-        }
-        else if (value is string str)
-        {
-            sqlVal = sqlOp == "LIKE" ? $"'%{str.Replace("'", "''")}%'" : $"'{str.Replace("'", "''")}'";
-        }
-        else
-        {
-            sqlVal = value?.ToString() ?? "NULL";
-        }
-
-        return $"{field} {sqlOp} {sqlVal}";
-    }
-
-    private static DbConnection CreateConnection(string type, string connString)
-    {
-        return type.ToLower() switch
-        {
-            "postgres" or "postgresql" => new NpgsqlConnection(connString),
-            "sqlserver" or "mssql" => new SqlConnection(connString),
-            "mysql" => new MySqlConnection(EnsureMySqlConnStringParams(connString)),
-            "doris" => new MySqlConnection(EnsureMySqlConnStringParams(connString)),
-            _ => throw new ArgumentException($"不支持的数据源类型: {type}")
-        };
-    }
-
-    /// <summary>
-    /// 确保MySQL连接字符串包含必要的参数，避免COM_RESET_CONNECTION错误
-    /// </summary>
-    private static string EnsureMySqlConnStringParams(string connString)
-    {
-        // 如果已包含ConnectionReset参数，直接返回
-        if (connString.Contains("ConnectionReset", StringComparison.OrdinalIgnoreCase))
-            return connString;
-
-        // 添加必要的参数
-        var additionalParams = "ConnectionReset=false;AllowUserVariables=true;CharSet=utf8mb4";
-        return connString.TrimEnd(';') + ";" + additionalParams;
+        return set;
     }
 
     /// <summary>
     /// 计算同环比数据
     /// </summary>
-    private async Task CalculateCompareData(ChartQueryResult result, ChartConfig config, string baseSql, Datasource datasource, List<FilterCondition>? filters)
+    private async Task CalculateCompareData(ChartQueryResult result, ChartConfig config, string baseSql, Datasource datasource, List<FilterCondition>? filters, HashSet<string>? allowedFields, long? userId)
     {
         if (config.Compare == null || string.IsNullOrEmpty(config.Compare.DateField))
             return;
@@ -533,7 +375,7 @@ public class ChartController : ControllerBase
             yoyFilters.Add(new FilterCondition { Field = dateField, Operator = ">=", Value = yoyMinDate.ToString("yyyy-MM-dd") });
             yoyFilters.Add(new FilterCondition { Field = dateField, Operator = "<=", Value = yoyMaxDate.ToString("yyyy-MM-dd") });
 
-            var yoyData = await ExecuteCompareQuery(baseSql, config, datasource, yoyFilters);
+            var yoyData = await ExecuteCompareQuery(baseSql, config, datasource, yoyFilters, allowedFields, userId);
             if (yoyData.Count > 0 && config.Measures != null)
             {
                 result.YoySeries = new List<SeriesData>();
@@ -558,7 +400,7 @@ public class ChartController : ControllerBase
             momFilters.Add(new FilterCondition { Field = dateField, Operator = ">=", Value = momMinDate.ToString("yyyy-MM-dd") });
             momFilters.Add(new FilterCondition { Field = dateField, Operator = "<=", Value = momMaxDate.ToString("yyyy-MM-dd") });
 
-            var momData = await ExecuteCompareQuery(baseSql, config, datasource, momFilters);
+            var momData = await ExecuteCompareQuery(baseSql, config, datasource, momFilters, allowedFields, userId);
             if (momData.Count > 0 && config.Measures != null)
             {
                 result.MomSeries = new List<SeriesData>();
@@ -575,32 +417,35 @@ public class ChartController : ControllerBase
     }
 
     /// <summary>
-    /// 执行对比期查询
+    /// 执行对比期查询（经由统一SQL网关，维度/度量白名单 + 筛选参数化）
     /// </summary>
-    private async Task<List<Dictionary<string, object?>>> ExecuteCompareQuery(string baseSql, ChartConfig config, Datasource datasource, List<FilterCondition> filters)
+    private async Task<List<Dictionary<string, object?>>> ExecuteCompareQuery(
+        string baseSql, ChartConfig config, Datasource datasource, List<FilterCondition> filters,
+        HashSet<string>? allowedFields, long? userId)
     {
-        var sql = BuildAggregationSql(baseSql, config, new List<DatasetField>(), datasource.Type, filters);
-
-        using var conn = CreateConnection(datasource.Type, datasource.ConnString);
-        await conn.OpenAsync();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = sql;
-        cmd.CommandTimeout = 60;
-
-        using var reader = await cmd.ExecuteReaderAsync();
-        var data = new List<Dictionary<string, object?>>();
-
-        while (await reader.ReadAsync())
+        var spec = new ChartSqlSpec
         {
-            var row = new Dictionary<string, object?>();
-            for (int i = 0; i < reader.FieldCount; i++)
-            {
-                row[reader.GetName(i)] = reader.IsDBNull(i) ? null : reader.GetValue(i);
-            }
-            data.Add(row);
-        }
+            BaseSql = baseSql,
+            DbType = datasource.Type,
+            Dimensions = config.Dimensions?.Select(d => d.Field).ToList() ?? new List<string>(),
+            Measures = config.Measures?.Select(m => new ChartMeasureSpec { Field = m.Field, Agg = m.AggType ?? "sum" }).ToList() ?? new List<ChartMeasureSpec>(),
+            Filters = filters.Select(f => new ChartFilterSpec { Field = f.Field, Operator = f.Operator, Value = f.Value }).ToList(),
+            AllowedFields = allowedFields
+        };
+        var built = ChartSqlBuilder.Build(spec, msg => _logger.LogWarning("同环比对比查询条件已跳过: {Reason}", msg));
 
-        return data;
+        var result = await _sqlGateway.ExecuteAsync(new BusinessQueryRequest
+        {
+            Sql = built.Sql,
+            Parameters = built.Parameters,
+            MaxRows = 5000,
+            DatasourceType = datasource.Type,
+            ConnString = datasource.ConnString,
+            DatasourceId = datasource.Id,
+            Purpose = "ChartCompare",
+            UserId = userId
+        });
+        return result.Rows;
     }
 }
 

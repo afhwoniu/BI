@@ -1,12 +1,9 @@
-using System.Data.Common;
 using System.Text;
+using Bi.Application.Sql;
 using Bi.Infrastructure.Data;
-using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
-using MySqlConnector;
-using Npgsql;
 
 namespace Bi.Application.Services;
 
@@ -50,7 +47,7 @@ public class SchemaService : ISchemaService
         if (datasource == null)
             throw new ArgumentException($"数据源不存在: {datasourceId}");
 
-        using var conn = CreateConnection(datasource.Type, datasource.ConnString);
+        using var conn = BusinessDbConnectionFactory.Create(datasource.Type, datasource.ConnString);
         await conn.OpenAsync();
 
         var tables = new List<TableInfo>();
@@ -80,10 +77,20 @@ public class SchemaService : ISchemaService
     }
 
     /// <summary>
-    /// 获取指定表的字段信息（带缓存）
+    /// 获取指定表的字段信息（带缓存）。
+    /// 表名经字符集校验后以参数方式传入元数据查询，杜绝SQL注入；
+    /// 不合法的表名按"表不存在"处理（返回空列表），与旧行为一致。
     /// </summary>
     public async Task<List<ColumnInfo>> GetColumnsAsync(long datasourceId, string tableName)
     {
+        // 表名只能包含中英文/数字/下划线；含其它字符的一律视为无效表名
+        if (!SqlIdentifier.IsValidName(tableName))
+        {
+            _logger.LogWarning("表名不合法，已按空表处理: datasourceId={DatasourceId}, tableName={TableName}",
+                datasourceId, tableName.Length > 50 ? tableName[..50] + "..." : tableName);
+            return new List<ColumnInfo>();
+        }
+
         // ★ 缓存Key
         var cacheKey = $"schema_columns_{datasourceId}_{tableName}";
 
@@ -98,15 +105,19 @@ public class SchemaService : ISchemaService
         if (datasource == null)
             throw new ArgumentException($"数据源不存在: {datasourceId}");
 
-        using var conn = CreateConnection(datasource.Type, datasource.ConnString);
+        using var conn = BusinessDbConnectionFactory.Create(datasource.Type, datasource.ConnString);
         await conn.OpenAsync();
 
         var columns = new List<ColumnInfo>();
-        var sql = GetColumnsQuery(datasource.Type, tableName);
+        var sql = GetColumnsQuery(datasource.Type);
 
         using var cmd = conn.CreateCommand();
         cmd.CommandText = sql;
         cmd.CommandTimeout = 30;
+        var p = cmd.CreateParameter();
+        p.ParameterName = "@tableName";
+        p.Value = tableName;
+        cmd.Parameters.Add(p);
 
         using var reader = await cmd.ExecuteReaderAsync();
         while (await reader.ReadAsync())
@@ -210,28 +221,6 @@ public class SchemaService : ISchemaService
     #region 私有方法
 
     /// <summary>
-    /// 创建数据库连接
-    /// </summary>
-    private static DbConnection CreateConnection(string type, string connString)
-    {
-        return type.ToLower() switch
-        {
-            "postgres" or "postgresql" => new NpgsqlConnection(connString),
-            "sqlserver" or "mssql" => new SqlConnection(connString),
-            "mysql" => new MySqlConnection(EnsureMySqlConnStringParams(connString)),
-            "doris" => new MySqlConnection(EnsureMySqlConnStringParams(connString)),  // Doris使用MySQL协议
-            _ => throw new ArgumentException($"不支持的数据源类型: {type}")
-        };
-    }
-
-    private static string EnsureMySqlConnStringParams(string connString)
-    {
-        if (connString.Contains("ConnectionReset", StringComparison.OrdinalIgnoreCase))
-            return connString;
-        return connString.TrimEnd(';') + ";ConnectionReset=false;AllowUserVariables=true;CharSet=utf8mb4";
-    }
-
-    /// <summary>
     /// 获取表列表的SQL（根据数据库类型）
     /// </summary>
     private static string GetTablesQuery(string dbType)
@@ -264,24 +253,24 @@ public class SchemaService : ISchemaService
     }
 
     /// <summary>
-    /// 获取列信息的SQL（根据数据库类型）
+    /// 获取列信息的SQL（根据数据库类型）。表名通过 @tableName 参数传入。
     /// </summary>
-    private static string GetColumnsQuery(string dbType, string tableName)
+    private static string GetColumnsQuery(string dbType)
     {
         return dbType.ToLower() switch
         {
             "postgres" or "postgresql" => $@"
                 SELECT c.column_name, c.data_type, c.is_nullable,
                        CASE WHEN pk.column_name IS NOT NULL THEN 'PRI' ELSE '' END as key_type,
-                       col_description(to_regclass('public.{tableName}'), c.ordinal_position) as comment
+                       col_description(to_regclass('public.' || @tableName), c.ordinal_position) as comment
                 FROM information_schema.columns c
                 LEFT JOIN (
                     SELECT kcu.column_name
                     FROM information_schema.table_constraints tc
                     JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name
-                    WHERE tc.table_name = '{tableName}' AND tc.constraint_type = 'PRIMARY KEY'
+                    WHERE tc.table_name = @tableName AND tc.constraint_type = 'PRIMARY KEY'
                 ) pk ON c.column_name = pk.column_name
-                WHERE c.table_schema = 'public' AND c.table_name = '{tableName}'
+                WHERE c.table_schema = 'public' AND c.table_name = @tableName
                 ORDER BY c.ordinal_position",
             "sqlserver" or "mssql" => $@"
                 SELECT c.name as column_name, TYPE_NAME(c.user_type_id) as data_type,
@@ -297,12 +286,12 @@ public class SchemaService : ISchemaService
                     WHERE i.is_primary_key = 1
                 ) pk ON c.object_id = pk.object_id AND c.column_id = pk.column_id
                 LEFT JOIN sys.extended_properties ep ON ep.major_id = c.object_id AND ep.minor_id = c.column_id AND ep.name = 'MS_Description'
-                WHERE t.name = '{tableName}'
+                WHERE t.name = @tableName
                 ORDER BY c.column_id",
             "mysql" or "doris" => $@"
                 SELECT column_name, column_type, is_nullable, column_key, column_comment
                 FROM information_schema.columns
-                WHERE table_schema = DATABASE() AND table_name = '{tableName}'
+                WHERE table_schema = DATABASE() AND table_name = @tableName
                 ORDER BY ordinal_position",
             _ => throw new ArgumentException($"不支持的数据源类型: {dbType}")
         };

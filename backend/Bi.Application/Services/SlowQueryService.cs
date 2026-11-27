@@ -1,12 +1,9 @@
-using System.Data.Common;
 using System.Text.Json;
+using Bi.Application.Sql;
 using Bi.Domain.Entities;
 using Bi.Infrastructure.Data;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
-using Npgsql;
-using Microsoft.Data.SqlClient;
-using MySqlConnector;
 
 namespace Bi.Application.Services;
 
@@ -70,7 +67,7 @@ public class SlowQueryService : ISlowQueryService
             ExecutionTimeMs = executionTimeMs,
             ThresholdMs = _thresholdMs,
             ExecutedBy = executedBy,
-            ExecutedAt = DateTime.Now,
+            ExecutedAt = DateTime.UtcNow,
             IsResolved = false
         };
 
@@ -109,7 +106,7 @@ public class SlowQueryService : ISlowQueryService
         try
         {
             var explainSql = GetExplainSql(log.Datasource.Type, log.SqlText);
-            using var conn = CreateConnection(log.Datasource.Type, log.Datasource.ConnString);
+            using var conn = BusinessDbConnectionFactory.Create(log.Datasource.Type, log.Datasource.ConnString);
             await conn.OpenAsync();
             using var cmd = conn.CreateCommand();
             cmd.CommandText = explainSql;
@@ -150,23 +147,13 @@ public class SlowQueryService : ISlowQueryService
 
     private static string GetExplainSql(string dbType, string sql)
     {
-        return dbType.ToLower() switch
+        var type = BusinessDbConnectionFactory.NormalizeType(dbType);
+        return type switch
         {
-            "postgresql" => $"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql}",
+            "postgres" => $"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql}",
             "mysql" => $"EXPLAIN FORMAT=JSON {sql}",
             "sqlserver" => sql, // SQL Server需要SET SHOWPLAN_XML ON
             _ => $"EXPLAIN {sql}"
-        };
-    }
-
-    private static DbConnection CreateConnection(string dbType, string connString)
-    {
-        return dbType.ToLower() switch
-        {
-            "postgresql" => new NpgsqlConnection(connString),
-            "mysql" => new MySqlConnection(connString),
-            "sqlserver" => new SqlConnection(connString),
-            _ => throw new NotSupportedException($"不支持的数据库类型: {dbType}")
         };
     }
 }

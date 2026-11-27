@@ -61,7 +61,10 @@ public class BusinessSqlGateway : IBusinessSqlGateway
             using var reader = await cmd.ExecuteReaderAsync(ct);
 
             for (int i = 0; i < reader.FieldCount; i++)
+            {
                 result.Columns.Add(reader.GetName(i));
+                result.ColumnTypes.Add(reader.GetDataTypeName(i));
+            }
 
             var effectiveMax = BusinessSqlLimiter.ClampMaxRows(request.MaxRows ?? BusinessQueryRequest.HardMaxRows);
             while (await reader.ReadAsync(ct))
