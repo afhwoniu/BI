@@ -1661,6 +1661,11 @@ public class AiController : ControllerBase
             if (datasource == null)
                 return Ok(ApiResponse<long>.Fail("数据源不存在"));
 
+            // ★ 安全校验：执行前与落库前都必须通过（此前本接口完全未校验，且落库会绕过数据集模块的检查）
+            var sqlValidation = SqlSafetyValidator.Validate(request.Sql);
+            if (!sqlValidation.IsSafe)
+                return Ok(ApiResponse<long>.Fail($"SQL校验未通过：{sqlValidation.Reason}"));
+
             // 创建数据集
             var dataset = new Domain.Entities.Dataset
             {
@@ -1672,12 +1677,13 @@ public class AiController : ControllerBase
             _db.Datasets.Add(dataset);
             await _db.SaveChangesAsync();
 
-            // 执行SQL探测字段，自动生成DatasetField和ChartConfig
+            // 执行SQL探测字段（只需首行，行数限制1），自动生成DatasetField和ChartConfig
             var dimensions = new List<object>();
             var measures = new List<object>();
             try
             {
-                var sampleData = await ExecuteSqlAsync(datasource.Type, datasource.ConnString, request.Sql);
+                var sampleData = await ExecuteSqlAsync(datasource.Type, datasource.ConnString, request.Sql,
+                    datasource.Id, null, 1, "AiSaveAsChart");
                 if (sampleData.Count > 0)
                 {
                     var columns = sampleData[0].Keys.ToList();
@@ -5786,27 +5792,28 @@ JSON格式示例：
 ## 输出要求:
 请返回JSON格式，包含以下字段：
 {{
-  ""whereClause"": ""WHERE条件（不含WHERE关键字）"",
+  ""conditions"": [
+    {{ ""field"": ""字段名"", ""op"": ""="" 或 ""like"", ""value"": ""取值"" }}
+  ],
   ""explanation"": ""简要说明你如何理解用户的查询意图""
 }}
 
 注意：
 1. 只返回JSON，不要有其他内容
-2. 字段名需要用反引号包裹
-3. 如果用户提到""尾号""，应该用 LIKE '%值' 而不是 LIKE '%尾号值%'
-4. 如果用户提到门诊号或住院号，应该查询 就诊号 字段
-5. 字符串值要用单引号包裹
-6. 不要添加时间范围条件（如出生日期、就诊日期等），除非用户明确要求
-7. 患者360查询只需要根据患者标识（姓名、身份证号、就诊号等）进行查询";
+2. field 必须是上面可用字段列表中的字段名原样（不要加反引号、不要自己编造字段）
+3. op 只允许 ""=""（精确匹配）或 ""like""（包含匹配）；身份证尾号/电话尾号/门诊号片段请用 like，value 填片段本身（后端会自动做包含匹配）
+4. 多个条件会按 并且 组合
+5. 不要添加时间范围条件（如出生日期、就诊日期等），除非用户明确要求
+6. 患者360查询只需要根据患者标识（姓名、身份证号、就诊号等）进行查询";
 
             // 调用AI（使用患者360业务配置）
             var messages = new List<LlmMessage> { LlmMessage.User(aiPrompt) };
             var llmResponse = await _llmService.ChatAsync(messages, new LlmOptions { Temperature = 0.1, MaxTokens = 1000, BusinessType = AiBusinessType.Hz360 });
             aiResponse = llmResponse.Success ? llmResponse.Content : $"AI调用失败: {llmResponse.Error}";
 
-            // 解析AI响应
-            string whereClause = "";
-            string explanation = "";
+            // 解析AI响应（结构化条件，服务端按表字段白名单+参数构建WHERE，杜绝提示注入直接拼SQL）
+            var conditions = new List<(string Field, string Op, string Value)>();
+            var explanation = "";
             try
             {
                 // 提取JSON部分
@@ -5814,26 +5821,70 @@ JSON格式示例：
                 if (jsonMatch.Success)
                 {
                     var json = System.Text.Json.JsonDocument.Parse(jsonMatch.Value);
-                    whereClause = json.RootElement.GetProperty("whereClause").GetString() ?? "";
                     explanation = json.RootElement.TryGetProperty("explanation", out var exp) ? exp.GetString() ?? "" : "";
+                    if (json.RootElement.TryGetProperty("conditions", out var conds) && conds.ValueKind == System.Text.Json.JsonValueKind.Array)
+                    {
+                        foreach (var c in conds.EnumerateArray())
+                        {
+                            var f = c.TryGetProperty("field", out var fe) ? fe.GetString() : null;
+                            var op = c.TryGetProperty("op", out var oe) ? oe.GetString() : "=";
+                            var v = c.TryGetProperty("value", out var ve) ? ve.GetString() : null;
+                            if (!string.IsNullOrWhiteSpace(f) && !string.IsNullOrWhiteSpace(v))
+                                conditions.Add((f!, string.Equals(op, "like", StringComparison.OrdinalIgnoreCase) ? "like" : "=", v!));
+                        }
+                    }
                 }
             }
             catch (Exception ex)
             {
-                _logger.LogWarning(ex, "解析AI响应失败，回退到简单搜索");
-                // 回退到简单搜索
-                whereClause = $"`患者姓名` LIKE '%{userQuestion.Replace("'", "''")}%'";
+                _logger.LogWarning(ex, "解析AI响应失败，回退到患者姓名模糊搜索");
             }
 
-            if (string.IsNullOrWhiteSpace(whereClause))
+            // 查询字段映射（提前计算，供回退分支使用）
+            string? patientIdCol = FindColumn(columns, "患者ID", "PatientId", "patient_id", "病人ID", "患者id");
+            string? patientNameCol = FindColumn(columns, "患者姓名", "PatientName", "patient_name", "姓名");
+
+            // 构建 WHERE：字段必须在患者表实际字段白名单内，取值全部参数化
+            var allowedColumns = columns.Select(c => c.Name).ToHashSet(StringComparer.Ordinal);
+            var whereClauses = new List<string>();
+            var whereParams = new List<BusinessSqlParam>();
+            var paramIndex = 0;
+            foreach (var cond in conditions)
             {
-                return (patients, null, aiPrompt, "AI未能生成有效的WHERE条件");
+                if (!SqlIdentifier.IsValidName(cond.Field) || !allowedColumns.Contains(cond.Field))
+                {
+                    _logger.LogWarning("患者360: AI返回的条件字段不在表字段白名单中，已丢弃: {Field}", cond.Field);
+                    continue;
+                }
+                var name = $"@p{paramIndex++}";
+                if (cond.Op == "like")
+                {
+                    whereParams.Add(new BusinessSqlParam(name, $"%{cond.Value}%"));
+                    whereClauses.Add($"`{cond.Field}` LIKE {name}");
+                }
+                else
+                {
+                    whereParams.Add(new BusinessSqlParam(name, cond.Value));
+                    whereClauses.Add($"`{cond.Field}` = {name}");
+                }
             }
+
+            // 回退：按患者姓名模糊搜索（参数化）
+            if (whereClauses.Count == 0)
+            {
+                if (string.IsNullOrEmpty(patientNameCol))
+                {
+                    return (patients, null, aiPrompt, "AI未能生成有效的查询条件，且未找到患者姓名字段");
+                }
+                var name = "@p0";
+                whereParams.Add(new BusinessSqlParam(name, $"%{userQuestion}%"));
+                whereClauses.Add($"`{patientNameCol}` LIKE {name}");
+                explanation = "按患者姓名模糊搜索";
+            }
+            var whereClause = string.Join(" AND ", whereClauses);
 
             // 构建SELECT字段
             var selectFields = new List<string>();
-            string? patientIdCol = FindColumn(columns, "患者ID", "PatientId", "patient_id", "病人ID", "患者id");
-            string? patientNameCol = FindColumn(columns, "患者姓名", "PatientName", "patient_name", "姓名");
             string? genderCol = FindColumn(columns, "性别", "Gender", "sex");
             string? ageCol = FindColumn(columns, "年龄", "Age");
             string? birthDateCol = FindColumn(columns, "出生日期", "BirthDate", "birth_date", "生日");
@@ -5862,9 +5913,10 @@ FROM `{patientTable}`
 WHERE {whereClause}
 LIMIT 20";
 
-            _logger.LogInformation("患者360查询SQL（AI生成）: {Sql}", executedSql);
+            _logger.LogInformation("患者360查询SQL（AI生成，条件已参数化）: {Sql}", executedSql);
 
-            var data = await ExecuteSqlAsync(datasource.Type, datasource.ConnString, executedSql);
+            var data = await ExecuteSqlAsync(datasource.Type, datasource.ConnString, executedSql,
+                datasourceId, null, null, "AiPatient360", whereParams);
 
             // 构建AI响应（包含解释和SQL）
             var responseBuilder = new System.Text.StringBuilder();
@@ -6645,7 +6697,7 @@ LIMIT 20";
     }
 
     /// <summary>
-    /// SQL语法预验证：试执行SQL（LIMIT 1），收集语法错误
+    /// SQL预验证：先做只读安全校验（未校验的SQL不再直接试执行），再试执行（LIMIT 1）收集语法错误
     /// 只捕获语法错误（Syntax error），忽略运行时错误（如超时、数据不存在等）
     /// </summary>
     private async Task<List<(string SqlType, string Sql, string Error)>> PreValidateSqlSyntaxAsync(
@@ -6653,47 +6705,54 @@ LIMIT 20";
     {
         var errors = new List<(string SqlType, string Sql, string Error)>();
 
-        // 1. 验证 detailSql
+        // 收集全部待验证SQL
+        var candidates = new List<(string Type, string Sql)>();
         if (!string.IsNullOrEmpty(response.DetailSql))
-        {
-            var testSql = $"SELECT * FROM ({response.DetailSql}) __syntax_check__ LIMIT 1";
-            var error = await TryExecuteSqlForSyntaxCheck(dbType, connString, testSql);
-            if (error != null && IsSyntaxError(error))
-            {
-                errors.Add(("detailSql", response.DetailSql, error));
-                // detailSql有语法错误，KPI/Chart SQL大概率也会失败（因为它们包含detailSql作为子查询）
-                // 不需要再验证其他SQL了，直接返回让AI修正
-                _logger.LogWarning("detailSql语法错误: {Error}", error);
-                return errors;
-            }
-        }
-
-        // 2. 验证 Queries 中的 KPI/Chart SQL
+            candidates.Add(("detailSql", response.DetailSql));
+        if (!string.IsNullOrEmpty(response.Sql))
+            candidates.Add(("sql", response.Sql));
         if (response.Queries != null)
         {
             foreach (var query in response.Queries)
             {
                 if (string.IsNullOrEmpty(query.Sql)) continue;
                 if (!string.IsNullOrEmpty(query.Error)) continue; // 已有错误，跳过
+                candidates.Add((query.Type ?? "query", query.Sql));
+            }
+        }
 
-                var testSql = query.Sql;
-                // KPI SQL通常是聚合查询，不需要加LIMIT
-                // 但为了安全，如果不是聚合查询就加LIMIT
-                if (!testSql.Contains("COUNT(", StringComparison.OrdinalIgnoreCase) &&
-                    !testSql.Contains("SUM(", StringComparison.OrdinalIgnoreCase) &&
-                    !testSql.Contains("AVG(", StringComparison.OrdinalIgnoreCase) &&
-                    !testSql.Contains("MAX(", StringComparison.OrdinalIgnoreCase) &&
-                    !testSql.Contains("MIN(", StringComparison.OrdinalIgnoreCase))
-                {
-                    if (!testSql.Contains("LIMIT", StringComparison.OrdinalIgnoreCase))
-                        testSql += " LIMIT 1";
-                }
+        // ★ 第0步：只读安全校验（修复此前"语法预验证先于安全检查直接试执行"的漏洞）
+        var safeCandidates = new List<(string Type, string Sql)>();
+        foreach (var (type, sql) in candidates)
+        {
+            var v = SqlSafetyValidator.Validate(sql);
+            if (!v.IsSafe)
+            {
+                errors.Add((type, sql, v.Reason));
+                _logger.LogWarning("{Type} SQL安全校验未通过: {Reason}", type, v.Reason);
+            }
+            else
+            {
+                safeCandidates.Add((type, sql));
+            }
+        }
 
-                var error = await TryExecuteSqlForSyntaxCheck(dbType, connString, testSql);
-                if (error != null && IsSyntaxError(error))
+        // detailSql 不安全时，KPI/Chart SQL 大概率同样问题，直接返回让AI修正
+        if (errors.Any(e => e.SqlType == "detailSql"))
+            return errors;
+
+        // 第1步：试执行（网关包装 LIMIT 1）做语法检查 —— 仅对已通过安全校验的SQL
+        foreach (var (type, sql) in safeCandidates)
+        {
+            var error = await TryExecuteSqlForSyntaxCheck(dbType, connString, sql);
+            if (error != null && IsSyntaxError(error))
+            {
+                errors.Add((type, sql, error));
+                _logger.LogWarning("{Type} SQL语法错误: {Error}", type, error);
+                if (type == "detailSql")
                 {
-                    errors.Add((query.Type ?? "query", query.Sql, error));
-                    _logger.LogWarning("{Type} SQL语法错误: {Error}", query.Type, error);
+                    // detailSql有语法错误，KPI/Chart SQL大概率也会失败（因为它们包含detailSql作为子查询）
+                    return errors;
                 }
             }
         }
@@ -6702,19 +6761,22 @@ LIMIT 20";
     }
 
     /// <summary>
-    /// 尝试执行SQL进行语法检查，返回错误信息（null表示成功）
+    /// 尝试执行SQL进行语法检查（经统一网关，行数限制1），返回错误信息（null表示成功）
     /// </summary>
     private async Task<string?> TryExecuteSqlForSyntaxCheck(string dbType, string connString, string sql)
     {
         try
         {
-            using var conn = CreateConnection(dbType, connString);
-            await conn.OpenAsync();
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = sql;
-            cmd.CommandTimeout = 10; // 较短的超时，只是语法检查
-            using var reader = await cmd.ExecuteReaderAsync();
-            // 不需要读取数据，能打开reader说明语法正确
+            var request = new BusinessQueryRequest
+            {
+                Sql = sql,
+                MaxRows = 1,
+                DatasourceType = dbType,
+                ConnString = connString,
+                Purpose = "AiSyntaxCheck",
+                UserId = CurrentUser.Id(HttpContext)
+            };
+            await _sqlGateway.ExecuteAsync(request, HttpContext.RequestAborted);
             return null;
         }
         catch (Exception ex)
@@ -6829,25 +6891,6 @@ LIMIT 20";
         };
         var result = await _sqlGateway.ExecuteAsync(request, HttpContext.RequestAborted);
         return result.Rows;
-    }
-
-    private static DbConnection CreateConnection(string type, string connString)
-    {
-        return type.ToLower() switch
-        {
-            "postgres" or "postgresql" => new NpgsqlConnection(connString),
-            "sqlserver" or "mssql" => new SqlConnection(connString),
-            "mysql" => new MySqlConnection(EnsureMySqlConnStringParams(connString)),
-            "doris" => new MySqlConnection(EnsureMySqlConnStringParams(connString)),  // Doris使用MySQL协议
-            _ => throw new ArgumentException($"不支持的数据源类型: {type}")
-        };
-    }
-
-    private static string EnsureMySqlConnStringParams(string connString)
-    {
-        if (connString.Contains("ConnectionReset", StringComparison.OrdinalIgnoreCase))
-            return connString;
-        return connString.TrimEnd(';') + ";ConnectionReset=false;AllowUserVariables=true;CharSet=utf8mb4";
     }
 
     #endregion
