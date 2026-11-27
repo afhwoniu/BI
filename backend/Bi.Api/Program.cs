@@ -2,6 +2,7 @@ using System.Text;
 using Bi.Api.Middlewares;
 using Bi.Api.Services;
 using Bi.Application.Services;
+using Bi.Application.Sql;
 using Bi.Infrastructure.Data;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.EntityFrameworkCore;
@@ -35,6 +36,9 @@ builder.Services.AddSingleton<IChartCacheService, MemoryChartCacheService>();
 
 // 注册慢查询服务
 builder.Services.AddScoped<ISlowQueryService, SlowQueryService>();
+
+// 注册业务库SQL统一网关（所有业务数据源SQL执行必须经由网关：校验/限行/超时/审计）
+builder.Services.AddScoped<IBusinessSqlGateway, BusinessSqlGateway>();
 
 // 注册备份还原服务
 builder.Services.AddScoped<IBackupService, BackupService>();
