@@ -1769,6 +1769,7 @@ public class AiController : ControllerBase
 
     /// <summary>
     /// 下钻查询 - 基于已保存的明细SQL进行聚合分析
+    /// 聚合函数/字段/操作符走白名单，取值全部参数化，分组字段做标识符校验
     /// </summary>
     [HttpPost("drill")]
     public async Task<ActionResult<ApiResponse<DrillResponse>>> Drill([FromBody] DrillRequest request)
@@ -1789,77 +1790,120 @@ public class AiController : ControllerBase
                 return Ok(ApiResponse<DrillResponse>.Fail("数据源不存在"));
             }
 
-            // 构建聚合SQL
             var detailSql = message.DetailSql;
-            var groupBy = request.GroupBy;
 
-            // 构建度量表达式
+            // 分组字段：标识符校验（只允许中英文/数字/下划线，杜绝注入）
+            var groupBy = SqlIdentifier.EnsureValidName(request.GroupBy, "分组字段");
+
+            // 度量表达式：聚合函数与字段白名单
             var measureExprs = new List<string>();
             if (request.Measures != null && request.Measures.Count > 0)
             {
                 foreach (var m in request.Measures)
                 {
-                    var expr = m.Field == "*" ? $"{m.Agg}(*)" : $"{m.Agg}({m.Field})";
-                    measureExprs.Add($"{expr} as {m.Alias}");
+                    if (!SqlIdentifier.TryNormalizeAggregate(m.Agg, out var agg))
+                    {
+                        return Ok(ApiResponse<DrillResponse>.Fail($"不支持的聚合函数: {m.Agg}（仅允许 SUM/COUNT/AVG/MAX/MIN）"));
+                    }
+
+                    string alias;
+                    if (m.Field == "*")
+                    {
+                        if (agg != "COUNT")
+                            return Ok(ApiResponse<DrillResponse>.Fail("字段为 * 时仅支持 COUNT(*)"));
+                        alias = SqlIdentifier.IsValidName(m.Alias) ? m.Alias : "数量";
+                        measureExprs.Add($"COUNT(*) AS {alias}");
+                    }
+                    else
+                    {
+                        SqlIdentifier.EnsureValidName(m.Field, "度量字段");
+                        alias = SqlIdentifier.IsValidName(m.Alias) ? m.Alias : m.Field;
+                        measureExprs.Add($"{agg}({m.Field}) AS {alias}");
+                    }
                 }
             }
             else
             {
-                measureExprs.Add("COUNT(*) as 数量");
+                measureExprs.Add("COUNT(*) AS 数量");
             }
+            var firstAlias = measureExprs[0].Split(" AS ").Last();
 
-            // 构建WHERE条件
+            // 筛选条件：操作符白名单 + 取值参数化
+            var parameters = new List<BusinessSqlParam>();
             var whereClauses = new List<string>();
+            var paramIndex = 0;
             if (request.Filters != null)
             {
                 foreach (var filter in request.Filters)
                 {
-                    var safeField = filter.Field.Replace("'", "''");
-                    var safeValue = filter.Value.Replace("'", "''");
-                    switch (filter.Op.ToLower())
+                    var field = SqlIdentifier.EnsureValidName(filter.Field, "筛选字段");
+                    var op = (filter.Op ?? "=").Trim().ToLowerInvariant();
+                    switch (op)
                     {
                         case "=":
-                            whereClauses.Add($"{safeField} = '{safeValue}'");
-                            break;
                         case "!=":
-                            whereClauses.Add($"{safeField} != '{safeValue}'");
+                        case ">":
+                        case "<":
+                        case ">=":
+                        case "<=":
+                        {
+                            var name = $"@f{paramIndex++}";
+                            parameters.Add(new BusinessSqlParam(name, filter.Value));
+                            whereClauses.Add($"{field} {op} {name}");
                             break;
+                        }
                         case "like":
-                            whereClauses.Add($"{safeField} LIKE '%{safeValue}%'");
+                        {
+                            var name = $"@f{paramIndex++}";
+                            parameters.Add(new BusinessSqlParam(name, $"%{filter.Value}%"));
+                            whereClauses.Add($"{field} LIKE {name}");
                             break;
+                        }
                         case "in":
-                            var values = safeValue.Split(',').Select(v => $"'{v.Trim()}'");
-                            whereClauses.Add($"{safeField} IN ({string.Join(",", values)})");
+                        {
+                            var values = (filter.Value ?? "").Split(',').Where(v => v.Trim().Length > 0).Select(v => v.Trim()).ToList();
+                            if (values.Count == 0) break;
+                            var names = new List<string>();
+                            foreach (var v in values)
+                            {
+                                var n = $"@f{paramIndex++}";
+                                parameters.Add(new BusinessSqlParam(n, v));
+                                names.Add(n);
+                            }
+                            whereClauses.Add($"{field} IN ({string.Join(", ", names)})");
                             break;
+                        }
                         default:
-                            whereClauses.Add($"{safeField} {filter.Op} '{safeValue}'");
-                            break;
+                            return Ok(ApiResponse<DrillResponse>.Fail($"不支持的筛选操作符: {filter.Op}"));
                     }
                 }
             }
 
-            // 组装最终SQL
             var whereClause = whereClauses.Count > 0 ? $"WHERE {string.Join(" AND ", whereClauses)}" : "";
-            var orderByClause = !string.IsNullOrEmpty(request.OrderBy)
-                ? $"ORDER BY {measureExprs[0].Split(" as ")[1]} {request.OrderBy}"
-                : $"ORDER BY {measureExprs[0].Split(" as ")[1]} DESC";
+            var dir = SqlIdentifier.SanitizeOrderDirection(request.OrderBy) ?? "DESC";
+            var limit = Math.Clamp(request.Limit <= 0 ? 50 : request.Limit, 1, 1000);
 
             var drillSql = $@"
                 SELECT {groupBy}, {string.Join(", ", measureExprs)}
                 FROM ({detailSql}) t
                 {whereClause}
                 GROUP BY {groupBy}
-                {orderByClause}
-                LIMIT {request.Limit}";
+                ORDER BY {firstAlias} {dir}
+                LIMIT {limit}";
 
-            // 执行SQL
-            var data = await ExecuteSqlAsync(datasource.Type, datasource.ConnString, drillSql);
+            // 执行SQL（经统一网关，筛选取值参数化）
+            var data = await ExecuteSqlAsync(datasource.Type, datasource.ConnString, drillSql,
+                datasource.Id, null, null, "Drill", parameters);
 
             return Ok(ApiResponse<DrillResponse>.Success(new DrillResponse
             {
                 Data = data,
                 ExecutedSql = drillSql
             }));
+        }
+        catch (BusinessSqlRejectException ex)
+        {
+            return Ok(ApiResponse<DrillResponse>.Fail(ex.Message));
         }
         catch (Exception ex)
         {
@@ -1870,6 +1914,7 @@ public class AiController : ControllerBase
 
     /// <summary>
     /// 明细查询 - 点击图表下钻到明细数据（分页）
+    /// 筛选操作符走白名单、取值参数化，分页按方言生成（修复SQL Server不支持LIMIT/OFFSET）
     /// </summary>
     [HttpPost("detail")]
     public async Task<ActionResult<ApiResponse<DetailResponse>>> Detail([FromBody] DetailRequest request)
@@ -1901,37 +1946,75 @@ public class AiController : ControllerBase
                 detailSql = ReplaceDateParameters(detailSql, sd, ed, message.DateField);
             }
 
-            // 构建筛选条件
-            // 构建筛选条件（不加引号，与明细SQL中的字段名保持一致）
+            // 筛选条件：操作符白名单 + 取值参数化
+            var parameters = new List<BusinessSqlParam>();
             var whereClauses = new List<string>();
             var filterDesc = new List<string>();
+            var paramIndex = 0;
             if (request.Filters != null && request.Filters.Count > 0)
             {
                 foreach (var f in request.Filters)
                 {
-                    // 保持字段名原样，不加引号（因为明细SQL中的字段名可能带有别名等）
-                    var safeField = f.Field.Replace("'", "''");
-                    var safeValue = f.Value.Replace("'", "''");
-                    switch (f.Op.ToLower())
+                    var field = SqlIdentifier.EnsureValidName(f.Field, "筛选字段");
+                    var op = (f.Op ?? "=").Trim().ToLowerInvariant();
+                    string clause;
+                    switch (op)
                     {
-                        case "=":
-                            whereClauses.Add($"{safeField} = '{safeValue}'");
-                            filterDesc.Add($"{safeField}={safeValue}");
-                            break;
                         case "!=":
                         case "<>":
-                            whereClauses.Add($"{safeField} <> '{safeValue}'");
-                            filterDesc.Add($"{safeField}≠{safeValue}");
+                        {
+                            var name = $"@f{paramIndex++}";
+                            parameters.Add(new BusinessSqlParam(name, f.Value));
+                            clause = $"{field} <> {name}";
+                            filterDesc.Add($"{field}≠{f.Value}");
                             break;
+                        }
                         case "like":
-                            whereClauses.Add($"{safeField} LIKE '%{safeValue}%'");
-                            filterDesc.Add($"{safeField}包含{safeValue}");
+                        {
+                            var name = $"@f{paramIndex++}";
+                            parameters.Add(new BusinessSqlParam(name, $"%{f.Value}%"));
+                            clause = $"{field} LIKE {name}";
+                            filterDesc.Add($"{field}包含{f.Value}");
                             break;
+                        }
+                        case ">":
+                        case "<":
+                        case ">=":
+                        case "<=":
+                        {
+                            var name = $"@f{paramIndex++}";
+                            parameters.Add(new BusinessSqlParam(name, f.Value));
+                            clause = $"{field} {op} {name}";
+                            filterDesc.Add($"{field}{op}{f.Value}");
+                            break;
+                        }
+                        case "in":
+                        {
+                            var values = (f.Value ?? "").Split(',').Where(v => v.Trim().Length > 0).Select(v => v.Trim()).ToList();
+                            var names = new List<string>();
+                            foreach (var v in values)
+                            {
+                                var n = $"@f{paramIndex++}";
+                                parameters.Add(new BusinessSqlParam(n, v));
+                                names.Add(n);
+                            }
+                            clause = names.Count > 0
+                                ? $"{field} IN ({string.Join(", ", names)})"
+                                : "1 = 0";
+                            filterDesc.Add($"{field}∈{{{f.Value}}}");
+                            break;
+                        }
+                        case "=":
                         default:
-                            whereClauses.Add($"{safeField} = '{safeValue}'");
-                            filterDesc.Add($"{safeField}={safeValue}");
+                        {
+                            var name = $"@f{paramIndex++}";
+                            parameters.Add(new BusinessSqlParam(name, f.Value));
+                            clause = $"{field} = {name}";
+                            filterDesc.Add($"{field}={f.Value}");
                             break;
+                        }
                     }
+                    whereClauses.Add(clause);
                 }
             }
 
@@ -1939,24 +2022,33 @@ public class AiController : ControllerBase
 
             // 计算总数
             var countSql = $"SELECT COUNT(*) as cnt FROM ({detailSql}) t {whereClause}";
-            var countData = await ExecuteSqlAsync(datasource.Type, datasource.ConnString, countSql);
-            var total = countData.Count > 0 ? Convert.ToInt32(countData[0]["cnt"]) : 0;
+            var countData = await ExecuteSqlAsync(datasource.Type, datasource.ConnString, countSql,
+                datasource.Id, null, 1, "AiDetailCount", parameters);
+            var total = 0;
+            if (countData.Count > 0 && countData[0].TryGetValue("cnt", out var cnt) && cnt != null)
+                total = Convert.ToInt32(cnt);
 
-            // 构建分页查询
-            var offset = (request.Page - 1) * request.PageSize;
-            var orderByClause = !string.IsNullOrEmpty(request.OrderBy)
-                ? $"ORDER BY \"{request.OrderBy.Replace("\"", "")}\" {(request.OrderDir?.ToLower() == "asc" ? "ASC" : "DESC")}"
-                : "";
+            // 分页查询：页大小钳制 1..10000，排序字段做标识符校验、方向归一化
+            var page = Math.Max(1, request.Page);
+            var pageSize = Math.Clamp(request.PageSize <= 0 ? 20 : request.PageSize, 1, 10000);
+            var offset = (page - 1) * pageSize;
 
-            var pageSql = $@"
-                SELECT *
-                FROM ({detailSql}) t
-                {whereClause}
-                {orderByClause}
-                LIMIT {request.PageSize} OFFSET {offset}";
+            string? orderField = null;
+            var orderDir = "DESC";
+            if (!string.IsNullOrWhiteSpace(request.OrderBy) && SqlIdentifier.IsValidName(request.OrderBy))
+            {
+                orderField = request.OrderBy;
+                orderDir = SqlIdentifier.SanitizeOrderDirection(request.OrderDir) ?? "DESC";
+            }
+            var orderByClause = orderField != null ? $"ORDER BY {orderField} {orderDir}" : "";
 
-            // 执行SQL
-            var data = await ExecuteSqlAsync(datasource.Type, datasource.ConnString, pageSql);
+            var pagedSql = $"SELECT * FROM ({detailSql}) t {whereClause} {orderByClause}".TrimEnd();
+            var finalSql = BusinessSqlLimiter.ApplyPaging(pagedSql, datasource.Type, pageSize, offset,
+                hasOrderBy: orderField != null);
+
+            // 执行SQL（经统一网关，筛选取值参数化）
+            var data = await ExecuteSqlAsync(datasource.Type, datasource.ConnString, finalSql,
+                datasource.Id, null, pageSize, "AiDetail", parameters);
 
             // 获取列名
             var columns = data.Count > 0 ? data[0].Keys.ToList() : new List<string>();
@@ -1965,12 +2057,16 @@ public class AiController : ControllerBase
             {
                 Data = data,
                 Total = total,
-                Page = request.Page,
-                PageSize = request.PageSize,
+                Page = page,
+                PageSize = pageSize,
                 Columns = columns,
-                ExecutedSql = pageSql,
+                ExecutedSql = finalSql,
                 FilterDescription = filterDesc.Count > 0 ? string.Join(", ", filterDesc) : null
             }));
+        }
+        catch (BusinessSqlRejectException ex)
+        {
+            return Ok(ApiResponse<DetailResponse>.Fail(ex.Message));
         }
         catch (Exception ex)
         {
@@ -6717,11 +6813,13 @@ LIMIT 20";
     /// </summary>
     private async Task<List<Dictionary<string, object?>>> ExecuteSqlAsync(
         string dbType, string connString, string sql,
-        long datasourceId = 0, long? userId = null, int? maxRows = null, string purpose = "AiQuery")
+        long datasourceId = 0, long? userId = null, int? maxRows = null, string purpose = "AiQuery",
+        List<BusinessSqlParam>? parameters = null)
     {
         var request = new BusinessQueryRequest
         {
             Sql = sql,
+            Parameters = parameters,
             MaxRows = maxRows,
             DatasourceType = dbType,
             ConnString = connString,
