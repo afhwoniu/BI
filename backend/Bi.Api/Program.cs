@@ -78,9 +78,8 @@ builder.Services.AddScoped<IKnowledgeTestService, KnowledgeTestService>();
 // ASR语音识别服务
 builder.Services.AddHttpClient<IAsrService, ZhipuAsrService>();
 
-// 预警模块服务
+// 预警模块服务（建表已迁移至 EF 迁移 SyncAlertTablesAndSnapshot，不再需要 SchemaInitializer）
 builder.Services.AddScoped<IAlertEngineService, AlertEngineService>();
-builder.Services.AddScoped<IAlertSchemaInitializer, AlertSchemaInitializer>();
 builder.Services.AddHostedService<AlertSchedulerService>();
 builder.Services.AddHostedService<AlertNotificationDispatcherService>();
 
@@ -171,18 +170,12 @@ app.UseAuthorization();
 app.MapControllers();
 
 // 自动迁移数据库（开发环境）
+// 注意：迁移失败会让应用启动失败（不再吞异常掩盖模型与库的差异）；生产环境请用 dotnet ef migrations script 生成的脚本执行。
 if (app.Environment.IsDevelopment())
 {
     using var scope = app.Services.CreateScope();
     var db = scope.ServiceProvider.GetRequiredService<BiDbContext>();
-    try
-    {
-        db.Database.Migrate();
-    }
-    catch (InvalidOperationException ex) when (ex.Message.Contains("PendingModelChangesWarning", StringComparison.OrdinalIgnoreCase))
-    {
-        Log.Warning(ex, "检测到EF模型与迁移存在差异，已跳过自动迁移以保证服务可启动");
-    }
+    db.Database.Migrate();
 
     // 初始化默认管理员账号
     if (!db.SysUsers.Any())
@@ -201,20 +194,6 @@ if (app.Environment.IsDevelopment())
     // 初始化默认系统配置
     var configService = scope.ServiceProvider.GetRequiredService<IConfigService>();
     configService.InitializeDefaultsAsync().GetAwaiter().GetResult();
-}
-
-// 初始化预警模块数据库对象（幂等）
-using (var alertScope = app.Services.CreateScope())
-{
-    try
-    {
-        var alertSchemaInitializer = alertScope.ServiceProvider.GetRequiredService<IAlertSchemaInitializer>();
-        alertSchemaInitializer.EnsureSchemaAsync().GetAwaiter().GetResult();
-    }
-    catch (Exception ex)
-    {
-        Log.Error(ex, "预警模块数据库初始化失败，系统将继续启动");
-    }
 }
 
 Log.Information("智能BI可视化平台启动成功，监听端口: 11510");

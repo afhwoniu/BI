@@ -245,6 +245,633 @@ namespace Bi.Infrastructure.Migrations
                         });
                 });
 
+            modelBuilder.Entity("Bi.Domain.Entities.AlertEvent", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint")
+                        .HasColumnName("id");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<long>("Id"));
+
+                    b.Property<DateTime?>("AckAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("ack_at");
+
+                    b.Property<long?>("AckBy")
+                        .HasColumnType("bigint")
+                        .HasColumnName("ack_by");
+
+                    b.Property<decimal?>("BaselineValue")
+                        .HasPrecision(20, 4)
+                        .HasColumnType("numeric(20,4)")
+                        .HasColumnName("baseline_value");
+
+                    b.Property<decimal?>("ChangePct")
+                        .HasPrecision(10, 4)
+                        .HasColumnType("numeric(10,4)")
+                        .HasColumnName("change_pct");
+
+                    b.Property<decimal?>("CompareValue")
+                        .HasPrecision(20, 4)
+                        .HasColumnType("numeric(20,4)")
+                        .HasColumnName("compare_value");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at");
+
+                    b.Property<decimal?>("CurrentValue")
+                        .HasPrecision(20, 4)
+                        .HasColumnType("numeric(20,4)")
+                        .HasColumnName("current_value");
+
+                    b.Property<string>("DimensionValueJson")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("jsonb")
+                        .HasDefaultValue("{}")
+                        .HasColumnName("dimension_value_json");
+
+                    b.Property<string>("EventNo")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)")
+                        .HasColumnName("event_no");
+
+                    b.Property<string>("EventStatus")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(20)
+                        .HasColumnType("character varying(20)")
+                        .HasDefaultValue("open")
+                        .HasColumnName("event_status");
+
+                    b.Property<string>("EvidenceJson")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("jsonb")
+                        .HasDefaultValue("{}")
+                        .HasColumnName("evidence_json");
+
+                    b.Property<DateTime>("FirstTriggeredAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("first_triggered_at");
+
+                    b.Property<bool>("IsNotified")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("boolean")
+                        .HasDefaultValue(false)
+                        .HasColumnName("is_notified");
+
+                    b.Property<DateTime>("LastTriggeredAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("last_triggered_at");
+
+                    b.Property<DateTime?>("NotifiedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("notified_at");
+
+                    b.Property<string>("ResolutionNote")
+                        .HasMaxLength(1000)
+                        .HasColumnType("character varying(1000)")
+                        .HasColumnName("resolution_note");
+
+                    b.Property<DateTime?>("ResolvedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("resolved_at");
+
+                    b.Property<long?>("ResolvedBy")
+                        .HasColumnType("bigint")
+                        .HasColumnName("resolved_by");
+
+                    b.Property<long>("RuleId")
+                        .HasColumnType("bigint")
+                        .HasColumnName("rule_id");
+
+                    b.Property<string>("RuleSnapshotJson")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("jsonb")
+                        .HasDefaultValue("{}")
+                        .HasColumnName("rule_snapshot_json");
+
+                    b.Property<string>("SeverityLevel")
+                        .IsRequired()
+                        .HasMaxLength(20)
+                        .HasColumnType("character varying(20)")
+                        .HasColumnName("severity_level");
+
+                    b.Property<string>("SuggestionText")
+                        .HasColumnType("text")
+                        .HasColumnName("suggestion_text");
+
+                    b.Property<string>("ThresholdDesc")
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)")
+                        .HasColumnName("threshold_desc");
+
+                    b.Property<int>("TriggerCount")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(1)
+                        .HasColumnName("trigger_count");
+
+                    b.Property<DateTime>("TriggerTime")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("trigger_time");
+
+                    b.Property<DateTime>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("updated_at");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("AckBy");
+
+                    b.HasIndex("EventNo")
+                        .IsUnique();
+
+                    b.HasIndex("EventStatus");
+
+                    b.HasIndex("ResolvedBy");
+
+                    b.HasIndex("RuleId");
+
+                    b.HasIndex("TriggerTime");
+
+                    b.ToTable("bi_alert_event", null, t =>
+                        {
+                            t.HasComment("预警事件表");
+                        });
+                });
+
+            modelBuilder.Entity("Bi.Domain.Entities.AlertEventAction", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint")
+                        .HasColumnName("id");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<long>("Id"));
+
+                    b.Property<string>("ActionNote")
+                        .HasMaxLength(1000)
+                        .HasColumnType("character varying(1000)")
+                        .HasColumnName("action_note");
+
+                    b.Property<string>("ActionPayload")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("jsonb")
+                        .HasDefaultValue("{}")
+                        .HasColumnName("action_payload");
+
+                    b.Property<string>("ActionType")
+                        .IsRequired()
+                        .HasMaxLength(30)
+                        .HasColumnType("character varying(30)")
+                        .HasColumnName("action_type");
+
+                    b.Property<long?>("ActionUserId")
+                        .HasColumnType("bigint")
+                        .HasColumnName("action_user_id");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at");
+
+                    b.Property<long>("EventId")
+                        .HasColumnType("bigint")
+                        .HasColumnName("event_id");
+
+                    b.Property<DateTime>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("updated_at");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ActionUserId");
+
+                    b.HasIndex("EventId");
+
+                    b.ToTable("bi_alert_event_action", null, t =>
+                        {
+                            t.HasComment("预警事件处置动作表");
+                        });
+                });
+
+            modelBuilder.Entity("Bi.Domain.Entities.AlertMetricSnapshot", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint")
+                        .HasColumnName("id");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<long>("Id"));
+
+                    b.Property<decimal?>("BaselineValue")
+                        .HasPrecision(20, 4)
+                        .HasColumnType("numeric(20,4)")
+                        .HasColumnName("baseline_value");
+
+                    b.Property<string>("CalcContextJson")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("jsonb")
+                        .HasDefaultValue("{}")
+                        .HasColumnName("calc_context_json");
+
+                    b.Property<decimal?>("ChangePct")
+                        .HasPrecision(10, 4)
+                        .HasColumnType("numeric(10,4)")
+                        .HasColumnName("change_pct");
+
+                    b.Property<decimal?>("CompareValue")
+                        .HasPrecision(20, 4)
+                        .HasColumnType("numeric(20,4)")
+                        .HasColumnName("compare_value");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at");
+
+                    b.Property<decimal?>("CurrentValue")
+                        .HasPrecision(20, 4)
+                        .HasColumnType("numeric(20,4)")
+                        .HasColumnName("current_value");
+
+                    b.Property<string>("DimensionValueJson")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("jsonb")
+                        .HasDefaultValue("{}")
+                        .HasColumnName("dimension_value_json");
+
+                    b.Property<long>("RuleId")
+                        .HasColumnType("bigint")
+                        .HasColumnName("rule_id");
+
+                    b.Property<DateTime>("SnapshotTime")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("snapshot_time");
+
+                    b.Property<DateTime>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("updated_at");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("RuleId", "SnapshotTime");
+
+                    b.ToTable("bi_alert_metric_snapshot", null, t =>
+                        {
+                            t.HasComment("预警指标快照表");
+                        });
+                });
+
+            modelBuilder.Entity("Bi.Domain.Entities.AlertNotificationLog", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint")
+                        .HasColumnName("id");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<long>("Id"));
+
+                    b.Property<string>("ChannelType")
+                        .IsRequired()
+                        .HasMaxLength(20)
+                        .HasColumnType("character varying(20)")
+                        .HasColumnName("channel_type");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at");
+
+                    b.Property<long>("EventId")
+                        .HasColumnType("bigint")
+                        .HasColumnName("event_id");
+
+                    b.Property<string>("ResponseText")
+                        .HasColumnType("text")
+                        .HasColumnName("response_text");
+
+                    b.Property<int>("RetryCount")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(0)
+                        .HasColumnName("retry_count");
+
+                    b.Property<long>("RuleId")
+                        .HasColumnType("bigint")
+                        .HasColumnName("rule_id");
+
+                    b.Property<string>("SendContent")
+                        .HasColumnType("text")
+                        .HasColumnName("send_content");
+
+                    b.Property<string>("SendStatus")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(20)
+                        .HasColumnType("character varying(20)")
+                        .HasDefaultValue("pending")
+                        .HasColumnName("send_status");
+
+                    b.Property<string>("SendTo")
+                        .HasMaxLength(200)
+                        .HasColumnType("character varying(200)")
+                        .HasColumnName("send_to");
+
+                    b.Property<DateTime?>("SentAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("sent_at");
+
+                    b.Property<long?>("SubscriptionId")
+                        .HasColumnType("bigint")
+                        .HasColumnName("subscription_id");
+
+                    b.Property<DateTime>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("updated_at");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("EventId");
+
+                    b.HasIndex("RuleId");
+
+                    b.HasIndex("SendStatus");
+
+                    b.HasIndex("SubscriptionId");
+
+                    b.ToTable("bi_alert_notification_log", null, t =>
+                        {
+                            t.HasComment("预警通知发送日志表");
+                        });
+                });
+
+            modelBuilder.Entity("Bi.Domain.Entities.AlertRule", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint")
+                        .HasColumnName("id");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<long>("Id"));
+
+                    b.Property<string>("CalcSql")
+                        .HasColumnType("text")
+                        .HasColumnName("calc_sql");
+
+                    b.Property<long?>("ChartId")
+                        .HasColumnType("bigint")
+                        .HasColumnName("chart_id");
+
+                    b.Property<string>("ConditionJson")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("jsonb")
+                        .HasDefaultValue("{}")
+                        .HasColumnName("condition_json");
+
+                    b.Property<int>("CooldownMinutes")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(30)
+                        .HasColumnName("cooldown_minutes");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at");
+
+                    b.Property<string>("CronExpr")
+                        .HasMaxLength(100)
+                        .HasColumnType("character varying(100)")
+                        .HasColumnName("cron_expr");
+
+                    b.Property<long?>("DatasetId")
+                        .HasColumnType("bigint")
+                        .HasColumnName("dataset_id");
+
+                    b.Property<long?>("DatasourceId")
+                        .HasColumnType("bigint")
+                        .HasColumnName("datasource_id");
+
+                    b.Property<int>("DedupMinutes")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(60)
+                        .HasColumnName("dedup_minutes");
+
+                    b.Property<string>("DimensionField")
+                        .HasMaxLength(100)
+                        .HasColumnType("character varying(100)")
+                        .HasColumnName("dimension_field");
+
+                    b.Property<int>("IntervalSeconds")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(300)
+                        .HasColumnName("interval_seconds");
+
+                    b.Property<long?>("KpiId")
+                        .HasColumnType("bigint")
+                        .HasColumnName("kpi_id");
+
+                    b.Property<DateTime?>("LastCheckAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("last_check_at");
+
+                    b.Property<string>("MetricField")
+                        .HasMaxLength(100)
+                        .HasColumnType("character varying(100)")
+                        .HasColumnName("metric_field");
+
+                    b.Property<DateTime?>("NextCheckAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("next_check_at");
+
+                    b.Property<string>("NotifyChannels")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("jsonb")
+                        .HasDefaultValue("[]")
+                        .HasColumnName("notify_channels");
+
+                    b.Property<string>("NotifyTemplate")
+                        .HasColumnType("text")
+                        .HasColumnName("notify_template");
+
+                    b.Property<long?>("OwnerUserId")
+                        .HasColumnType("bigint")
+                        .HasColumnName("owner_user_id");
+
+                    b.Property<string>("Remark")
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)")
+                        .HasColumnName("remark");
+
+                    b.Property<string>("RuleCode")
+                        .IsRequired()
+                        .HasMaxLength(50)
+                        .HasColumnType("character varying(50)")
+                        .HasColumnName("rule_code");
+
+                    b.Property<string>("RuleName")
+                        .IsRequired()
+                        .HasMaxLength(200)
+                        .HasColumnType("character varying(200)")
+                        .HasColumnName("rule_name");
+
+                    b.Property<string>("RuleStatus")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(20)
+                        .HasColumnType("character varying(20)")
+                        .HasDefaultValue("enabled")
+                        .HasColumnName("rule_status");
+
+                    b.Property<string>("RuleType")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(30)
+                        .HasColumnType("character varying(30)")
+                        .HasDefaultValue("threshold")
+                        .HasColumnName("rule_type");
+
+                    b.Property<string>("ScheduleType")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(20)
+                        .HasColumnType("character varying(20)")
+                        .HasDefaultValue("interval")
+                        .HasColumnName("schedule_type");
+
+                    b.Property<string>("SeverityLevel")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(20)
+                        .HasColumnType("character varying(20)")
+                        .HasDefaultValue("warning")
+                        .HasColumnName("severity_level");
+
+                    b.Property<string>("StatGranularity")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(20)
+                        .HasColumnType("character varying(20)")
+                        .HasDefaultValue("day")
+                        .HasColumnName("stat_granularity");
+
+                    b.Property<string>("TimeField")
+                        .HasMaxLength(100)
+                        .HasColumnType("character varying(100)")
+                        .HasColumnName("time_field");
+
+                    b.Property<string>("Timezone")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasMaxLength(50)
+                        .HasColumnType("character varying(50)")
+                        .HasDefaultValue("Asia/Shanghai")
+                        .HasColumnName("timezone");
+
+                    b.Property<DateTime>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("updated_at");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ChartId");
+
+                    b.HasIndex("DatasetId");
+
+                    b.HasIndex("DatasourceId");
+
+                    b.HasIndex("KpiId");
+
+                    b.HasIndex("NextCheckAt");
+
+                    b.HasIndex("OwnerUserId");
+
+                    b.HasIndex("RuleCode")
+                        .IsUnique();
+
+                    b.HasIndex("RuleStatus");
+
+                    b.ToTable("bi_alert_rule", null, t =>
+                        {
+                            t.HasComment("预警规则主表");
+                        });
+                });
+
+            modelBuilder.Entity("Bi.Domain.Entities.AlertSubscription", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint")
+                        .HasColumnName("id");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<long>("Id"));
+
+                    b.Property<string>("ChannelTarget")
+                        .HasMaxLength(200)
+                        .HasColumnType("character varying(200)")
+                        .HasColumnName("channel_target");
+
+                    b.Property<string>("ChannelType")
+                        .IsRequired()
+                        .HasMaxLength(20)
+                        .HasColumnType("character varying(20)")
+                        .HasColumnName("channel_type");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at");
+
+                    b.Property<bool>("IsEnabled")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("boolean")
+                        .HasDefaultValue(true)
+                        .HasColumnName("is_enabled");
+
+                    b.Property<long?>("RuleId")
+                        .HasColumnType("bigint")
+                        .HasColumnName("rule_id");
+
+                    b.Property<string>("SeverityFilter")
+                        .IsRequired()
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("jsonb")
+                        .HasDefaultValue("[]")
+                        .HasColumnName("severity_filter");
+
+                    b.Property<long?>("SubscriberId")
+                        .HasColumnType("bigint")
+                        .HasColumnName("subscriber_id");
+
+                    b.Property<string>("SubscriberType")
+                        .IsRequired()
+                        .HasMaxLength(20)
+                        .HasColumnType("character varying(20)")
+                        .HasColumnName("subscriber_type");
+
+                    b.Property<DateTime>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("updated_at");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("RuleId");
+
+                    b.ToTable("bi_alert_subscription", null, t =>
+                        {
+                            t.HasComment("预警订阅表");
+                        });
+                });
+
             modelBuilder.Entity("Bi.Domain.Entities.BiPublish", b =>
                 {
                     b.Property<long>("Id")
@@ -1886,6 +2513,125 @@ namespace Bi.Infrastructure.Migrations
                     b.Navigation("User");
                 });
 
+            modelBuilder.Entity("Bi.Domain.Entities.AlertEvent", b =>
+                {
+                    b.HasOne("Bi.Domain.Entities.SysUser", "AckUser")
+                        .WithMany()
+                        .HasForeignKey("AckBy");
+
+                    b.HasOne("Bi.Domain.Entities.SysUser", "ResolvedUser")
+                        .WithMany()
+                        .HasForeignKey("ResolvedBy");
+
+                    b.HasOne("Bi.Domain.Entities.AlertRule", "Rule")
+                        .WithMany("Events")
+                        .HasForeignKey("RuleId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("AckUser");
+
+                    b.Navigation("ResolvedUser");
+
+                    b.Navigation("Rule");
+                });
+
+            modelBuilder.Entity("Bi.Domain.Entities.AlertEventAction", b =>
+                {
+                    b.HasOne("Bi.Domain.Entities.SysUser", "ActionUser")
+                        .WithMany()
+                        .HasForeignKey("ActionUserId");
+
+                    b.HasOne("Bi.Domain.Entities.AlertEvent", "Event")
+                        .WithMany("Actions")
+                        .HasForeignKey("EventId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("ActionUser");
+
+                    b.Navigation("Event");
+                });
+
+            modelBuilder.Entity("Bi.Domain.Entities.AlertMetricSnapshot", b =>
+                {
+                    b.HasOne("Bi.Domain.Entities.AlertRule", "Rule")
+                        .WithMany("MetricSnapshots")
+                        .HasForeignKey("RuleId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Rule");
+                });
+
+            modelBuilder.Entity("Bi.Domain.Entities.AlertNotificationLog", b =>
+                {
+                    b.HasOne("Bi.Domain.Entities.AlertEvent", "Event")
+                        .WithMany("NotificationLogs")
+                        .HasForeignKey("EventId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("Bi.Domain.Entities.AlertRule", "Rule")
+                        .WithMany()
+                        .HasForeignKey("RuleId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("Bi.Domain.Entities.AlertSubscription", "Subscription")
+                        .WithMany()
+                        .HasForeignKey("SubscriptionId");
+
+                    b.Navigation("Event");
+
+                    b.Navigation("Rule");
+
+                    b.Navigation("Subscription");
+                });
+
+            modelBuilder.Entity("Bi.Domain.Entities.AlertRule", b =>
+                {
+                    b.HasOne("Bi.Domain.Entities.Chart", "Chart")
+                        .WithMany()
+                        .HasForeignKey("ChartId");
+
+                    b.HasOne("Bi.Domain.Entities.Dataset", "Dataset")
+                        .WithMany()
+                        .HasForeignKey("DatasetId");
+
+                    b.HasOne("Bi.Domain.Entities.Datasource", "Datasource")
+                        .WithMany()
+                        .HasForeignKey("DatasourceId");
+
+                    b.HasOne("Bi.Domain.Entities.KpiDefinition", "Kpi")
+                        .WithMany()
+                        .HasForeignKey("KpiId");
+
+                    b.HasOne("Bi.Domain.Entities.SysUser", "OwnerUser")
+                        .WithMany()
+                        .HasForeignKey("OwnerUserId");
+
+                    b.Navigation("Chart");
+
+                    b.Navigation("Dataset");
+
+                    b.Navigation("Datasource");
+
+                    b.Navigation("Kpi");
+
+                    b.Navigation("OwnerUser");
+                });
+
+            modelBuilder.Entity("Bi.Domain.Entities.AlertSubscription", b =>
+                {
+                    b.HasOne("Bi.Domain.Entities.AlertRule", "Rule")
+                        .WithMany("Subscriptions")
+                        .HasForeignKey("RuleId")
+                        .OnDelete(DeleteBehavior.Cascade);
+
+                    b.Navigation("Rule");
+                });
+
             modelBuilder.Entity("Bi.Domain.Entities.BiReportItem", b =>
                 {
                     b.HasOne("Bi.Domain.Entities.Chart", "Chart")
@@ -2105,6 +2851,22 @@ namespace Bi.Infrastructure.Migrations
             modelBuilder.Entity("Bi.Domain.Entities.AiSession", b =>
                 {
                     b.Navigation("Messages");
+                });
+
+            modelBuilder.Entity("Bi.Domain.Entities.AlertEvent", b =>
+                {
+                    b.Navigation("Actions");
+
+                    b.Navigation("NotificationLogs");
+                });
+
+            modelBuilder.Entity("Bi.Domain.Entities.AlertRule", b =>
+                {
+                    b.Navigation("Events");
+
+                    b.Navigation("MetricSnapshots");
+
+                    b.Navigation("Subscriptions");
                 });
 
             modelBuilder.Entity("Bi.Domain.Entities.BiReport", b =>
