@@ -9,6 +9,7 @@ import {
   updateDataset,
   deleteDataset,
   previewDataset,
+  syncDatasetFields,
   type Dataset,
   type DatasetField,
   type ColumnInfo
@@ -122,15 +123,7 @@ async function handlePreview() {
     if (res.code === 0 && res.data) {
       previewColumns.value = res.data.columns
       previewRows.value = res.data.rows
-      // 自动生成字段 - 包含完整信息
-      form.value.fields = res.data.columns.map((col, i) => ({
-        fieldName: col.name,
-        fieldAlias: col.name, // 默认别名与字段名相同
-        dataType: col.dataType,
-        role: 'dim' as const, // 默认为维度
-        aggType: 'none', // 默认无聚合
-        sortOrder: i
-      }))
+      // 注意：预览只看数据，不再覆盖字段表（字段由"保存后自动同步"维护，人工设置不丢失）
       ElMessage.success(`预览成功，共${res.data.totalRows}行`)
     } else {
       ElMessage.error(res.message || '预览失败')
@@ -139,6 +132,17 @@ async function handlePreview() {
     console.error(e)
   } finally {
     previewing.value = false
+  }
+}
+
+// 按真实输出列同步字段（保留人工设置的别名/角色/聚合）
+async function doSyncFields(datasetId: number) {
+  const res = await syncDatasetFields(datasetId)
+  if (res.code === 0) {
+    form.value.fields = res.data || []
+    ElMessage.success(res.message || '字段同步完成')
+  } else {
+    ElMessage.error(res.message || '字段同步失败')
   }
 }
 
@@ -160,7 +164,8 @@ async function handleSave() {
     if (form.value.id) {
       const res = await updateDataset(form.value.id, payload)
       if (res.code === 0) {
-        ElMessage.success('保存成功')
+        // 保存后按真实输出列同步字段（人工设置的别名/角色/聚合由后端保留）
+        await doSyncFields(form.value.id)
         dialogVisible.value = false
         loadList()
       } else {
@@ -169,7 +174,9 @@ async function handleSave() {
     } else {
       const res = await createDataset(payload)
       if (res.code === 0) {
-        ElMessage.success('创建成功')
+        const newId = res.data as number
+        // 新建后立即同步字段，自动生成字段表
+        await doSyncFields(newId)
         dialogVisible.value = false
         loadList()
       } else {

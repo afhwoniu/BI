@@ -18,11 +18,13 @@ public partial class DatasetController : ControllerBase
 {
     private readonly BiDbContext _db;
     private readonly IBusinessSqlGateway _sqlGateway;
+    private readonly ILogger<DatasetController> _logger;
 
-    public DatasetController(BiDbContext db, IBusinessSqlGateway sqlGateway)
+    public DatasetController(BiDbContext db, IBusinessSqlGateway sqlGateway, ILogger<DatasetController> logger)
     {
         _db = db;
         _sqlGateway = sqlGateway;
+        _logger = logger;
     }
 
     /// <summary>
@@ -190,6 +192,122 @@ public partial class DatasetController : ControllerBase
         _db.Datasets.Remove(entity);
         await _db.SaveChangesAsync();
         return Ok(ApiResponse<bool>.Success(true));
+    }
+
+    /// <summary>
+    /// 按数据集 SQL 的真实输出列同步字段：新增缺失列、删除已不存在的列；
+    /// 相同字段名的人工设置（别名/角色/聚合/类型）全部保留，仅修正排序与底层类型。
+    /// </summary>
+    [HttpPost("{id}/sync-fields")]
+    public async Task<ActionResult<ApiResponse<List<DatasetFieldDto>>>> SyncFields(long id)
+    {
+        var dataset = await _db.Datasets.Include(d => d.Fields).FirstOrDefaultAsync(d => d.Id == id);
+        if (dataset == null)
+            return Ok(ApiResponse<List<DatasetFieldDto>>.Fail("数据集不存在", 404));
+
+        var datasource = await _db.Datasources.FindAsync(dataset.DatasourceId);
+        if (datasource == null)
+            return Ok(ApiResponse<List<DatasetFieldDto>>.Fail("数据源不存在"));
+
+        try
+        {
+            // 执行数据集 SQL 取真实输出列（只取 1 行，目的仅为列名与列类型）
+            var result = await _sqlGateway.ExecuteAsync(new BusinessQueryRequest
+            {
+                Sql = dataset.SqlText,
+                MaxRows = 1,
+                DatasourceType = datasource.Type,
+                ConnString = datasource.ConnString,
+                DatasourceId = datasource.Id,
+                Purpose = "DatasetSync",
+                UserId = CurrentUser.Id(HttpContext)
+            });
+
+            var existing = dataset.Fields.ToDictionary(f => f.FieldName, StringComparer.OrdinalIgnoreCase);
+            var synced = new List<DatasetField>();
+            var added = 0;
+            var removed = 0;
+
+            for (int i = 0; i < result.Columns.Count; i++)
+            {
+                var colName = result.Columns[i];
+                var colType = i < result.ColumnTypes.Count ? result.ColumnTypes[i] : "";
+
+                if (existing.TryGetValue(colName, out var f))
+                {
+                    // 保留人工设置：别名/角色/聚合不动，仅同步底层类型与排序
+                    f.DataType = colType;
+                    f.SortOrder = i;
+                    f.UpdatedAt = DateTime.UtcNow;
+                    synced.Add(f);
+                }
+                else
+                {
+                    // 新列：按类型给默认角色与聚合（度量默认求和，其余为维度）
+                    var isNumeric = IsNumericColumnType(colType);
+                    synced.Add(new DatasetField
+                    {
+                        DatasetId = dataset.Id,
+                        FieldName = colName,
+                        FieldAlias = colName,
+                        DataType = colType,
+                        Role = isNumeric ? "measure" : "dim",
+                        AggType = isNumeric ? "sum" : "none",
+                        SortOrder = i,
+                        CreatedAt = DateTime.UtcNow,
+                        UpdatedAt = DateTime.UtcNow
+                    });
+                    _db.DatasetFields.Add(synced[^1]);
+                    added++;
+                }
+            }
+
+            var liveNames = result.Columns.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var removedFields = dataset.Fields.Where(f => !liveNames.Contains(f.FieldName)).ToList();
+            if (removedFields.Count > 0)
+            {
+                _db.DatasetFields.RemoveRange(removedFields);
+                removed = removedFields.Count;
+            }
+
+            foreach (var f in synced.Where(x => x.Id == 0)) _db.DatasetFields.Add(f);
+            await _db.SaveChangesAsync();
+
+            if (added > 0 || removed > 0)
+                _logger.LogInformation("数据集字段已同步: datasetId={DatasetId}, 新增={Added}, 移除={Removed}, 总数={Total}",
+                    dataset.Id, added, removed, synced.Count);
+
+            return Ok(ApiResponse<List<DatasetFieldDto>>.Success(synced
+                .OrderBy(f => f.SortOrder)
+                .Select(f => new DatasetFieldDto
+                {
+                    Id = f.Id,
+                    FieldName = f.FieldName,
+                    FieldAlias = f.FieldAlias,
+                    DataType = f.DataType,
+                    Role = f.Role,
+                    AggType = f.AggType,
+                    SortOrder = f.SortOrder
+                }).ToList(), $"字段同步完成：新增 {added}，移除 {removed}，共 {synced.Count} 个字段"));
+        }
+        catch (BusinessSqlRejectException ex)
+        {
+            return Ok(ApiResponse<List<DatasetFieldDto>>.Fail(ex.Message));
+        }
+        catch (Exception ex)
+        {
+            return Ok(ApiResponse<List<DatasetFieldDto>>.Fail($"字段同步失败: {ex.Message}"));
+        }
+    }
+
+    /// <summary>按底层列类型判断是否数值列（度量）</summary>
+    private static bool IsNumericColumnType(string dataType)
+    {
+        if (string.IsNullOrEmpty(dataType)) return false;
+        var t = dataType.ToLowerInvariant();
+        return t.Contains("int") || t.Contains("numeric") || t.Contains("decimal")
+            || t.Contains("double") || t.Contains("float") || t.Contains("real")
+            || t == "number" || t == "money" || t == "smallmoney" || t == "bit";
     }
 
     /// <summary>

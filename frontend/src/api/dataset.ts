@@ -88,3 +88,8 @@ export function previewDataset(data: DatasetPreview) {
   return request.post<PreviewResult>('/dataset/preview', data)
 }
 
+// 按数据集 SQL 真实输出列同步字段（保留人工设置的别名/角色/聚合）
+export function syncDatasetFields(id: number) {
+  return request.post<DatasetField[]>(`/dataset/${id}/sync-fields`)
+}
+
