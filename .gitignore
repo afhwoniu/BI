@@ -20,8 +20,8 @@ TestResults/
 **/npm-debug.log*
 **/yarn-error.log*
 **/.pnpm-debug.log*
-**/auto-imports.d.ts
-**/components.d.ts
+# auto-imports.d.ts / components.d.ts 入库：干净克隆后 vue-tsc 需要它们做类型检查
+*.tsbuildinfo
 
 # ===== 桌面端 WebView2 缓存 =====
 **/*.WebView2/
