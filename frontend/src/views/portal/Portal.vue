@@ -48,7 +48,14 @@
                 <div v-for="item in page.items" :key="item.id" class="report-item" :style="getItemStyle(item)">
                   <div v-if="item.itemType === 'text'" v-html="item.textContent"></div>
                   <div v-else-if="item.itemType === 'image'"><img :src="item.imageUrl" /></div>
-                  <div v-else class="chart-placeholder">图表 #{{ item.chartId }}</div>
+                  <div v-else-if="item.chartId" class="chart-real">
+                    <ChartRenderer
+                      :type="chartTypeById.get(item.chartId) || 'bar'"
+                      :result="chartData.get(item.chartId) || null"
+                      :spec="chartSpec.get(item.chartId) || null"
+                      :height="240"
+                    />
+                  </div>
                 </div>
               </div>
             </div>
@@ -58,7 +65,12 @@
             <div v-for="item in currentContent.items" :key="item.id" class="panel-item">
               <el-card>
                 <template #header>{{ item.chartName }}</template>
-                <div class="chart-placeholder">{{ item.chartType }} 图表</div>
+                <ChartRenderer
+                  :type="item.chartType || 'bar'"
+                  :result="chartData.get(item.chartId) || null"
+                  :spec="chartSpec.get(item.chartId) || null"
+                  :height="260"
+                />
               </el-card>
             </div>
           </div>
@@ -66,7 +78,12 @@
           <div v-else-if="currentType === 'chart'" class="chart-view">
             <el-card>
               <template #header>{{ currentContent.name }}</template>
-              <div class="chart-placeholder">{{ currentContent.chartType }} 图表</div>
+              <ChartRenderer
+                :type="currentContent.chartType || 'bar'"
+                :result="chartData.get(currentContent.id) || null"
+                :spec="chartSpec.get(currentContent.id) || null"
+                :height="380"
+              />
             </el-card>
           </div>
         </div>
@@ -77,7 +94,10 @@
 
 <script setup lang="ts">
 import { ref, onMounted } from 'vue'
-import { getPortalMenus, viewByToken, type MenuItem } from '@/api/menu'
+import { ElMessage } from 'element-plus'
+import { getPortalMenus, viewByToken, queryByToken, type MenuItem } from '@/api/menu'
+import type { ChartQueryResult } from '@/api/chart'
+import ChartRenderer from '@/components/chart/ChartRenderer.vue'
 
 const menuTree = ref<MenuItem[]>([])
 const activeMenu = ref('')
@@ -85,6 +105,44 @@ const currentTitle = ref('欢迎')
 const currentType = ref('')
 const currentContent = ref<any>(null)
 const loading = ref(false)
+
+/** 图表查询结果缓存（chartId → result/spec/type） */
+const chartData = ref<Map<number, ChartQueryResult>>(new Map())
+const chartSpec = ref<Map<number, any>>(new Map())
+const chartTypeById = ref<Map<number, string>>(new Map())
+
+/** 用发布 token 拉取某图表数据（匿名通道） */
+async function fetchChartData(token: string, chartId: number, chartType?: string) {
+  if (chartData.value.has(chartId)) return
+  try {
+    const res = await queryByToken(token, chartId)
+    if (res.code === 0 && res.data) {
+      chartData.value.set(chartId, res.data)
+      if (res.data.specJson) chartSpec.value.set(chartId, JSON.parse(res.data.specJson))
+      if (chartType) chartTypeById.value.set(chartId, chartType)
+    }
+  } catch (e) {
+    console.warn('门户图表取数失败:', chartId, e)
+  }
+}
+
+function prefetchCharts(token: string, data: any) {
+  chartData.value = new Map()
+  chartSpec.value = new Map()
+  if (data.objectType === 'panel' && data.content?.items) {
+    for (const item of data.content.items) {
+      if (item.chartId) fetchChartData(token, item.chartId, item.chartType)
+    }
+  } else if (data.objectType === 'chart' && data.content?.id) {
+    fetchChartData(token, data.content.id, data.content.chartType)
+  } else if (data.objectType === 'report' && data.content?.pages) {
+    for (const page of data.content.pages) {
+      for (const item of page.items || []) {
+        if (item.chartId) fetchChartData(token, item.chartId)
+      }
+    }
+  }
+}
 
 // 扁平化菜单用于查找
 const menuMap = ref<Map<number, MenuItem>>(new Map())
@@ -117,11 +175,14 @@ async function handleMenuSelect(index: string) {
   if (menu.menuType === 'publish' && (menu as any).publishToken) {
     loading.value = true
     try {
-      const res = await viewByToken((menu as any).publishToken)
+      const token = (menu as any).publishToken
+      const res = await viewByToken(token)
       currentType.value = res.data.objectType
       currentContent.value = res.data.content
-    } catch (e) {
-      console.error(e)
+      prefetchCharts(token, res.data)
+    } catch (e: any) {
+      if (e.response?.data?.message) ElMessage.warning(e.response.data.message)
+      else console.error(e)
     } finally {
       loading.value = false
     }

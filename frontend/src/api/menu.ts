@@ -1,4 +1,5 @@
 import request from './request'
+import type { ChartQueryResult, FilterCondition } from './chart'
 
 // 菜单项
 export interface MenuItem {
@@ -124,3 +125,8 @@ export function viewByToken(token: string, password?: string) {
   return request.get<any>(`/portal/view/${token}${params}`)
 }
 
+
+// 门户匿名取数（token 即授权，图表必须属于该发布对象）
+export function queryByToken(token: string, chartId: number, filters?: FilterCondition[]) {
+  return request.post<ChartQueryResult>(`/portal/query/${token}`, { chartId, filters })
+}

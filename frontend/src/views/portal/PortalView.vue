@@ -38,7 +38,14 @@
               <div v-for="item in page.items" :key="item.id" class="report-item">
                 <div v-if="item.itemType === 'text'" v-html="item.textContent"></div>
                 <div v-else-if="item.itemType === 'image'"><img :src="item.imageUrl" style="max-width: 100%;" /></div>
-                <div v-else class="chart-placeholder">图表 #{{ item.chartId }}</div>
+                <div v-else-if="item.chartId" class="chart-real">
+                  <ChartRenderer
+                    :type="chartTypeById.get(item.chartId) || 'bar'"
+                    :result="chartData.get(item.chartId) || null"
+                    :spec="chartSpec.get(item.chartId) || null"
+                    :height="240"
+                  />
+                </div>
               </div>
             </div>
           </div>
@@ -48,7 +55,12 @@
           <div class="panel-grid">
             <el-card v-for="item in content.content?.items" :key="item.id" class="panel-card">
               <template #header>{{ item.chartName }}</template>
-              <div class="chart-placeholder">{{ item.chartType }} 图表</div>
+              <ChartRenderer
+                :type="item.chartType || 'bar'"
+                :result="chartData.get(item.chartId) || null"
+                :spec="chartSpec.get(item.chartId) || null"
+                :height="260"
+              />
             </el-card>
           </div>
         </div>
@@ -56,7 +68,12 @@
         <div v-else-if="content.objectType === 'chart'" class="chart-content">
           <el-card>
             <template #header>{{ content.content?.name }}</template>
-            <div class="chart-placeholder large">{{ content.content?.chartType }} 图表</div>
+            <ChartRenderer
+              :type="content.content?.chartType || 'bar'"
+              :result="chartData.get(content.content?.id) || null"
+              :spec="chartSpec.get(content.content?.id) || null"
+              :height="380"
+            />
           </el-card>
         </div>
       </div>
@@ -72,7 +89,9 @@
 <script setup lang="ts">
 import { ref, onMounted } from 'vue'
 import { useRoute } from 'vue-router'
-import { viewByToken } from '@/api/menu'
+import { viewByToken, queryByToken } from '@/api/menu'
+import type { ChartQueryResult } from '@/api/chart'
+import ChartRenderer from '@/components/chart/ChartRenderer.vue'
 
 const route = useRoute()
 const token = route.params.token as string
@@ -83,6 +102,42 @@ const password = ref('')
 const errorMsg = ref('')
 const content = ref<any>(null)
 
+const chartData = ref<Map<number, ChartQueryResult>>(new Map())
+const chartSpec = ref<Map<number, any>>(new Map())
+const chartTypeById = ref<Map<number, string>>(new Map())
+
+async function fetchChartData(chartId: number, chartType?: string) {
+  if (chartData.value.has(chartId)) return
+  try {
+    const res = await queryByToken(token, chartId)
+    if (res.code === 0 && res.data) {
+      chartData.value.set(chartId, res.data)
+      if (res.data.specJson) chartSpec.value.set(chartId, JSON.parse(res.data.specJson))
+      if (chartType) chartTypeById.value.set(chartId, chartType)
+    }
+  } catch (e) {
+    console.warn('门户图表取数失败:', chartId, e)
+  }
+}
+
+function prefetchCharts(data: any) {
+  chartData.value = new Map()
+  chartSpec.value = new Map()
+  if (data.objectType === 'panel' && data.content?.items) {
+    for (const item of data.content.items) {
+      if (item.chartId) fetchChartData(item.chartId, item.chartType)
+    }
+  } else if (data.objectType === 'chart' && data.content?.id) {
+    fetchChartData(data.content.id, data.content.chartType)
+  } else if (data.objectType === 'report' && data.content?.pages) {
+    for (const page of data.content.pages) {
+      for (const item of page.items || []) {
+        if (item.chartId) fetchChartData(item.chartId)
+      }
+    }
+  }
+}
+
 onMounted(() => loadContent())
 
 async function loadContent() {
@@ -92,6 +147,7 @@ async function loadContent() {
     const res = await viewByToken(token, password.value || undefined)
     content.value = res.data
     needPassword.value = false
+    prefetchCharts(res.data)
   } catch (e: any) {
     if (e.response?.data?.needPassword) {
       needPassword.value = true

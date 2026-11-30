@@ -1,8 +1,13 @@
+using Bi.Api.Models;
+using Bi.Application.Charts;
+using Bi.Application.Services;
+using Bi.Application.Sql;
+using Bi.Infrastructure.Data;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
-using Bi.Infrastructure.Data;
 using System.Security.Claims;
+using System.Text.Json;
 
 namespace Bi.Api.Controllers;
 
@@ -14,10 +19,12 @@ namespace Bi.Api.Controllers;
 public class PortalController : ControllerBase
 {
     private readonly BiDbContext _db;
+    private readonly IBusinessSqlGateway _sqlGateway;
 
-    public PortalController(BiDbContext db)
+    public PortalController(BiDbContext db, IBusinessSqlGateway sqlGateway)
     {
         _db = db;
+        _sqlGateway = sqlGateway;
     }
 
     /// <summary>
@@ -204,6 +211,122 @@ public class PortalController : ControllerBase
         return new { chart.Id, chart.Name, chart.ChartType, chart.ConfigJson };
     }
 
+    /// <summary>
+    /// 门户匿名取数通道：token 即授权。
+    /// 仅允许查询该发布对象内的图表（panel 的子项 / chart 本身），经统一 SQL 网关执行（校验/限行/审计）。
+    /// </summary>
+    [HttpPost("query/{token}")]
+    public async Task<IActionResult> QueryByToken(string token, [FromBody] PortalQueryDto dto)
+    {
+        if (dto?.ChartId is not long chartId)
+            return BadRequest(new { code = 400, message = "缺少图表ID" });
+
+        var publish = await _db.Publishes.FirstOrDefaultAsync(p => p.AccessToken == token);
+        if (publish == null || !publish.IsEnabled)
+            return NotFound(new { code = 404, message = "内容不存在或链接已失效" });
+        if (publish.ExpireAt.HasValue && publish.ExpireAt < DateTime.UtcNow)
+            return BadRequest(new { code = 400, message = "该链接已过期" });
+
+        // 校验该图表确实属于此发布对象
+        var belongs = publish.ObjectType switch
+        {
+            "chart" => publish.ObjectId == chartId,
+            "panel" => await _db.PanelItems.AnyAsync(i => i.PanelId == publish.ObjectId && i.ChartId == chartId),
+            "report" => await _db.ReportItems.AnyAsync(i => i.Page!.ReportId == publish.ObjectId && i.ChartId == chartId),
+            _ => false
+        };
+        if (!belongs)
+            return BadRequest(new { code = 400, message = "该图表不属于此发布内容" });
+
+        var chart = await _db.Charts
+            .Include(c => c.Dataset).ThenInclude(d => d!.Datasource)
+            .Include(c => c.Dataset).ThenInclude(d => d!.Fields)
+            .FirstOrDefaultAsync(c => c.Id == chartId);
+        if (chart?.Dataset?.Datasource == null)
+            return NotFound(new { code = 404, message = "图表或关联数据无效" });
+
+        try
+        {
+            var spec = ChartSpecV2Parser.Parse(chart.ConfigJson);
+            var allowedFields = BuildChartAllowedFields(chart.Dataset.Fields);
+            var external = dto.Filters?
+                .Select(f => new ChartFilterSpec { Field = f.Field, Operator = f.Operator, Value = f.Value })
+                .ToList();
+
+            var plan = ChartQueryEngine.BuildPlan(spec, chart.Dataset.SqlText, chart.Dataset.Datasource.Type,
+                external, allowedFields, userId: null, chartId: chartId, datasourceId: chart.Dataset.Datasource.Id);
+
+            var gw = await _sqlGateway.ExecuteAsync(new BusinessQueryRequest
+            {
+                Sql = plan.MainSql,
+                Parameters = plan.Parameters,
+                MaxRows = 5000,
+                DatasourceType = chart.Dataset.Datasource.Type,
+                ConnString = chart.Dataset.Datasource.ConnString,
+                DatasourceId = chart.Dataset.Datasource.Id,
+                ChartId = chartId,
+                Purpose = "PortalQuery",
+                UserId = null
+            });
+
+            var rows = gw.Rows;
+            if (plan.OtherSql != null && plan.NeedOtherWhenFull && rows.Count == plan.TopNRows)
+            {
+                var other = await _sqlGateway.ExecuteAsync(new BusinessQueryRequest
+                {
+                    Sql = plan.OtherSql,
+                    Parameters = plan.OtherParameters,
+                    MaxRows = 2,
+                    DatasourceType = chart.Dataset.Datasource.Type,
+                    ConnString = chart.Dataset.Datasource.ConnString,
+                    DatasourceId = chart.Dataset.Datasource.Id,
+                    ChartId = chartId,
+                    Purpose = "PortalQueryOther",
+                    UserId = null
+                });
+                var otherRow = other.Rows.FirstOrDefault();
+                if (otherRow != null) rows.Add(otherRow);
+            }
+
+            var result2 = ChartQueryEngine.Reshape(spec, chart.Dataset.Datasource.Type, rows, null, null, null);
+            var resp = new ChartQueryResult
+            {
+                Categories = result2.Categories,
+                Series = result2.Series.Select(s => new SeriesData { Name = s.Name, Data = s.Data }).ToList(),
+                RawData = result2.RawData,
+                YoySeries = result2.YoySeries?.Select(s => new SeriesData { Name = s.Name, Data = s.Data }).ToList(),
+                MomSeries = result2.MomSeries?.Select(s => new SeriesData { Name = s.Name, Data = s.Data }).ToList(),
+                SpecJson = ChartSpecV2Parser.Serialize(spec),
+                Truncated = result2.Truncated
+            };
+
+            // 更新访问统计（轻量：仅计数）
+            publish.ViewCount++;
+            publish.LastViewedAt = DateTime.UtcNow;
+            await _db.SaveChangesAsync();
+
+            return Ok(new { code = 0, message = "success", data = resp });
+        }
+        catch (Exception ex)
+        {
+            return Ok(new { code = -1, message = $"查询失败: {ex.Message}" });
+        }
+    }
+
+    /// <summary>
+    /// 构建图表字段白名单（与 ChartController 相同逻辑）
+    /// </summary>
+    private static HashSet<string>? BuildChartAllowedFields(IEnumerable<Bi.Domain.Entities.DatasetField> fields)
+    {
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var f in fields)
+        {
+            if (!string.IsNullOrWhiteSpace(f.FieldName)) set.Add(f.FieldName);
+            if (!string.IsNullOrWhiteSpace(f.FieldAlias)) set.Add(f.FieldAlias);
+        }
+        return set;
+    }
+
     private List<object> BuildTree(List<Bi.Domain.Entities.SysMenu> menus, long parentId)
     {
         return menus
@@ -234,3 +357,13 @@ public class PortalController : ControllerBase
     }
 }
 
+
+/// <summary>门户匿名取数请求</summary>
+public class PortalQueryDto
+{
+    /// <summary>图表ID（必须属于该发布对象）</summary>
+    public long ChartId { get; set; }
+
+    /// <summary>筛选条件（参数化执行）</summary>
+    public List<FilterCondition>? Filters { get; set; }
+}
