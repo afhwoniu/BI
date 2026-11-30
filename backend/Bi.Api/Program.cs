@@ -40,6 +40,9 @@ builder.Services.AddScoped<ISlowQueryService, SlowQueryService>();
 // 注册业务库SQL统一网关（所有业务数据源SQL执行必须经由网关：校验/限行/超时/审计）
 builder.Services.AddScoped<IBusinessSqlGateway, BusinessSqlGateway>();
 
+// 数据权限（阶段0占位：不限制；阶段4替换为基于角色数据范围的真实实现）
+builder.Services.AddScoped<Bi.Application.Permissions.IDataPermissionService, Bi.Application.Permissions.NoopDataPermissionService>();
+
 // 注册备份还原服务
 builder.Services.AddScoped<IBackupService, BackupService>();
 
