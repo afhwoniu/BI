@@ -1949,6 +1949,10 @@ namespace Bi.Infrastructure.Migrations
                         .HasColumnType("bigint")
                         .HasColumnName("chart_id");
 
+                    b.Property<string>("ConfigJson")
+                        .HasColumnType("jsonb")
+                        .HasColumnName("config_json");
+
                     b.Property<DateTime>("CreatedAt")
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("created_at");

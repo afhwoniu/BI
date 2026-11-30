@@ -1,22 +1,31 @@
 <script setup lang="ts">
-import { ref, onMounted, nextTick, onUnmounted, computed } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { ref, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
+import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { ArrowLeft } from '@element-plus/icons-vue'
-import * as echarts from 'echarts'
-import { getPanelDetail, type PanelItem } from '@/api/panel'
-import { queryChart, type FilterCondition } from '@/api/chart'
-
-// 使用 grid-layout-plus (Vue 3 兼容版)
-import { GridLayout, GridItem } from 'grid-layout-plus'
+import { RefreshRight, Connection } from '@element-plus/icons-vue'
+import { getPanelDetail, parsePanelConfig, parseItemBindings, type PanelItem } from '@/api/panel'
+import { queryChart, type ChartQueryResult, type FilterCondition } from '@/api/chart'
+import ChartRenderer from '@/components/chart/ChartRenderer.vue'
 
 const route = useRoute()
-const router = useRouter()
-const loading = ref(true)
+const panelId = Number(route.params.id)
+
+const loading = ref(false)
 const panelName = ref('')
 const panelType = ref('pc_dashboard')
-const chartInstances = ref<Map<string, echarts.ECharts>>(new Map())
 
+/** 筛选器角色（面板级） */
+interface FilterRole {
+  id: string
+  label: string
+  role: string
+  type: 'input' | 'select' | 'date' | 'daterange'
+  options?: string[]
+}
+const filterRoles = ref<FilterRole[]>([])
+const linkageEnabled = ref(true)
+
+/** 画布项（含 v2 绑定） */
 interface CanvasItem {
   i: string
   chartId: number
@@ -26,107 +35,165 @@ interface CanvasItem {
   y: number
   w: number
   h: number
+  bindings: Record<string, string>
+  /** 该图表 v2 定义（联动取行维度字段用） */
+  spec?: any | null
+  /** 该图表数据集字段名（联动白名单提示用，可不填） */
 }
+
 const canvasItems = ref<CanvasItem[]>([])
+const results = ref<Map<string, ChartQueryResult>>(new Map())
+const skipHints = ref<Map<string, string[]>>(new Map())
+const chartEls = new Map<string, HTMLElement>()
+const containerRefs = ref<Map<string, HTMLElement>>(new Map())
 
 const gridConfig = computed(() => {
-  const configs: Record<string, { colNum: number; rowHeight: number; margin: [number, number] }> = {
-    pc_dashboard: { colNum: 12, rowHeight: 30, margin: [10, 10] },
-    big_screen: { colNum: 24, rowHeight: 20, margin: [8, 8] },
-    mobile: { colNum: 4, rowHeight: 40, margin: [8, 8] }
+  switch (panelType.value) {
+    case 'big_screen': return { colNum: 24, rowHeight: 20, margin: [8, 8] as [number, number] }
+    case 'mobile': return { colNum: 4, rowHeight: 40, margin: [8, 8] as [number, number] }
+    default: return { colNum: 12, rowHeight: 30, margin: [10, 10] as [number, number] }
   }
-  return configs[panelType.value] || configs.pc_dashboard
 })
 
-const urlFilters = computed<FilterCondition[]>(() => {
-  const filters: FilterCondition[] = []
+// ---------- 筛选值 ----------
+
+const filterValues = ref<Record<string, any>>({})
+
+/** URL 参数：?f.<roleId>=value（daterange 用逗号分隔）；兼容旧 filter_<field>_<op> */
+const urlFilters = ref<FilterCondition[]>([])
+
+function parseUrlParams() {
   const query = route.query
-  for (const key in query) {
-    if (key.startsWith('filter_')) {
+  for (const [key, val] of Object.entries(query)) {
+    if (typeof val !== 'string' || !val) continue
+    if (key.startsWith('f.')) {
+      const roleId = key.slice(2)
+      const fr = filterRoles.value.find(x => x.id === roleId)
+      if (fr?.type === 'daterange') {
+        const parts = val.split(',')
+        if (parts.length === 2) filterValues.value[roleId] = parts
+      } else {
+        filterValues.value[roleId] = val
+      }
+    } else if (key.startsWith('filter_')) {
+      // 旧参数兼容：filter_<field>[_<op>]
       const rest = key.substring(7)
       const parts = rest.split('_')
       let field = rest
       let operator = '='
-
-      const lastPart = parts[parts.length - 1]?.toLowerCase()
-      const opMap: Record<string, string> = {
-        'eq': '=', 'ne': '!=', 'gt': '>', 'lt': '<',
-        'gte': '>=', 'lte': '<=', 'like': 'like', 'in': 'in'
-      }
+      const opMap: Record<string, string> = { eq: '=', ne: '!=', gt: '>', lt: '<', gte: '>=', lte: '<=', like: 'like', in: 'in' }
+      const lastPart = parts[parts.length - 1]
       if (opMap[lastPart]) {
         operator = opMap[lastPart]
         field = parts.slice(0, -1).join('_')
       }
-
-      let value: any = query[key]
-      if (operator === 'in' && typeof value === 'string') {
-        value = value.split(',')
-      }
-
-      filters.push({ field, operator, value })
+      let value: any = val
+      if (operator === 'in' && typeof val === 'string') value = val.split(',')
+      if (field && value !== '') urlFilters.value.push({ field, operator, value })
     }
   }
-  return filters
-})
-
-onMounted(async () => {
-  const id = Number(route.params.id)
-  if (!id) {
-    ElMessage.error('面板ID无效')
-    return
-  }
-  await loadPanel(id)
-})
-
-onUnmounted(() => {
-  chartInstances.value.forEach(c => c.dispose())
-  chartInstances.value.clear()
-})
-
-interface GlobalFilter {
-  id: string
-  label: string
-  field: string
-  type: 'input' | 'select' | 'date' | 'daterange'
-  options?: string | string[]
-  defaultValue?: any
 }
-const globalFilters = ref<GlobalFilter[]>([])
 
-const filterValues = ref<Record<string, any>>({})
+/** 组装某图表的筛选条件：绑定字段的角色筛选 + URL 筛选 + 联动筛选 */
+function buildFilters(item: CanvasItem): { filters: FilterCondition[]; unbound: string[] } {
+  const filters: FilterCondition[] = [...urlFilters.value]
+  const unbound: string[] = []
 
-async function loadPanel(id: number) {
+  for (const fr of filterRoles.value) {
+    const val = filterValues.value[fr.id]
+    const hasValue = Array.isArray(val) ? val.length === 2 : (val !== undefined && val !== '' && val !== null)
+    if (!hasValue) continue
+
+    const field = item.bindings[fr.id]
+    if (!field) {
+      unbound.push(fr.label)
+      continue
+    }
+    if (fr.type === 'daterange' && Array.isArray(val) && val.length === 2) {
+      filters.push({ field, operator: 'between', value: val })
+    } else if (fr.type === 'date') {
+      filters.push({ field, operator: '=', value: val })
+    } else if (fr.type === 'select' && Array.isArray(val)) {
+      filters.push({ field, operator: 'in', value: val })
+    } else {
+      filters.push({ field, operator: '=', value: val })
+    }
+  }
+
+  // 点击联动
+  if (linkageEnabled.value && linkage.value && linkage.value.sourceItem !== item.i) {
+    filters.push({ field: linkage.value.field, operator: '=', value: linkage.value.value })
+  }
+
+  return { filters, unbound }
+}
+
+// ---------- 联动 ----------
+
+interface LinkageState { sourceItem: string; field: string; value: string }
+const linkage = ref<LinkageState | null>(null)
+
+function handleChartClick(itemKey: string, payload: { category: string }) {
+  const source = canvasItems.value.find(i => i.i === itemKey)
+  if (!source) return
+  const spec = results.value.get(itemKey)?.specJson
+    ? JSON.parse(results.value.get(itemKey)!.specJson!)
+    : null
+  const field = spec?.dimensions?.[0]?.field
+  if (!field || !payload.category) return
+
+  if (linkage.value && linkage.value.sourceItem === itemKey
+      && linkage.value.field === field && linkage.value.value === payload.category) {
+    linkage.value = null // 再次点击取消
+  } else {
+    linkage.value = { sourceItem: itemKey, field, value: payload.category }
+  }
+  refreshOthers(itemKey)
+}
+
+function clearLinkage() {
+  linkage.value = null
+  applyFilters()
+}
+
+const linkageLabel = computed(() => {
+  if (!linkage.value) return ''
+  const item = canvasItems.value.find(i => i.i === linkage.value!.sourceItem)
+  return `${item?.chartName || ''}：${linkage.value.field} = ${linkage.value.value}`
+})
+
+// ---------- 加载与渲染 ----------
+
+async function loadPanel() {
   loading.value = true
   try {
-    const res = await getPanelDetail(id)
+    const res = await getPanelDetail(panelId)
     if (res.code === 0 && res.data) {
       panelName.value = res.data.name
       panelType.value = res.data.panelType
-      try {
-        const config = JSON.parse(res.data.configJson || '{}')
-        globalFilters.value = config.globalFilters || []
-        globalFilters.value.forEach(f => {
-          filterValues.value[f.field] = f.defaultValue || ''
-        })
-      } catch {
-        globalFilters.value = []
-      }
+      const cfg = parsePanelConfig(res.data.configJson || '{}')
+      filterRoles.value = cfg.filterRoles
+      linkageEnabled.value = cfg.linkageEnabled
+      parseUrlParams()
+
       canvasItems.value = res.data.items.map((item: PanelItem, index: number) => {
         const layout = JSON.parse(item.layoutJson || '{}')
         return {
-          i: `item-${index}`,
+          i: `item-${item.chartId}-${index}`,
           chartId: item.chartId || 0,
           chartName: item.chartName || '',
           chartType: item.chartType || 'bar',
           x: layout.x || 0,
-          y: layout.y || 0,
+          y: layout.y || (index * 4),
           w: layout.w || 6,
-          h: layout.h || 8
+          h: layout.h || 8,
+          bindings: parseItemBindings(item.configJson),
+          spec: null
         }
       })
       await nextTick()
       for (const item of canvasItems.value) {
-        await renderItemChart(item.i)
+        await renderItem(item.i)
       }
     } else {
       ElMessage.error(res.message || '加载面板失败')
@@ -139,328 +206,196 @@ async function loadPanel(id: number) {
   }
 }
 
-function getAllFilters(): FilterCondition[] {
-  const filters = [...urlFilters.value]
-  for (const gf of globalFilters.value) {
-    const val = filterValues.value[gf.field]
-    if (val !== undefined && val !== '' && val !== null) {
-      if (gf.type === 'daterange' && Array.isArray(val) && val.length === 2) {
-        filters.push({ field: gf.field, operator: 'between', value: val })
-      } else {
-        filters.push({ field: gf.field, operator: '=', value: val })
-      }
-    }
-  }
-  return filters
-}
-
-async function applyFilters() {
-  for (const item of canvasItems.value) {
-    await renderItemChart(item.i)
+function setContainerRef(itemKey: string) {
+  return (el: any) => {
+    if (el) containerRefs.value.set(itemKey, el as HTMLElement)
   }
 }
 
-const drillFilters = ref<FilterCondition[]>([])
-const drillSourceIndex = ref<string | null>(null)
-
-async function renderItemChart(itemKey: string) {
+async function renderItem(itemKey: string) {
   const item = canvasItems.value.find(i => i.i === itemKey)
   if (!item?.chartId) return
-  const el = document.getElementById(`preview-chart-${itemKey}`)
-  if (!el) return
+  await nextTick()
+
+  const { filters, unbound } = buildFilters(item)
+  skipHints.value.set(itemKey, unbound.length > 0 ? [`未绑定筛选器：${unbound.join('、')}`] : [])
 
   try {
-    const filters = [...getAllFilters(), ...drillFilters.value]
     const res = await queryChart(item.chartId, { filters, skipCache: true })
     if (res.code === 0 && res.data) {
-      let chart = chartInstances.value.get(itemKey)
-      if (!chart) {
-        chart = echarts.init(el)
-        chartInstances.value.set(itemKey, chart)
-        chart.on('click', (params: any) => handleChartClick(itemKey, params, res.data!.categories))
-      }
-      const colors = ['#5470c6', '#91cc75', '#fac858', '#ee6666', '#73c0de', '#3ba272']
-      const option: echarts.EChartsOption = {
-        color: colors,
-        tooltip: { trigger: item.chartType === 'pie' ? 'item' : 'axis' },
-        legend: { bottom: 0, type: 'scroll' },
-        grid: { left: '3%', right: '4%', bottom: '15%', top: '10%', containLabel: true },
-        xAxis: item.chartType === 'pie' ? undefined : { type: 'category', data: res.data.categories },
-        yAxis: item.chartType === 'pie' ? undefined : { type: 'value' },
-        series: res.data.series.map((s: any) => ({
-          name: s.name,
-          type: item.chartType as 'bar' | 'line' | 'pie',
-          data: item.chartType === 'pie'
-            ? res.data!.categories.map((c: string, i: number) => ({ name: c, value: s.data[i] }))
-            : s.data
-        }))
-      }
-      chart.setOption(option, true)
+      results.value.set(itemKey, res.data)
+      const specJson = res.data.specJson
+      item.spec = specJson ? JSON.parse(specJson) : null
     }
   } catch (e) {
     console.error(e)
   }
 }
 
-function handleChartClick(itemKey: string, params: any, categories: string[]) {
-  const item = canvasItems.value.find(i => i.i === itemKey)
-  if (!item) return
-  
-  let dimValue = ''
-  if (item.chartType === 'pie') {
-    dimValue = params.name
-  } else {
-    dimValue = categories[params.dataIndex] || params.name
-  }
-
-  if (!dimValue) return
-
-  if (drillSourceIndex.value === itemKey &&
-      drillFilters.value.length > 0 &&
-      drillFilters.value[0].value === dimValue) {
-    clearDrillFilter()
-    return
-  }
-
-  drillFilters.value = [{ field: '_drill_dim_', operator: '=', value: dimValue }]
-  drillSourceIndex.value = itemKey
-
-  ElMessage.info(`已选择: ${dimValue}，其他图表将筛选此条件`)
-  refreshOtherCharts(itemKey)
-}
-
-function clearDrillFilter() {
-  drillFilters.value = []
-  drillSourceIndex.value = null
-  applyFilters()
-}
-
-async function refreshOtherCharts(sourceKey: string) {
+async function applyFilters() {
   for (const item of canvasItems.value) {
-    if (item.i !== sourceKey) {
-      await renderItemChart(item.i)
-    }
+    await renderItem(item.i)
   }
 }
 
-function goBack() {
-  router.push({ name: 'Panel' })
+function refreshOthers(sourceKey: string) {
+  for (const item of canvasItems.value) {
+    if (item.i !== sourceKey) renderItem(item.i)
+  }
 }
 
-function handleResize() {
-  chartInstances.value.forEach(c => c.resize())
-}
+// ---------- 生命周期 ----------
 
-onMounted(() => {
-  window.addEventListener('resize', handleResize)
+let resizeObserver: ResizeObserver | null = null
+
+onMounted(async () => {
+  await loadPanel()
+  await nextTick()
+  resizeObserver = new ResizeObserver(() => {
+    // ChartRenderer 内部已自带 ResizeObserver；此处无需处理
+  })
 })
-onUnmounted(() => {
-  window.removeEventListener('resize', handleResize)
+
+onBeforeUnmount(() => {
+  resizeObserver?.disconnect()
+  results.value.clear()
+  containerRefs.value.clear()
+  chartEls.clear()
+})
+
+watch(() => route.query, () => {
+  if (route.params.id) {
+    urlFilters.value = []
+    filterValues.value = {}
+    loadPanel()
+  }
 })
 </script>
 
 <template>
-  <div class="panel-preview" v-loading="loading">
+  <div class="panel-preview">
+    <!-- 顶部：标题 + 筛选器 + 联动状态 -->
     <div class="preview-header">
-      <el-button :icon="ArrowLeft" @click="goBack">返回</el-button>
-      <span class="panel-name">{{ panelName }}</span>
-    </div>
-
-    <div v-if="globalFilters.length > 0" class="filter-bar">
-      <template v-for="filter in globalFilters" :key="filter.id">
-        <div class="filter-item">
-          <span class="filter-label">{{ filter.label }}:</span>
-          <el-input
-            v-if="filter.type === 'input'"
-            v-model="filterValues[filter.field]"
-            placeholder="请输入"
-            size="small"
-            style="width: 150px"
-            clearable
-          />
-          <el-select
-            v-else-if="filter.type === 'select'"
-            v-model="filterValues[filter.field]"
-            placeholder="请选择"
-            size="small"
-            style="width: 150px"
-            clearable
-          >
-            <el-option
-              v-for="opt in (typeof filter.options === 'string' ? filter.options.split(',') : filter.options || [])"
-              :key="opt"
-              :label="opt.trim()"
-              :value="opt.trim()"
+      <h2>{{ panelName }}</h2>
+      <div v-if="filterRoles.length > 0" class="filter-bar">
+        <template v-for="fr in filterRoles" :key="fr.id">
+          <div class="filter-item">
+            <span class="filter-label">{{ fr.label }}</span>
+            <el-input
+              v-if="fr.type === 'input'"
+              v-model="filterValues[fr.id]"
+              size="small"
+              clearable
+              :placeholder="'输入' + fr.label"
+              @keyup.enter="applyFilters"
             />
-          </el-select>
-          <el-date-picker
-            v-else-if="filter.type === 'date'"
-            v-model="filterValues[filter.field]"
-            type="date"
-            placeholder="选择日期"
-            size="small"
-            style="width: 150px"
-            value-format="YYYY-MM-DD"
-          />
-          <el-date-picker
-            v-else-if="filter.type === 'daterange'"
-            v-model="filterValues[filter.field]"
-            type="daterange"
-            start-placeholder="开始"
-            end-placeholder="结束"
-            size="small"
-            style="width: 240px"
-            value-format="YYYY-MM-DD"
-          />
-        </div>
-      </template>
-      <el-button type="primary" size="small" @click="applyFilters">查询</el-button>
-      <template v-if="drillFilters.length > 0">
-        <el-divider direction="vertical" />
-        <el-tag type="warning" closable @close="clearDrillFilter">
-          联动筛选: {{ drillFilters[0]?.value }}
-        </el-tag>
-      </template>
-    </div>
-
-    <div v-else-if="drillFilters.length > 0" class="filter-bar">
-      <el-tag type="warning" closable @close="clearDrillFilter">
-        联动筛选: {{ drillFilters[0]?.value }}
-      </el-tag>
-    </div>
-
-    <div class="preview-canvas">
-      <div v-if="canvasItems.length === 0 && !loading" class="empty-tip">
-        <el-empty description="该面板暂无图表" />
+            <el-select
+              v-else-if="fr.type === 'select'"
+              v-model="filterValues[fr.id]"
+              size="small"
+              clearable
+              :placeholder="'选择' + fr.label"
+              style="width: 140px"
+            >
+              <el-option v-for="opt in fr.options || []" :key="opt" :label="opt" :value="opt" />
+            </el-select>
+            <el-date-picker
+              v-else-if="fr.type === 'date'"
+              v-model="filterValues[fr.id]"
+              size="small"
+              type="date"
+              value-format="YYYY-MM-DD"
+              placeholder="选择日期"
+              style="width: 140px"
+            />
+            <el-date-picker
+              v-else-if="fr.type === 'daterange'"
+              v-model="filterValues[fr.id]"
+              size="small"
+              type="daterange"
+              value-format="YYYY-MM-DD"
+              start-placeholder="开始"
+              end-placeholder="结束"
+              style="width: 240px"
+            />
+          </div>
+        </template>
+        <el-button type="primary" size="small" :icon="RefreshRight" @click="applyFilters">查询</el-button>
       </div>
-      
-      <GridLayout
-        v-if="canvasItems.length > 0"
-        :layout="canvasItems"
-        :col-num="gridConfig.colNum"
-        :row-height="gridConfig.rowHeight"
-        :margin="gridConfig.margin"
-        :is-draggable="false"
-        :is-resizable="false"
-        :use-css-transforms="true"
-        :vertical-compact="true"
+      <div v-if="linkage" class="linkage-bar">
+        <el-tag closable type="warning" @close="clearLinkage">
+          <el-icon><Connection /></el-icon>
+          联动筛选：{{ linkageLabel }}
+        </el-tag>
+      </div>
+    </div>
+
+    <!-- 网格 -->
+    <div class="preview-grid" v-loading="loading">
+      <el-empty v-if="canvasItems.length === 0" description="面板暂无图表" />
+      <div
+        v-else
+        class="grid"
+        :style="{
+          '--cols': gridConfig.colNum,
+          '--row-h': gridConfig.rowHeight + 'px'
+        }"
       >
-        <GridItem
+        <el-card
           v-for="item in canvasItems"
           :key="item.i"
-          :x="item.x"
-          :y="item.y"
-          :w="item.w"
-          :h="item.h"
-          :i="item.i"
-          :static="true"
+          :ref="setContainerRef(item.i)"
+          class="grid-item"
+          :style="{
+            gridColumn: `span ${Math.min(item.w, gridConfig.colNum)}`,
+            gridRow: `span ${item.h}`,
+            minHeight: `calc(${item.h} * var(--row-h))`
+          }"
         >
-          <div class="chart-card">
-            <div class="chart-header">{{ item.chartName }}</div>
-            <div :id="`preview-chart-${item.i}`" class="chart-body"></div>
-          </div>
-        </GridItem>
-      </GridLayout>
+          <template #header>
+            <div class="item-head">
+              <span class="item-title">{{ item.chartName }}</span>
+              <span v-if="skipHints.get(item.i)?.length" class="item-hint">
+                {{ skipHints.get(item.i)![0] }}
+              </span>
+            </div>
+          </template>
+          <ChartRenderer
+            :type="item.chartType"
+            :result="results.get(item.i) || null"
+            :spec="item.spec"
+            :height="Math.max(200, item.h * gridConfig.rowHeight - 60)"
+            @chart-click="(p: any) => handleChartClick(item.i, p)"
+          />
+        </el-card>
+      </div>
     </div>
   </div>
 </template>
 
-<style scoped lang="scss">
-.panel-preview {
-  height: 100%;
-  display: flex;
-  flex-direction: column;
-  background: #f0f2f5;
-}
-
+<style scoped>
+.panel-preview { min-height: 100vh; background: #f0f2f5; }
 .preview-header {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  padding: 16px 20px;
-  background: #fff;
-  border-bottom: 1px solid #e4e7ed;
-  flex-shrink: 0;
+  background: #fff; padding: 14px 20px; margin-bottom: 12px;
+  border-radius: 4px;
 }
-
-.panel-name {
-  font-size: 18px;
-  font-weight: 600;
-  color: #303133;
+.preview-header h2 { margin: 0 0 10px 0; font-size: 18px; }
+.filter-bar { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+.filter-item { display: flex; align-items: center; gap: 6px; }
+.filter-label { font-size: 13px; color: #606266; white-space: nowrap; }
+.linkage-bar { margin-top: 8px; }
+.preview-grid { padding: 0 12px 12px; }
+.grid {
+  display: grid;
+  grid-template-columns: repeat(var(--cols), 1fr);
+  grid-auto-rows: var(--row-h);
+  gap: 10px;
 }
-
-.filter-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 16px;
-  padding: 12px 20px;
-  background: #fff;
-  border-bottom: 1px solid #e4e7ed;
-  flex-shrink: 0;
-}
-
-.filter-item {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.filter-label {
-  font-size: 13px;
-  color: #606266;
-  white-space: nowrap;
-}
-
-.preview-canvas {
-  flex: 1;
-  padding: 16px;
-  overflow: auto;
-  
-  :deep(.vgl-layout) {
-    min-height: 100%;
-  }
-  
-  :deep(.vgl-item) {
-    touch-action: none;
-  }
-}
-
-.empty-tip {
-  width: 100%;
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  min-height: 300px;
-}
-
-.chart-card {
-  height: 100%;
-  background: #fff;
-  border-radius: 8px;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  transition: box-shadow 0.2s;
-  
-  &:hover {
-    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
-  }
-}
-
-.chart-header {
-  padding: 12px 16px;
-  font-size: 15px;
-  font-weight: 600;
-  color: #303133;
-  border-bottom: 1px solid #ebeef5;
-  background: #fafafa;
-}
-
-.chart-body {
-  flex: 1;
-  min-height: 0;
-  padding: 8px;
-}
+.grid-item { overflow: hidden; }
+.grid-item :deep(.el-card__body) { padding: 10px; height: calc(100% - 0px); display: flex; flex-direction: column; }
+.grid-item :deep(.el-card__header) { padding: 8px 12px; }
+.item-head { display: flex; justify-content: space-between; align-items: center; }
+.item-title { font-size: 14px; font-weight: 600; color: #303133; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.item-hint { font-size: 11px; color: #e6a23c; }
+.grid-item :deep(.chart-renderer) { flex: 1; }
 </style>

@@ -76,6 +76,7 @@ public class PanelController : ControllerBase
                 ChartName = i.Chart?.Name,
                 ChartType = i.Chart?.ChartType,
                 LayoutJson = i.LayoutJson,
+                ConfigJson = i.ConfigJson,
                 SortOrder = i.SortOrder
             }).ToList()
         }));
@@ -126,6 +127,7 @@ public class PanelController : ControllerBase
                 PanelId = entity.Id,
                 ChartId = item.ChartId,
                 LayoutJson = item.LayoutJson,
+                ConfigJson = item.ConfigJson,
                 SortOrder = item.SortOrder > 0 ? item.SortOrder : i,
                 CreatedAt = DateTime.UtcNow,
                 UpdatedAt = DateTime.UtcNow

@@ -176,6 +176,7 @@ public class BiDbContext : DbContext
             entity.Property(e => e.LayoutJson).HasColumnName("layout_json").HasColumnType("jsonb").IsRequired();
             entity.Property(e => e.ScreenLayoutJson).HasColumnName("screen_layout_json").HasColumnType("jsonb");
             entity.Property(e => e.MobileLayoutJson).HasColumnName("mobile_layout_json").HasColumnType("jsonb");
+            entity.Property(e => e.ConfigJson).HasColumnName("config_json").HasColumnType("jsonb");
             entity.Property(e => e.SortOrder).HasColumnName("sort_order").HasDefaultValue(0);
             entity.Property(e => e.CreatedAt).HasColumnName("created_at");
             entity.Property(e => e.UpdatedAt).HasColumnName("updated_at");

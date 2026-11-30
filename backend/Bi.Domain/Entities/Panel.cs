@@ -67,6 +67,11 @@ public class PanelItem : BaseEntity
     public int SortOrder { get; set; }
 
     /// <summary>
+    /// 子项配置JSON：{"bindings":{"筛选角色ID":"物理字段名"}} —— 该图表各筛选角色绑定的字段
+    /// </summary>
+    public string? ConfigJson { get; set; }
+
+    /// <summary>
     /// 关联面板
     /// </summary>
     public virtual Panel? Panel { get; set; }

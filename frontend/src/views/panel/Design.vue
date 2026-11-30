@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { ref, onMounted, nextTick, onBeforeUnmount, reactive, watch } from 'vue'
+import { ref, computed, onMounted, nextTick, onBeforeUnmount, reactive, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { PieChart, Close, Plus, Rank, FullScreen, RefreshRight, Lock, Unlock } from '@element-plus/icons-vue'
+import { PieChart, Close, Plus, Rank, FullScreen, RefreshRight, Lock, Unlock, DataAnalysis } from '@element-plus/icons-vue'
 import * as echarts from 'echarts'
-import { getChartList, queryChart, type Chart } from '@/api/chart'
-import { getPanelDetail, createPanel, updatePanel, type PanelItem, type PanelItemUpdate } from '@/api/panel'
+import { getChartList, getChartDetail, queryChart, type Chart } from '@/api/chart'
+import type { DatasetField } from '@/api/dataset'
+import { getPanelDetail, createPanel, updatePanel, parsePanelConfig, parseItemBindings, type PanelItem, type PanelItemUpdate, type FilterRole } from '@/api/panel'
 
 // 使用 grid-layout-plus (Vue 3 兼容版)
 import { GridLayout, GridItem } from 'grid-layout-plus'
@@ -23,16 +24,17 @@ const form = ref({
   remark: ''
 })
 
-// 全局筛选器配置
-interface GlobalFilter {
-  id: string
-  label: string
-  field: string
-  type: 'input' | 'select' | 'date' | 'daterange'
-  options?: string[]
-  defaultValue?: any
-}
-const globalFilters = ref<GlobalFilter[]>([])
+// 筛选器角色（面板级逻辑筛选；字段在子项上绑定）
+const filterRoles = ref<FilterRole[]>([])
+const linkageEnabled = ref(true)
+
+const roleOptions = [
+  { label: '自定义', value: 'custom' },
+  { label: '时间', value: 'time' },
+  { label: '机构', value: 'org' },
+  { label: '科室', value: 'dept' },
+  { label: '医生', value: 'doctor' }
+]
 
 // 画布上的图表项
 interface CanvasItem {
@@ -45,6 +47,10 @@ interface CanvasItem {
   w: number
   h: number
   static?: boolean
+  /** 筛选角色 → 物理字段 绑定 */
+  bindings: Record<string, string>
+  /** 该图表数据集字段（绑定下拉用，懒加载） */
+  fields?: DatasetField[]
 }
 const canvasItems = ref<CanvasItem[]>([])
 
@@ -110,12 +116,10 @@ async function loadPanel(id: number) {
         panelType: res.data.panelType,
         remark: res.data.remark || ''
       }
-      try {
-        const config = JSON.parse(res.data.configJson || '{}')
-        globalFilters.value = config.globalFilters || []
-      } catch {
-        globalFilters.value = []
-      }
+      // 面板配置 v2（v1 globalFilters 自动迁移）
+      const cfg = parsePanelConfig(res.data.configJson || '{}')
+      filterRoles.value = cfg.filterRoles
+      linkageEnabled.value = cfg.linkageEnabled
       canvasItems.value = res.data.items.map((item: PanelItem, index: number) => {
         const layout = JSON.parse(item.layoutJson || '{}')
         return {
@@ -127,7 +131,8 @@ async function loadPanel(id: number) {
           y: layout.y || (index * 4),
           w: layout.w || 6,
           h: layout.h || 8,
-          static: false
+          static: false,
+          bindings: parseItemBindings(item.configJson)
         }
       })
       await nextTick()
@@ -141,7 +146,6 @@ async function loadPanel(id: number) {
 }
 
 function addChartToCanvas(chart: Chart) {
-  console.log('添加图表:', chart)
   const newItem: CanvasItem = {
     i: `item-${chart.id}-${Date.now()}`,
     chartId: chart.id,
@@ -151,15 +155,12 @@ function addChartToCanvas(chart: Chart) {
     y: 1000,
     w: 6,
     h: 8,
-    static: false
+    static: false,
+    bindings: {}
   }
   // 使用 push 后强制触发更新
   canvasItems.value.push(newItem)
-  console.log('当前画布项数量:', canvasItems.value.length)
-  console.log('当前画布项:', canvasItems.value)
-  
   nextTick(() => {
-    console.log('nextTick 渲染图表:', newItem.i)
     renderItemChart(newItem.i)
   })
 }
@@ -242,18 +243,59 @@ function refreshAllCharts() {
 }
 
 function addGlobalFilter() {
-  globalFilters.value.push({
-    id: `gf_${Date.now()}`,
+  filterRoles.value.push({
+    id: `fr_${Date.now()}`,
     label: '新筛选器',
-    field: '',
+    role: 'custom',
     type: 'input',
-    options: [],
-    defaultValue: ''
+    options: []
   })
 }
 
 function removeGlobalFilter(index: number) {
-  globalFilters.value.splice(index, 1)
+  const removed = filterRoles.value.splice(index, 1)
+  // 清理各子项上被移除角色的绑定
+  const removedId = removed[0]?.id
+  if (removedId) {
+    for (const item of canvasItems.value) {
+      if (item.bindings[removedId]) delete item.bindings[removedId]
+    }
+  }
+}
+
+/** 懒加载图表字段（绑定下拉用） */
+const itemFieldsCache = ref<Map<number, DatasetField[]>>(new Map())
+const bindingDialogVisible = ref(false)
+const bindingItemKey = ref<string | null>(null)
+
+const bindingItem = computed(() => canvasItems.value.find(i => i.i === bindingItemKey.value) || null)
+const bindingItemFields = computed<DatasetField[]>(() => {
+  if (!bindingItem.value) return []
+  return itemFieldsCache.value.get(bindingItem.value.chartId) || []
+})
+const bindingFieldLabel = (f: DatasetField) =>
+  f.fieldAlias && f.fieldAlias !== f.fieldName ? `${f.fieldAlias} (${f.fieldName})` : f.fieldName
+
+async function openBindingDialog(itemKey: string) {
+  const item = canvasItems.value.find(i => i.i === itemKey)
+  if (!item) return
+  bindingItemKey.value = itemKey
+  bindingDialogVisible.value = true
+  if (!itemFieldsCache.value.has(item.chartId)) {
+    try {
+      const res = await getChartDetail(item.chartId)
+      if (res.code === 0 && res.data) itemFieldsCache.value.set(item.chartId, res.data.fields || [])
+    } catch (e) {
+      console.error(e)
+    }
+  }
+}
+
+function setBinding(roleId: string, field: string) {
+  const item = bindingItem.value
+  if (!item) return
+  if (field) item.bindings[roleId] = field
+  else delete item.bindings[roleId]
 }
 
 async function handleSave() {
@@ -266,10 +308,13 @@ async function handleSave() {
     const items: PanelItemUpdate[] = canvasItems.value.map((item, i) => ({
       chartId: item.chartId,
       layoutJson: JSON.stringify({ x: item.x, y: item.y, w: item.w, h: item.h }),
+      configJson: JSON.stringify({ bindings: item.bindings }),
       sortOrder: i
     }))
     const configJson = JSON.stringify({
-      globalFilters: globalFilters.value.filter(f => f.field)
+      version: 2,
+      filterRoles: filterRoles.value,
+      linkageEnabled: linkageEnabled.value
     })
     const payload = {
       name: form.value.name,
@@ -427,6 +472,16 @@ function goBack() {
                         <el-tooltip :content="`${item.w}列 × ${item.h}行`">
                           <el-icon class="size-icon"><FullScreen /></el-icon>
                         </el-tooltip>
+                        <el-tooltip content="筛选器绑定">
+                          <el-button
+                            link
+                            size="small"
+                            type="primary"
+                            @click="openBindingDialog(item.i)"
+                          >
+                            <el-icon><DataAnalysis /></el-icon>
+                          </el-button>
+                        </el-tooltip>
                         <el-button
                           link
                           type="danger"
@@ -471,14 +526,16 @@ function goBack() {
             </el-form-item>
           </el-form>
 
-          <el-divider content-position="left">全局筛选器</el-divider>
+          <el-divider content-position="left">筛选器角色（子项上绑定字段）</el-divider>
           <div class="global-filters">
-            <div v-for="(filter, idx) in globalFilters" :key="filter.id" class="filter-config">
+            <div v-for="(filter, idx) in filterRoles" :key="filter.id" class="filter-config">
               <div class="filter-row">
                 <el-input v-model="filter.label" placeholder="显示标签" size="small" style="width: 100%" />
                 <el-icon class="remove-btn" @click="removeGlobalFilter(idx)"><Close /></el-icon>
               </div>
-              <el-input v-model="filter.field" placeholder="字段名" size="small" style="margin-top: 4px" />
+              <el-select v-model="filter.role" size="small" style="width: 100%; margin-top: 4px">
+                <el-option v-for="r in roleOptions" :key="r.value" :label="`角色：${r.label}`" :value="r.value" />
+              </el-select>
               <el-select v-model="filter.type" size="small" style="width: 100%; margin-top: 4px">
                 <el-option label="输入框" value="input" />
                 <el-option label="下拉选择" value="select" />
@@ -500,6 +557,29 @@ function goBack() {
       </div>
     </div>
   </div>
+
+  <!-- 筛选器绑定弹窗 -->
+  <el-dialog v-model="bindingDialogVisible" title="筛选器绑定（该图表各筛选角色对应的物理字段）" width="480px">
+    <div v-if="bindingItem">
+      <el-alert type="info" :closable="false" style="margin-bottom: 12px">
+        图表「{{ bindingItem.chartName }}」：<br />每个筛选器角色选择该图表数据集中对应的字段；未绑定的角色不作用于该图表。
+      </el-alert>
+      <el-empty v-if="filterRoles.length === 0" description="面板尚无筛选器角色" :image-size="60" />
+      <el-form v-else label-position="top" size="small">
+        <el-form-item v-for="fr in filterRoles" :key="fr.id" :label="`${fr.label}（${fr.type === 'daterange' ? '日期范围' : fr.type === 'date' ? '日期' : fr.type === 'select' ? '下拉' : '输入'}）`">
+          <el-select
+            :model-value="bindingItem.bindings[fr.id] || ''"
+            placeholder="选择字段（未绑定则不生效）"
+            clearable
+            style="width: 100%"
+            @update:model-value="(v: string) => setBinding(fr.id, v)"
+          >
+            <el-option v-for="f in bindingItemFields" :key="f.id" :label="bindingFieldLabel(f)" :value="f.fieldName" />
+          </el-select>
+        </el-form-item>
+      </el-form>
+    </div>
+  </el-dialog>
 </template>
 
 <style scoped lang="scss">
@@ -757,3 +837,4 @@ function goBack() {
   }
 }
 </style>
+

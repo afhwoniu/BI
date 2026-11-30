@@ -37,6 +37,10 @@ public class PanelItemDto
     public string? ChartName { get; set; }
     public string? ChartType { get; set; }
     public string LayoutJson { get; set; } = "{}";
+
+    /// <summary>子项配置JSON：筛选角色绑定 {"bindings":{"角色ID":"物理字段名"}}</summary>
+    public string? ConfigJson { get; set; }
+
     public int SortOrder { get; set; }
 }
 
@@ -70,6 +74,10 @@ public class PanelItemUpdateDto
 {
     public long? ChartId { get; set; }
     public string LayoutJson { get; set; } = "{}";
+
+    /// <summary>子项配置JSON：筛选角色绑定</summary>
+    public string? ConfigJson { get; set; }
+
     public int SortOrder { get; set; }
 }
 
