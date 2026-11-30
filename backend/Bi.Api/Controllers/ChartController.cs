@@ -258,7 +258,9 @@ public class ChartController : ControllerBase
                     if (otherRow != null) rows.Add(otherRow);
                 }
 
-                await _cacheService.SetAsync(id, filterJson, rows);
+                // null 值替换为占位对象，避免缓存序列化差异（与旧实现一致）
+                await _cacheService.SetAsync(id, filterJson,
+                    rows.Select(d => d.ToDictionary(k => k.Key, k => k.Value ?? new object())).ToList());
             }
 
             // 趋势同环比：平移日期区间参数再查
