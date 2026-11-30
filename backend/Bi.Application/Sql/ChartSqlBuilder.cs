@@ -120,7 +120,11 @@ public static class ChartSqlBuilder
         return allowedFields.Contains(field, StringComparer.OrdinalIgnoreCase);
     }
 
-    private static bool TryBuildCondition(
+    /// <summary>
+    /// 构建单个筛选条件（操作符白名单 + 取值参数化 + 字段白名单）。
+    /// 供 ChartSqlBuilder 与 ChartQueryEngine 共用。
+    /// </summary>
+    public static bool TryBuildCondition(
         ChartFilterSpec f, HashSet<string>? allowedFields, List<BusinessSqlParam> parameters, ref int index,
         out string? condition, out string? skipReason)
     {

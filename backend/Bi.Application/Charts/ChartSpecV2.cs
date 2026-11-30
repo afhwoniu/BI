@@ -1,0 +1,256 @@
+using System.Text.Json;
+
+namespace Bi.Application.Charts;
+
+/// <summary>
+/// 图表定义 v2（存于 bi_chart.config_json，带 "version": 2 标记）。
+/// 旧版（无 version）由 ChartSpecMigrator 自动转换为 v2。
+/// </summary>
+public class ChartSpecV2
+{
+    /// <summary>定义版本，恒为 2</summary>
+    public int Version { get; set; } = 2;
+
+    /// <summary>图表标题（空则用图表名）</summary>
+    public string? Title { get; set; }
+
+    /// <summary>行维度（X轴/分类），0-2 个；第 1 个为分组维度</summary>
+    public List<ChartSpecDimension> Dimensions { get; set; } = new();
+
+    /// <summary>系列拆分维度（二级维度，可选）：其每个取值成为一条系列</summary>
+    public ChartSpecDimension? SeriesDimension { get; set; }
+
+    /// <summary>度量列表（1-N 个）</summary>
+    public List<ChartSpecMeasure> Measures { get; set; } = new();
+
+    /// <summary>图表级预筛选（保存于图表定义，随查询生效）</summary>
+    public List<ChartSpecFilter> Filters { get; set; } = new();
+
+    /// <summary>排序</summary>
+    public ChartSpecSort? Sort { get; set; }
+
+    /// <summary>TOP N</summary>
+    public ChartSpecTopN? TopN { get; set; }
+
+    /// <summary>同环比配置</summary>
+    public ChartSpecCompare? Compare { get; set; }
+
+    /// <summary>样式</summary>
+    public ChartSpecStyle Style { get; set; } = new();
+}
+
+/// <summary>维度定义</summary>
+public class ChartSpecDimension
+{
+    /// <summary>物理字段名（必须是数据集输出列）</summary>
+    public string Field { get; set; } = string.Empty;
+
+    /// <summary>显示别名（默认取字段中文名）</summary>
+    public string? Alias { get; set; }
+
+    /// <summary>日期粒度：year/quarter/month/week/day；仅日期字段设置</summary>
+    public string? Granularity { get; set; }
+}
+
+/// <summary>度量定义</summary>
+public class ChartSpecMeasure
+{
+    /// <summary>物理字段名；"*" 表示计数（配合 agg=count）</summary>
+    public string Field { get; set; } = string.Empty;
+
+    /// <summary>显示别名</summary>
+    public string? Alias { get; set; }
+
+    /// <summary>聚合：sum/count/count_distinct/avg/max/min</summary>
+    public string Agg { get; set; } = "sum";
+
+    /// <summary>数值格式</summary>
+    public ChartSpecFormat? Format { get; set; }
+}
+
+/// <summary>数值格式</summary>
+public class ChartSpecFormat
+{
+    /// <summary>number=数值, percent=百分比</summary>
+    public string Type { get; set; } = "number";
+
+    /// <summary>小数位（0-4）</summary>
+    public int Decimals { get; set; }
+
+    /// <summary>单位后缀（如 "万元"）</summary>
+    public string? Unit { get; set; }
+}
+
+/// <summary>图表预筛选</summary>
+public class ChartSpecFilter
+{
+    public string Field { get; set; } = string.Empty;
+    public string Operator { get; set; } = "=";
+    public object? Value { get; set; }
+    public bool Enabled { get; set; } = true;
+}
+
+/// <summary>排序定义</summary>
+public class ChartSpecSort
+{
+    /// <summary>排序对象："dimension"（按第一维度）或度量字段名/度量别名</summary>
+    public string Field { get; set; } = "";
+
+    /// <summary>asc/desc</summary>
+    public string Dir { get; set; } = "desc";
+}
+
+/// <summary>TOP N</summary>
+public class ChartSpecTopN
+{
+    public bool Enabled { get; set; }
+
+    /// <summary>保留前 N 行（1-100）</summary>
+    public int Count { get; set; } = 10;
+
+    /// <summary>剩余行合并为一行"其他"</summary>
+    public bool ShowOther { get; set; } = true;
+}
+
+/// <summary>同环比配置</summary>
+public class ChartSpecCompare
+{
+    public bool YoyEnabled { get; set; }
+    public bool MomEnabled { get; set; }
+
+    /// <summary>日期字段（参与同环比对比的物理列）</summary>
+    public string? DateField { get; set; }
+
+    /// <summary>对比粒度：year/quarter/month/week/day（环比区间推算依据）</summary>
+    public string Granularity { get; set; } = "month";
+}
+
+/// <summary>样式</summary>
+public class ChartSpecStyle
+{
+    public bool ShowLegend { get; set; } = true;
+    public bool ShowLabel { get; set; }
+
+    /// <summary>柱/条堆叠</summary>
+    public bool Stack { get; set; }
+
+    /// <summary>自定义色板（空=默认色板）</summary>
+    public List<string> Colors { get; set; } = new();
+
+    /// <summary>X轴标签旋转角度（0/30/45/90）</summary>
+    public int XAxisRotate { get; set; }
+
+    /// <summary>Y轴名称</summary>
+    public string? YAxisName { get; set; }
+}
+
+/// <summary>
+/// ChartSpec v2 解析：读取 configJson，自动识别并迁移旧版定义。
+/// </summary>
+public static class ChartSpecV2Parser
+{
+    public static ChartSpecV2 Parse(string? configJson)
+    {
+        if (string.IsNullOrWhiteSpace(configJson) || configJson == "{}")
+            return new ChartSpecV2();
+
+        try
+        {
+            using var doc = JsonDocument.Parse(configJson);
+            var isV2 = doc.RootElement.ValueKind == JsonValueKind.Object
+                && doc.RootElement.TryGetProperty("version", out var ver)
+                && ver.TryGetInt32(out var v) && v >= 2;
+
+            if (isV2)
+            {
+                var spec = JsonSerializer.Deserialize<ChartSpecV2>(configJson, JsonOpts);
+                return spec ?? new ChartSpecV2();
+            }
+            return ChartSpecMigrator.MigrateFromV1(doc.RootElement);
+        }
+        catch (JsonException)
+        {
+            // 配置非法时返回空定义，避免整页报错
+            return new ChartSpecV2();
+        }
+    }
+
+    public static string Serialize(ChartSpecV2 spec)
+        => JsonSerializer.Serialize(spec, JsonOpts);
+
+    internal static readonly JsonSerializerOptions JsonOpts = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true,
+        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+    };
+}
+
+/// <summary>
+/// 旧版图表配置 → ChartSpec v2 迁移器。
+/// 旧版形状：{ dimensions:[{field,alias}], measures:[{field,alias,aggType}], preFilters:[{field,operator,value,enabled}], compare?:{...}, title? }
+/// 还有 AI 保存的简版：{ dimensions:[{field,alias}], measures:[{field,alias,aggType}], title? }（save-as-chart）。
+/// </summary>
+public static class ChartSpecMigrator
+{
+    public static ChartSpecV2 MigrateFromV1(JsonElement root)
+    {
+        var spec = new ChartSpecV2();
+
+        if (root.TryGetProperty("title", out var title) && title.ValueKind == JsonValueKind.String)
+            spec.Title = title.GetString();
+
+        if (root.TryGetProperty("dimensions", out var dims) && dims.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var d in dims.EnumerateArray())
+            {
+                var field = d.TryGetProperty("field", out var f) ? f.GetString() : null;
+                if (string.IsNullOrWhiteSpace(field)) continue;
+                var alias = d.TryGetProperty("alias", out var a) ? a.GetString() : null;
+                spec.Dimensions.Add(new ChartSpecDimension { Field = field, Alias = alias });
+            }
+        }
+
+        if (root.TryGetProperty("measures", out var ms) && ms.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var m in ms.EnumerateArray())
+            {
+                var field = m.TryGetProperty("field", out var f) ? f.GetString() : null;
+                if (string.IsNullOrWhiteSpace(field)) continue;
+                var alias = m.TryGetProperty("alias", out var a) ? a.GetString() : null;
+                var agg = m.TryGetProperty("aggType", out var ag) ? ag.GetString()
+                    : m.TryGetProperty("agg", out var ag2) ? ag2.GetString() : "sum";
+                spec.Measures.Add(new ChartSpecMeasure { Field = field, Alias = alias, Agg = agg ?? "sum" });
+            }
+        }
+
+        if (root.TryGetProperty("preFilters", out var pf) && pf.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var f in pf.EnumerateArray())
+            {
+                var field = f.TryGetProperty("field", out var ff) ? ff.GetString() : null;
+                if (string.IsNullOrWhiteSpace(field)) continue;
+                spec.Filters.Add(new ChartSpecFilter
+                {
+                    Field = field,
+                    Operator = f.TryGetProperty("operator", out var op) ? op.GetString() ?? "=" : "=",
+                    Value = f.TryGetProperty("value", out var v) ? (object?)v.Clone() : null,
+                    Enabled = !f.TryGetProperty("enabled", out var en) || en.ValueKind != JsonValueKind.False
+                });
+            }
+        }
+
+        if (root.TryGetProperty("compare", out var cmp) && cmp.ValueKind == JsonValueKind.Object)
+        {
+            spec.Compare = new ChartSpecCompare
+            {
+                YoyEnabled = cmp.TryGetProperty("yoyEnabled", out var y) && y.ValueKind == JsonValueKind.True,
+                MomEnabled = cmp.TryGetProperty("momEnabled", out var mo) && mo.ValueKind == JsonValueKind.True,
+                DateField = cmp.TryGetProperty("dateField", out var df) ? df.GetString() : null,
+                Granularity = cmp.TryGetProperty("dateGranularity", out var g) ? g.GetString() ?? "month" : "month"
+            };
+        }
+
+        return spec;
+    }
+}
