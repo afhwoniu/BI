@@ -1210,6 +1210,53 @@ namespace Bi.Infrastructure.Migrations
                         });
                 });
 
+            modelBuilder.Entity("Bi.Domain.Entities.DataRule", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint")
+                        .HasColumnName("id");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<long>("Id"));
+
+                    b.Property<string>("AllowedValues")
+                        .HasColumnType("jsonb")
+                        .HasColumnName("allowed_values");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("created_at");
+
+                    b.Property<long>("RoleId")
+                        .HasColumnType("bigint")
+                        .HasColumnName("role_id");
+
+                    b.Property<string>("ScopeKind")
+                        .IsRequired()
+                        .HasMaxLength(20)
+                        .HasColumnType("character varying(20)")
+                        .HasColumnName("scope_kind");
+
+                    b.Property<string>("ScopeMode")
+                        .IsRequired()
+                        .HasMaxLength(20)
+                        .HasColumnType("character varying(20)")
+                        .HasColumnName("scope_mode");
+
+                    b.Property<DateTime>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone")
+                        .HasColumnName("updated_at");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("RoleId");
+
+                    b.ToTable("bi_data_rule", null, t =>
+                        {
+                            t.HasComment("数据范围规则表");
+                        });
+                });
+
             modelBuilder.Entity("Bi.Domain.Entities.Dataset", b =>
                 {
                     b.Property<long>("Id")
@@ -1236,6 +1283,11 @@ namespace Bi.Infrastructure.Migrations
                     b.Property<string>("ParamSchema")
                         .HasColumnType("jsonb")
                         .HasColumnName("param_schema");
+
+                    b.Property<string>("PermissionFields")
+                        .HasMaxLength(200)
+                        .HasColumnType("character varying(200)")
+                        .HasColumnName("permission_fields");
 
                     b.Property<string>("Remark")
                         .HasMaxLength(500)
@@ -1375,6 +1427,11 @@ namespace Bi.Infrastructure.Migrations
                         .HasMaxLength(100)
                         .HasColumnType("character varying(100)")
                         .HasColumnName("name");
+
+                    b.Property<string>("PermissionFields")
+                        .HasMaxLength(200)
+                        .HasColumnType("character varying(200)")
+                        .HasColumnName("permission_fields");
 
                     b.Property<string>("Remark")
                         .HasMaxLength(500)
@@ -2238,6 +2295,10 @@ namespace Bi.Infrastructure.Migrations
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("created_at");
 
+                    b.Property<string>("DataValues")
+                        .HasColumnType("jsonb")
+                        .HasColumnName("data_values");
+
                     b.Property<bool>("IsEnabled")
                         .ValueGeneratedOnAdd()
                         .HasColumnType("boolean")
@@ -2314,6 +2375,10 @@ namespace Bi.Infrastructure.Migrations
                         .HasColumnType("boolean")
                         .HasDefaultValue(true)
                         .HasColumnName("is_enabled");
+
+                    b.Property<string>("Permissions")
+                        .HasColumnType("jsonb")
+                        .HasColumnName("permissions");
 
                     b.Property<string>("Remark")
                         .HasMaxLength(500)
@@ -2698,6 +2763,17 @@ namespace Bi.Infrastructure.Migrations
                     b.Navigation("Dataset");
                 });
 
+            modelBuilder.Entity("Bi.Domain.Entities.DataRule", b =>
+                {
+                    b.HasOne("Bi.Domain.Entities.SysRole", "Role")
+                        .WithMany("DataRules")
+                        .HasForeignKey("RoleId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Role");
+                });
+
             modelBuilder.Entity("Bi.Domain.Entities.Dataset", b =>
                 {
                     b.HasOne("Bi.Domain.Entities.Datasource", "Datasource")
@@ -2948,6 +3024,8 @@ namespace Bi.Infrastructure.Migrations
 
             modelBuilder.Entity("Bi.Domain.Entities.SysRole", b =>
                 {
+                    b.Navigation("DataRules");
+
                     b.Navigation("RoleMenus");
 
                     b.Navigation("UserRoles");

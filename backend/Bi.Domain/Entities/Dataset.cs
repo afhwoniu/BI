@@ -31,6 +31,11 @@ public class Dataset : BaseEntity
     public string? Remark { get; set; }
 
     /// <summary>
+    /// 数据权限字段JSON：{"org":"机构列名","dept":"科室列名"}（行级过滤用；null=未声明）
+    /// </summary>
+    public string? PermissionFields { get; set; }
+
+    /// <summary>
     /// 关联数据源
     /// </summary>
     public virtual Datasource? Datasource { get; set; }

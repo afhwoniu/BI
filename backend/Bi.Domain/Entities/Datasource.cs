@@ -31,6 +31,11 @@ public class Datasource : BaseEntity
     public bool IsEnabled { get; set; } = true;
 
     /// <summary>
+    /// 数据权限字段JSON：{"org":"机构物理列","dept":"科室物理列"}（AI问数行级过滤用）
+    /// </summary>
+    public string? PermissionFields { get; set; }
+
+    /// <summary>
     /// 关联的数据集
     /// </summary>
     public virtual ICollection<Dataset> Datasets { get; set; } = new List<Dataset>();

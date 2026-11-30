@@ -64,6 +64,9 @@ public class BiDbContext : DbContext
     public DbSet<AlertNotificationLog> AlertNotificationLogs => Set<AlertNotificationLog>();
     public DbSet<AlertMetricSnapshot> AlertMetricSnapshots => Set<AlertMetricSnapshot>();
 
+    // 数据权限
+    public DbSet<DataRule> DataRules => Set<DataRule>();
+
     // RAG知识库
     public DbSet<KnowledgeCategory> KnowledgeCategories => Set<KnowledgeCategory>();
     public DbSet<KnowledgeDocument> KnowledgeDocuments => Set<KnowledgeDocument>();
@@ -88,6 +91,7 @@ public class BiDbContext : DbContext
             entity.Property(e => e.ConnString).HasColumnName("conn_string").IsRequired();
             entity.Property(e => e.Remark).HasColumnName("remark").HasMaxLength(500);
             entity.Property(e => e.IsEnabled).HasColumnName("is_enabled").HasDefaultValue(true);
+            entity.Property(e => e.PermissionFields).HasColumnName("permission_fields").HasMaxLength(200);
             entity.Property(e => e.CreatedAt).HasColumnName("created_at");
             entity.Property(e => e.UpdatedAt).HasColumnName("updated_at");
             entity.HasComment("数据源配置表");
@@ -104,6 +108,7 @@ public class BiDbContext : DbContext
             entity.Property(e => e.SqlText).HasColumnName("sql_text").IsRequired();
             entity.Property(e => e.ParamSchema).HasColumnName("param_schema").HasColumnType("jsonb");
             entity.Property(e => e.Remark).HasColumnName("remark").HasMaxLength(500);
+            entity.Property(e => e.PermissionFields).HasColumnName("permission_fields").HasMaxLength(200);
             entity.Property(e => e.CreatedAt).HasColumnName("created_at");
             entity.Property(e => e.UpdatedAt).HasColumnName("updated_at");
             entity.HasOne(e => e.Datasource).WithMany(d => d.Datasets).HasForeignKey(e => e.DatasourceId);
@@ -456,6 +461,7 @@ public class BiDbContext : DbContext
             entity.Property(e => e.Remark).HasColumnName("remark").HasMaxLength(500);
             entity.Property(e => e.SortOrder).HasColumnName("sort_order").HasDefaultValue(0);
             entity.Property(e => e.IsEnabled).HasColumnName("is_enabled").HasDefaultValue(true);
+            entity.Property(e => e.Permissions).HasColumnName("permissions").HasColumnType("jsonb");
             entity.Property(e => e.CreatedAt).HasColumnName("created_at");
             entity.Property(e => e.UpdatedAt).HasColumnName("updated_at");
             entity.HasIndex(e => e.RoleCode).IsUnique();
@@ -475,11 +481,29 @@ public class BiDbContext : DbContext
             entity.Property(e => e.SortOrder).HasColumnName("sort_order").HasDefaultValue(0);
             entity.Property(e => e.IsEnabled).HasColumnName("is_enabled").HasDefaultValue(true);
             entity.Property(e => e.Remark).HasColumnName("remark").HasMaxLength(500);
+            entity.Property(e => e.DataValues).HasColumnName("data_values").HasColumnType("jsonb");
             entity.Property(e => e.CreatedAt).HasColumnName("created_at");
             entity.Property(e => e.UpdatedAt).HasColumnName("updated_at");
             entity.HasIndex(e => e.OrgCode).IsUnique();
             entity.Ignore(e => e.Children);
             entity.HasComment("系统组织表");
+        });
+
+        // 数据范围规则配置
+        modelBuilder.Entity<DataRule>(entity =>
+        {
+            entity.ToTable("bi_data_rule");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.RoleId).HasColumnName("role_id");
+            entity.Property(e => e.ScopeKind).HasColumnName("scope_kind").HasMaxLength(20).IsRequired();
+            entity.Property(e => e.ScopeMode).HasColumnName("scope_mode").HasMaxLength(20).IsRequired();
+            entity.Property(e => e.AllowedValues).HasColumnName("allowed_values").HasColumnType("jsonb");
+            entity.Property(e => e.CreatedAt).HasColumnName("created_at");
+            entity.Property(e => e.UpdatedAt).HasColumnName("updated_at");
+            entity.HasOne(e => e.Role).WithMany(r => r.DataRules).HasForeignKey(e => e.RoleId).OnDelete(DeleteBehavior.Cascade);
+            entity.HasIndex(e => e.RoleId);
+            entity.HasComment("数据范围规则表");
         });
 
         // 角色菜单关联配置

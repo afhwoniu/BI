@@ -40,8 +40,8 @@ builder.Services.AddScoped<ISlowQueryService, SlowQueryService>();
 // 注册业务库SQL统一网关（所有业务数据源SQL执行必须经由网关：校验/限行/超时/审计）
 builder.Services.AddScoped<IBusinessSqlGateway, BusinessSqlGateway>();
 
-// 数据权限（阶段0占位：不限制；阶段4替换为基于角色数据范围的真实实现）
-builder.Services.AddScoped<Bi.Application.Permissions.IDataPermissionService, Bi.Application.Permissions.NoopDataPermissionService>();
+// 数据权限（阶段4真实实现：按角色数据范围规则生成行级过滤条件）
+builder.Services.AddScoped<Bi.Application.Permissions.IDataPermissionService, Bi.Application.Permissions.DataPermissionService>();
 
 // 注册备份还原服务
 builder.Services.AddScoped<IBackupService, BackupService>();
@@ -88,7 +88,7 @@ builder.Services.AddHostedService<AlertNotificationDispatcherService>();
 
 // 添加JWT认证
 var jwtSection = builder.Configuration.GetSection("Jwt");
-var secretKey = jwtSection["Secret"] ?? "DefaultSecretKey123456789012345678901234";
+    var secretKey = jwtSection["Secret"] ?? throw new InvalidOperationException("Jwt:Secret 未配置，拒绝启动。请在 appsettings.json 中配置！");
 builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
     .AddJwtBearer(options =>
     {
@@ -180,18 +180,26 @@ if (app.Environment.IsDevelopment())
     var db = scope.ServiceProvider.GetRequiredService<BiDbContext>();
     db.Database.Migrate();
 
-    // 初始化默认管理员账号
+    // 初始化默认管理员账号（PBKDF2 哈希）+ 预置三角色
     if (!db.SysUsers.Any())
     {
-        db.SysUsers.Add(new Bi.Domain.Entities.SysUser
+        var adminRole = new Bi.Domain.Entities.SysRole { RoleCode = "admin", RoleName = "系统管理员", Permissions = "[\"*\"]" };
+        var designerRole = new Bi.Domain.Entities.SysRole { RoleCode = "designer", RoleName = "数据设计者", Permissions = "[\"chart.design\",\"dataset.design\",\"panel.design\",\"report.design\",\"datasource.manage\",\"kpi.manage\",\"knowledge.manage\",\"ai.use\",\"alert.manage\",\"publish.manage\"]" };
+        var viewerRole = new Bi.Domain.Entities.SysRole { RoleCode = "viewer", RoleName = "数据查看者", Permissions = "[\"portal.view\"]" };
+        db.Roles.AddRange(adminRole, designerRole, viewerRole);
+
+        var admin = new Bi.Domain.Entities.SysUser
         {
             Username = "admin",
-            PasswordHash = Bi.Api.Controllers.AuthController.HashPassword("admin123"),
+            PasswordHash = Bi.Api.Controllers.PasswordHasher.Hash("admin123"),
             RealName = "系统管理员",
             IsEnabled = true
-        });
+        };
+        db.SysUsers.Add(admin);
         db.SaveChanges();
-        Log.Information("已创建默认管理员账号: admin / admin123");
+        db.UserRoles.Add(new Bi.Domain.Entities.SysUserRole { UserId = admin.Id, RoleId = adminRole.Id });
+        db.SaveChanges();
+        Log.Information("已创建默认管理员账号(admin/admin123, PBKDF2)和三个预置角色: admin/designer/viewer");
     }
 
     // 初始化默认系统配置

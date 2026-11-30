@@ -31,6 +31,11 @@ public class SysRole : BaseEntity
     public bool IsEnabled { get; set; } = true;
 
     /// <summary>
+    /// 功能权限码JSON数组：["chart.design","panel.design","user.manage","datasource.manage",...]
+    /// </summary>
+    public string? Permissions { get; set; }
+
+    /// <summary>
     /// 角色菜单关联
     /// </summary>
     public virtual ICollection<SysRoleMenu> RoleMenus { get; set; } = new List<SysRoleMenu>();
@@ -39,6 +44,48 @@ public class SysRole : BaseEntity
     /// 用户角色关联
     /// </summary>
     public virtual ICollection<SysUserRole> UserRoles { get; set; } = new List<SysUserRole>();
+
+    /// <summary>
+    /// 数据范围规则
+    /// </summary>
+    public virtual ICollection<DataRule> DataRules { get; set; } = new List<DataRule>();
+}
+
+/// <summary>
+/// 数据范围规则 - 对应bi_data_rule表
+/// 规则维度：org=按机构（本机构及下级）, dept=按科室, values=指定取值
+/// </summary>
+public class DataRule : BaseEntity
+{
+    /// <summary>
+    /// 规则ID
+    /// </summary>
+    public long Id { get; set; }
+
+    /// <summary>
+    /// 所属角色ID
+    /// </summary>
+    public long RoleId { get; set; }
+
+    /// <summary>
+    /// 范围维度：org=机构, dept=科室
+    /// </summary>
+    public string ScopeKind { get; set; } = "org";
+
+    /// <summary>
+    /// 范围模式：subtree=本机构及下级, self=仅本机构/科室, values=指定取值
+    /// </summary>
+    public string ScopeMode { get; set; } = "subtree";
+
+    /// <summary>
+    /// 指定取值JSON数组（ScopeMode=values 时使用）
+    /// </summary>
+    public string? AllowedValues { get; set; }
+
+    /// <summary>
+    /// 关联角色
+    /// </summary>
+    public virtual SysRole? Role { get; set; }
 }
 
 /// <summary>
@@ -80,6 +127,11 @@ public class SysOrg : BaseEntity
     /// 备注
     /// </summary>
     public string? Remark { get; set; }
+
+    /// <summary>
+    /// 业务数据取值JSON数组（该机构在业务数据中的编码/名称集合，数据权限行级过滤用）
+    /// </summary>
+    public string? DataValues { get; set; }
 
     /// <summary>
     /// 子组织列表

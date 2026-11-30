@@ -45,7 +45,7 @@ public class UserController : ControllerBase
     }
 
     /// <summary>
-    /// 创建用户
+    /// 创建用户（任何登录用户可调，但角色分配仅 admin 可做；阶段4策略授权后收紧到 admin 角色）
     /// </summary>
     [HttpPost]
     public async Task<IActionResult> CreateUser([FromBody] UserCreateDto dto)
@@ -56,7 +56,7 @@ public class UserController : ControllerBase
         var user = new SysUser
         {
             Username = dto.Username,
-            PasswordHash = HashPassword(dto.Password ?? "123456"),
+            PasswordHash = PasswordHasher.Hash(dto.Password ?? "123456"),
             RealName = dto.RealName,
             Email = dto.Email,
             Phone = dto.Phone,
@@ -81,13 +81,20 @@ public class UserController : ControllerBase
     }
 
     /// <summary>
-    /// 更新用户
+    /// 更新用户（仅 admin 角色可改他人密码/角色，本人只能改个人信息）
     /// </summary>
     [HttpPut("{id}")]
     public async Task<IActionResult> UpdateUser(long id, [FromBody] UserCreateDto dto)
     {
+        var currentUserId = CurrentUser.Id(HttpContext);
+        var isAdmin = User.IsInRole("admin");
+
         var user = await _db.SysUsers.FindAsync(id);
         if (user == null) return NotFound(new { code = 404, message = "用户不存在" });
+
+        // 仅 admin 可改他人账号
+        if (currentUserId != id && !isAdmin)
+            return StatusCode(403, new { code = 403, message = "只能修改自己的账号信息" });
 
         user.RealName = dto.RealName;
         user.Email = dto.Email;
@@ -96,13 +103,18 @@ public class UserController : ControllerBase
         user.IsEnabled = dto.IsEnabled ?? user.IsEnabled;
         user.UpdatedAt = DateTime.UtcNow;
 
+        // 密码修改：仅 admin 角色可改他人密码
         if (!string.IsNullOrEmpty(dto.Password))
-            user.PasswordHash = HashPassword(dto.Password);
+        {
+            if (!isAdmin && currentUserId != id)
+                return StatusCode(403, new { code = 403, message = "只能修改自己的密码（请使用修改密码接口）" });
+            user.PasswordHash = PasswordHasher.Hash(dto.Password);
+        }
 
         await _db.SaveChangesAsync();
 
-        // 更新角色
-        if (dto.RoleIds != null)
+        // 更新角色（仅 admin 可操作）
+        if (dto.RoleIds != null && isAdmin)
         {
             var existing = await _db.UserRoles.Where(ur => ur.UserId == id).ToListAsync();
             _db.UserRoles.RemoveRange(existing);
@@ -140,12 +152,6 @@ public class UserController : ControllerBase
         return Ok(new { code = 0, message = "success", data = roleIds });
     }
 
-    private static string HashPassword(string password)
-    {
-        using var sha256 = SHA256.Create();
-        var bytes = sha256.ComputeHash(Encoding.UTF8.GetBytes(password));
-        return Convert.ToBase64String(bytes);
-    }
 }
 
 public class UserCreateDto
