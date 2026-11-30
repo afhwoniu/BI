@@ -23,7 +23,7 @@ public class ChatWindow : Form
     private bool _webViewReady = false;
 
     // 配置 - 前端端口与 vite.config.ts 中 server.port 一致
-    private const string BASE_URL = "http://localhost:5180";
+    private const string BASE_URL = "http://localhost:11520";
     private const string AI_ANALYSIS_PATH = "/desktop/ai";
 
     // 主题颜色

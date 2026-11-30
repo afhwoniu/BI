@@ -9,15 +9,15 @@ echo.
 echo [1/3] Stopping backend...
 taskkill /f /im "Bi.Api.exe" >nul 2>&1
 taskkill /f /fi "WINDOWTITLE eq BI-Backend" >nul 2>&1
-for /f "tokens=5" %%a in ('netstat -ano 2^>nul ^| findstr ":5000.*LISTENING"') do (
-    echo       Killing PID %%a on port 5000
+for /f "tokens=5" %%a in ('netstat -ano 2^>nul ^| findstr ":11510.*LISTENING"') do (
+    echo       Killing PID %%a on port 11510
     taskkill /f /pid %%a >nul 2>&1
 )
 
 echo [2/3] Stopping frontend...
 taskkill /f /fi "WINDOWTITLE eq BI-Frontend" >nul 2>&1
-for /f "tokens=5" %%a in ('netstat -ano 2^>nul ^| findstr ":5180.*LISTENING"') do (
-    echo       Killing PID %%a on port 5180
+for /f "tokens=5" %%a in ('netstat -ano 2^>nul ^| findstr ":11520.*LISTENING"') do (
+    echo       Killing PID %%a on port 11520
     taskkill /f /pid %%a >nul 2>&1
 )
 

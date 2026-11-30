@@ -1,4 +1,4 @@
-@Bi.Api_HostAddress = http://localhost:5256
+@Bi.Api_HostAddress = http://localhost:11510
 
 GET {{Bi.Api_HostAddress}}/weatherforecast/
 Accept: application/json

@@ -27,11 +27,11 @@ export default defineConfig({
     }
   },
   server: {
-    port: 5180,
+    port: 11520,
     host: '127.0.0.1',
     proxy: {
       '/api': {
-        target: 'http://localhost:5000',
+        target: 'http://localhost:11510',
         changeOrigin: true
       }
     }

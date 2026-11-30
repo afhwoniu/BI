@@ -3037,7 +3037,7 @@ function getFullImageUrl(imgPath: string): string {
     return imgPath
   }
   // 拼接后端API地址
-  const baseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:5000'
+  const baseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:11510'
   return `${baseUrl}${imgPath}`
 }
 

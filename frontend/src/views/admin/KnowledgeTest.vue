@@ -127,7 +127,7 @@ import { Search, Download, Document } from '@element-plus/icons-vue'
 import { searchKnowledge, getCategories, type KnowledgeSearchResult, type KnowledgeCategory } from '@/api/knowledge'
 
 // API基础路径
-const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:5000'
+const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:11510'
 
 // 搜索相关
 const searchQuery = ref('')

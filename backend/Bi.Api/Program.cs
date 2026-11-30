@@ -217,5 +217,5 @@ using (var alertScope = app.Services.CreateScope())
     }
 }
 
-Log.Information("智能BI可视化平台启动成功，监听端口: 5000");
+Log.Information("智能BI可视化平台启动成功，监听端口: 11510");
 app.Run();

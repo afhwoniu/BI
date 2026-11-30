@@ -11,8 +11,8 @@ echo [1/5] Killing old processes...
 taskkill /f /im "Bi.Api.exe" >nul 2>&1
 taskkill /f /fi "WINDOWTITLE eq BI-Backend" >nul 2>&1
 taskkill /f /fi "WINDOWTITLE eq BI-Frontend" >nul 2>&1
-for /f "tokens=5" %%a in ('netstat -ano 2^>nul ^| findstr ":5000.*LISTENING"') do taskkill /f /pid %%a >nul 2>&1
-for /f "tokens=5" %%a in ('netstat -ano 2^>nul ^| findstr ":5180.*LISTENING"') do taskkill /f /pid %%a >nul 2>&1
+for /f "tokens=5" %%a in ('netstat -ano 2^>nul ^| findstr ":11510.*LISTENING"') do taskkill /f /pid %%a >nul 2>&1
+for /f "tokens=5" %%a in ('netstat -ano 2^>nul ^| findstr ":11520.*LISTENING"') do taskkill /f /pid %%a >nul 2>&1
 tasklist /fi "imagename eq Bi.Api.exe" 2>nul | find /i "Bi.Api.exe" >nul 2>&1
 if not errorlevel 1 (
     echo       [WARN] taskkill failed, trying PowerShell...
@@ -47,7 +47,7 @@ if errorlevel 1 (
     exit /b 1
 )
 echo       Build OK. Starting backend (port 5000)...
-start "BI-Backend" cmd /k "dotnet run --project Bi.Api --no-build --urls http://localhost:5000"
+start "BI-Backend" cmd /k "dotnet run --project Bi.Api --no-build --urls http://localhost:11510"
 popd
 
 echo [4/5] Waiting for backend...
@@ -63,9 +63,9 @@ timeout /t 5 >nul
 echo.
 echo ========================================
 echo   Started!
-echo   Backend:  http://localhost:5000
-echo   Frontend: http://localhost:5180
-echo   Swagger:  http://localhost:5000/swagger
+echo   Backend:  http://localhost:11510
+echo   Frontend: http://localhost:11520
+echo   Swagger:  http://localhost:11510/swagger
 echo   Ollama:   http://localhost:11434
 echo ========================================
 echo.
