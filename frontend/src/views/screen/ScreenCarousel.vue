@@ -62,8 +62,8 @@ const loadPanels = async () => {
   const idList = ids.split(',').map(id => parseInt(id))
   for (const id of idList) {
     try {
-      const res = await api.get(`/panels/${id}`)
-      if (res.data.code === 0) {
+      const res = await api.get(`/panel/${id}`)
+      if (res.code === 0) {
         panels.value.push(res.data.data)
       }
     } catch (e) {

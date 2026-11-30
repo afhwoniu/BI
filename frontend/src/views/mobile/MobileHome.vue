@@ -67,8 +67,8 @@ const filteredPanels = computed(() => {
 
 const loadPanels = async () => {
   try {
-    const res = await api.get('/panels')
-    if (res.data.code === 0) {
+    const res = await api.get('/panel')
+    if (res.code === 0) {
       // 优先显示移动端面板
       panels.value = res.data.data.sort((a: any, b: any) => {
         if (a.panelType === 'mobile' && b.panelType !== 'mobile') return -1

@@ -23,8 +23,8 @@
 
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, nextTick, watch } from 'vue'
-import * as echarts from 'echarts'
 import api from '@/api'
+import * as echarts from 'echarts'
 
 const props = defineProps<{ panel: any }>()
 
@@ -62,8 +62,8 @@ const initCharts = async () => {
     chartInstances.set(item.id, chart)
 
     try {
-      const res = await api.post(`/charts/${item.chartId}/query`)
-      if (res.data.code === 0) {
+      const res = await api.post(`/chart/${item.chartId}/query`)
+      if (res.code === 0) {
         const option = buildChartOption(item.chart, res.data.data)
         chart.setOption(option)
       }

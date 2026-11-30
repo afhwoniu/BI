@@ -25,8 +25,8 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
-import * as echarts from 'echarts'
 import api from '@/api'
+import * as echarts from 'echarts'
 
 const router = useRouter()
 const charts = ref<any[]>([])
@@ -45,8 +45,8 @@ const getChartTypeName = (type: string) => {
 
 const loadCharts = async () => {
   try {
-    const res = await api.get('/charts')
-    if (res.data.code === 0) {
+    const res = await api.get('/chart')
+    if (res.code === 0) {
       charts.value = res.data.data
       await nextTick()
       initCharts()
@@ -67,8 +67,8 @@ const initCharts = async () => {
     chartInstances.set(chart.id, instance)
 
     try {
-      const res = await api.post(`/charts/${chart.id}/query`)
-      if (res.data.code === 0) {
+      const res = await api.post(`/chart/${chart.id}/query`)
+      if (res.code === 0) {
         const option = buildOption(chart, res.data.data)
         instance.setOption(option)
       }

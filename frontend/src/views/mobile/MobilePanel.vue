@@ -29,8 +29,8 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import * as echarts from 'echarts'
 import api from '@/api'
+import * as echarts from 'echarts'
 
 const route = useRoute()
 const router = useRouter()
@@ -48,8 +48,8 @@ const loadPanel = async () => {
   loading.value = true
   try {
     const id = route.params.id
-    const res = await api.get(`/panels/${id}`)
-    if (res.data.code === 0) {
+    const res = await api.get(`/panel/${id}`)
+    if (res.code === 0) {
       panel.value = res.data.data
       panelItems.value = panel.value.items || []
       await nextTick()
@@ -75,8 +75,8 @@ const initCharts = async () => {
     chartInstances.set(item.id, chart)
 
     try {
-      const res = await api.post(`/charts/${item.chartId}/query`)
-      if (res.data.code === 0) {
+      const res = await api.post(`/chart/${item.chartId}/query`)
+      if (res.code === 0) {
         const option = buildChartOption(item.chart, res.data.data)
         chart.setOption(option)
       }
