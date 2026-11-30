@@ -41,7 +41,7 @@ const routes: RouteRecordRaw[] = [
       {
         path: 'chart/design/:id?',
         name: 'ChartDesign',
-        component: () => import('@/views/chart/Design.vue'),
+        component: () => import('@/views/chart/designer/index.vue'),
         meta: { title: '图表设计' }
       },
       {
