@@ -1,5 +1,7 @@
 namespace Bi.Api.Models;
 
+using Bi.Application.Charts;
+
 /// <summary>
 /// 图表列表DTO
 /// </summary>
@@ -85,7 +87,7 @@ public class FilterCondition
 }
 
 /// <summary>
-/// 图表查询结果
+/// 图表查询结果（v2）
 /// </summary>
 public class ChartQueryResult
 {
@@ -102,6 +104,18 @@ public class ChartQueryResult
     /// 环比数据（上期）
     /// </summary>
     public List<SeriesData>? MomSeries { get; set; }
+
+    /// <summary>KPI 同环比结果（仅 KPI 卡且启用同环比时返回）</summary>
+    public KpiCompareResult? Kpi { get; set; }
+
+    /// <summary>是否因达到行数上限而截断</summary>
+    public bool Truncated { get; set; }
+
+    /// <summary>图表定义 v2（规范化的 config_json，前端渲染器读取样式/格式）</summary>
+    public string? SpecJson { get; set; }
+
+    /// <summary>构建时被跳过的配置项说明（字段不在白名单等）</summary>
+    public List<string>? Skipped { get; set; }
 }
 
 /// <summary>

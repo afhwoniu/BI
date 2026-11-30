@@ -1,4 +1,5 @@
 using Bi.Api.Models;
+using Bi.Application.Charts;
 using Bi.Application.Services;
 using Bi.Application.Sql;
 using Bi.Domain.Entities;
@@ -11,7 +12,7 @@ using System.Text.Json;
 namespace Bi.Api.Controllers;
 
 /// <summary>
-/// 图表管理控制器
+/// 图表管理控制器（v2：ChartSpec 定义 + 查询引擎 + 统一网关执行）
 /// </summary>
 [ApiController]
 [Route("api/v1/[controller]")]
@@ -39,7 +40,7 @@ public class ChartController : ControllerBase
     {
         var list = await _db.Charts
             .Include(c => c.Dataset)
-            .OrderByDescending(c => c.CreatedAt)
+            .OrderByDescending(c => c.UpdatedAt)
             .Select(c => new ChartDto
             {
                 Id = c.Id,
@@ -48,8 +49,8 @@ public class ChartController : ControllerBase
                 DatasetName = c.Dataset != null ? c.Dataset.Name : null,
                 ChartType = c.ChartType,
                 Remark = c.Remark,
-                CreatedAt = c.CreatedAt,
-                UpdatedAt = c.UpdatedAt
+                UpdatedAt = c.UpdatedAt,
+                CreatedAt = c.CreatedAt
             })
             .ToListAsync();
         return Ok(ApiResponse<List<ChartDto>>.Success(list));
@@ -65,6 +66,7 @@ public class ChartController : ControllerBase
             .Include(c => c.Dataset)
                 .ThenInclude(d => d!.Fields)
             .FirstOrDefaultAsync(c => c.Id == id);
+
         if (chart == null)
             return Ok(ApiResponse<ChartDetailDto>.Fail("图表不存在", 404));
 
@@ -87,12 +89,12 @@ public class ChartController : ControllerBase
                 Role = f.Role,
                 AggType = f.AggType,
                 SortOrder = f.SortOrder
-            }).ToList() ?? new()
+            }).ToList() ?? new List<DatasetFieldDto>()
         }));
     }
 
     /// <summary>
-    /// 新增图表
+    /// 创建图表
     /// </summary>
     [HttpPost]
     public async Task<ActionResult<ApiResponse<long>>> Create([FromBody] ChartCreateDto dto)
@@ -130,11 +132,12 @@ public class ChartController : ControllerBase
         entity.UpdatedAt = DateTime.UtcNow;
 
         await _db.SaveChangesAsync();
+        await _cacheService.ClearChartCacheAsync(id);
         return Ok(ApiResponse<bool>.Success(true));
     }
 
     /// <summary>
-    /// 删除图表
+    /// 删除图表（被面板/报表/预警规则引用时拒绝）
     /// </summary>
     [HttpDelete("{id}")]
     public async Task<ActionResult<ApiResponse<bool>>> Delete(long id)
@@ -143,111 +146,165 @@ public class ChartController : ControllerBase
         if (entity == null)
             return Ok(ApiResponse<bool>.Fail("图表不存在", 404));
 
-        // 检查是否被面板使用
         var usedInPanel = await _db.PanelItems.AnyAsync(p => p.ChartId == id);
-        if (usedInPanel)
-            return Ok(ApiResponse<bool>.Fail("该图表已被面板使用，无法删除"));
+        var usedInReport = await _db.ReportItems.AnyAsync(r => r.ChartId == id);
+        var usedInAlert = await _db.AlertRules.AnyAsync(r => r.ChartId == id);
+        if (usedInPanel || usedInReport || usedInAlert)
+            return Ok(ApiResponse<bool>.Fail("该图表被面板/报表/预警规则引用，无法删除"));
 
         _db.Charts.Remove(entity);
         await _db.SaveChangesAsync();
+        await _cacheService.ClearChartCacheAsync(id);
         return Ok(ApiResponse<bool>.Success(true));
     }
 
     /// <summary>
-    /// 图表查询 - 执行聚合SQL并返回数据
+    /// 查询图表被引用的位置（面板/报表/预警规则）
+    /// </summary>
+    [HttpGet("{id}/usages")]
+    public async Task<ActionResult<ApiResponse<List<ChartUsageDto>>>> Usages(long id)
+    {
+        var usages = new List<ChartUsageDto>();
+
+        usages.AddRange(await _db.PanelItems
+            .Include(i => i.Panel)
+            .Where(i => i.ChartId == id)
+            .Select(i => new ChartUsageDto { Type = "panel", Id = i.PanelId, Name = i.Panel!.Name })
+            .ToListAsync());
+
+        usages.AddRange(await _db.ReportItems
+            .Include(i => i.Page).ThenInclude(p => p!.Report)
+            .Where(i => i.ChartId == id)
+            .Select(i => new ChartUsageDto { Type = "report", Id = i.Page!.ReportId, Name = i.Page.Report!.Name })
+            .ToListAsync());
+
+        usages.AddRange(await _db.AlertRules
+            .Where(r => r.ChartId == id)
+            .Select(r => new ChartUsageDto { Type = "alert", Id = r.Id, Name = r.RuleName })
+            .ToListAsync());
+
+        return Ok(ApiResponse<List<ChartUsageDto>>.Success(usages));
+    }
+
+    /// <summary>
+    /// 图表查询（v2 引擎：日期粒度/系列拆分/排序/TOP N/同环比/KPI 条件聚合）
     /// </summary>
     [HttpPost("{id}/query")]
     public async Task<ActionResult<ApiResponse<ChartQueryResult>>> Query(long id, [FromBody] ChartQueryDto? dto)
     {
         var chart = await _db.Charts
-            .Include(c => c.Dataset)
-                .ThenInclude(d => d!.Datasource)
-            .Include(c => c.Dataset)
-                .ThenInclude(d => d!.Fields)
+            .Include(c => c.Dataset).ThenInclude(d => d!.Datasource)
+            .Include(c => c.Dataset).ThenInclude(d => d!.Fields)
             .FirstOrDefaultAsync(c => c.Id == id);
 
         if (chart?.Dataset?.Datasource == null)
             return Ok(ApiResponse<ChartQueryResult>.Fail("图表或关联数据无效"));
 
-        // 检查是否跳过缓存
         var skipCache = dto?.SkipCache ?? false;
         var filterJson = dto?.Filters != null ? JsonSerializer.Serialize(dto.Filters) : null;
         var userId = CurrentUser.Id(HttpContext);
 
         try
         {
-            var jsonOptions = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
-            var config = JsonSerializer.Deserialize<ChartConfig>(chart.ConfigJson, jsonOptions) ?? new ChartConfig();
+            var spec = ChartSpecV2Parser.Parse(chart.ConfigJson);
             var ds = chart.Dataset;
             var datasource = ds.Datasource;
             var allowedFields = BuildAllowedFields(ds.Fields);
+            var external = dto?.Filters?
+                .Select(f => new ChartFilterSpec { Field = f.Field, Operator = f.Operator, Value = f.Value })
+                .ToList();
 
-            // 尝试从缓存获取（命中后也要组装 categories/series，否则前端无法渲染柱状图/折线图）
-            if (!skipCache)
+            var plan = ChartQueryEngine.BuildPlan(spec, ds.SqlText, datasource.Type, external, allowedFields,
+                userId: userId, chartId: id, datasourceId: datasource.Id);
+
+            // 主查询（带缓存：缓存合并"其他"行后的最终行集，命中后直接整形）
+            List<Dictionary<string, object?>> rows;
+            var cached = skipCache ? null : await _cacheService.GetAsync(id, filterJson);
+            if (cached != null)
             {
-                var cachedData = await _cacheService.GetAsync(id, filterJson);
-                if (cachedData != null)
+                rows = cached;
+            }
+            else
+            {
+                var main = await _sqlGateway.ExecuteAsync(new BusinessQueryRequest
                 {
-                    var cachedResult = new ChartQueryResult
-                    {
-                        RawData = cachedData.Select(d => d.ToDictionary(k => k.Key, k => (object?)k.Value)).ToList()
-                    };
-                    FillSeriesFromRawData(cachedResult, config);
+                    Sql = plan.MainSql,
+                    Parameters = plan.Parameters,
+                    MaxRows = 5000,
+                    DatasourceType = datasource.Type,
+                    ConnString = datasource.ConnString,
+                    DatasourceId = datasource.Id,
+                    ChartId = id,
+                    Purpose = "ChartQuery",
+                    UserId = userId
+                });
+                rows = main.Rows;
 
-                    if (config.Compare != null && !string.IsNullOrEmpty(config.Compare.DateField))
+                if (plan.OtherSql != null && plan.NeedOtherWhenFull && rows.Count == plan.TopNRows)
+                {
+                    var other = await _sqlGateway.ExecuteAsync(new BusinessQueryRequest
                     {
-                        await CalculateCompareData(cachedResult, config, ds.SqlText, datasource, dto?.Filters, allowedFields, userId);
-                    }
+                        Sql = plan.OtherSql,
+                        Parameters = plan.OtherParameters,
+                        MaxRows = 2,
+                        DatasourceType = datasource.Type,
+                        ConnString = datasource.ConnString,
+                        DatasourceId = datasource.Id,
+                        ChartId = id,
+                        Purpose = "ChartQueryOther",
+                        UserId = userId
+                    });
+                    var otherRow = other.Rows.FirstOrDefault();
+                    if (otherRow != null) rows.Add(otherRow);
+                }
 
-                    return Ok(ApiResponse<ChartQueryResult>.Success(cachedResult, "来自缓存"));
+                await _cacheService.SetAsync(id, filterJson, rows);
+            }
+
+            // 趋势同环比：平移日期区间参数再查
+            List<Dictionary<string, object?>>? yoyRows = null, momRows = null;
+            if (spec.Dimensions.Count > 0 && plan.DateRange != null && spec.Compare != null)
+            {
+                if (spec.Compare.YoyEnabled)
+                {
+                    var y = ChartQueryEngine.BuildShiftedQuery(plan, plan.DateRange, yearShift: -1, dayShift: 0);
+                    if (y != null)
+                        yoyRows = (await ExecuteChartQueryAsync(y.Value.Sql, y.Value.Params, datasource, id, userId)).Rows;
+                }
+                if (spec.Compare.MomEnabled)
+                {
+                    var spanDays = plan.DateRange.StartValue.HasValue && plan.DateRange.EndValue.HasValue
+                        ? (plan.DateRange.EndValue.Value - plan.DateRange.StartValue.Value).Days + 1
+                        : 30;
+                    var m = ChartQueryEngine.BuildShiftedQuery(plan, plan.DateRange, yearShift: 0, dayShift: -spanDays);
+                    if (m != null)
+                        momRows = (await ExecuteChartQueryAsync(m.Value.Sql, m.Value.Params, datasource, id, userId)).Rows;
                 }
             }
 
-            // 构建聚合SQL（字段白名单 + 筛选参数化，经由统一网关执行）
-            var spec = new ChartSqlSpec
+            // KPI 条件聚合（本期/上期/去年同期）
+            KpiCompareResult? kpi = null;
+            if (plan.KpiCompareSql != null)
             {
-                BaseSql = ds.SqlText,
-                DbType = datasource.Type,
-                Dimensions = config.Dimensions?.Select(d => d.Field).ToList() ?? new List<string>(),
-                Measures = config.Measures?.Select(m => new ChartMeasureSpec { Field = m.Field, Agg = m.AggType ?? "sum" }).ToList() ?? new List<ChartMeasureSpec>(),
-                PreFilters = config.PreFilters?.Where(p => p.Enabled)
-                    .Select(p => new ChartFilterSpec { Field = p.Field, Operator = p.Operator, Value = p.Value }).ToList()
-                    ?? new List<ChartFilterSpec>(),
-                Filters = dto?.Filters?
-                    .Select(f => new ChartFilterSpec { Field = f.Field, Operator = f.Operator, Value = f.Value }).ToList()
-                    ?? new List<ChartFilterSpec>(),
-                AllowedFields = allowedFields
-            };
-            var built = ChartSqlBuilder.Build(spec, msg => _logger.LogWarning("图表 {ChartId} 查询条件已跳过: {Reason}", id, msg));
-
-            var queryRequest = new BusinessQueryRequest
-            {
-                Sql = built.Sql,
-                Parameters = built.Parameters,
-                MaxRows = 5000,
-                DatasourceType = datasource.Type,
-                ConnString = datasource.ConnString,
-                DatasourceId = datasource.Id,
-                ChartId = id,
-                Purpose = "ChartQuery",
-                UserId = userId
-            };
-            var queryResult = await _sqlGateway.ExecuteAsync(queryRequest);
-
-            var result = new ChartQueryResult { RawData = queryResult.Rows };
-            FillSeriesFromRawData(result, config);
-
-            // 同环比计算
-            if (config.Compare != null && !string.IsNullOrEmpty(config.Compare.DateField))
-            {
-                await CalculateCompareData(result, config, ds.SqlText, datasource, dto?.Filters, allowedFields, userId);
+                var kr = await ExecuteChartQueryAsync(plan.KpiCompareSql, plan.KpiCompareParameters, datasource, id, userId);
+                kpi = ChartQueryEngine.ParseKpiRow(kr.Rows);
             }
 
-            // 缓存结果（转换为可序列化格式）
-            var cacheData = result.RawData.Select(d => d.ToDictionary(k => k.Key, k => k.Value ?? new object())).ToList();
-            await _cacheService.SetAsync(id, filterJson, cacheData);
+            var result2 = ChartQueryEngine.Reshape(spec, datasource.Type, rows, null, yoyRows, momRows);
+            var resp = new ChartQueryResult
+            {
+                Categories = result2.Categories,
+                Series = result2.Series.Select(s => new SeriesData { Name = s.Name, Data = s.Data }).ToList(),
+                RawData = result2.RawData,
+                YoySeries = result2.YoySeries?.Select(s => new SeriesData { Name = s.Name, Data = s.Data }).ToList(),
+                MomSeries = result2.MomSeries?.Select(s => new SeriesData { Name = s.Name, Data = s.Data }).ToList(),
+                Kpi = kpi,
+                Truncated = result2.Truncated,
+                SpecJson = ChartSpecV2Parser.Serialize(spec),
+                Skipped = plan.Skipped.Count > 0 ? plan.Skipped : null
+            };
 
-            return Ok(ApiResponse<ChartQueryResult>.Success(result));
+            return Ok(ApiResponse<ChartQueryResult>.Success(resp));
         }
         catch (BusinessSqlRejectException ex)
         {
@@ -260,69 +317,117 @@ public class ChartController : ControllerBase
     }
 
     /// <summary>
-    /// 基于原始数据和图表配置，填充 categories 与 series
+    /// 草稿预览：按提交的图表定义直接查询，不落库（新设计器自动预览用）
     /// </summary>
-    private static void FillSeriesFromRawData(ChartQueryResult result, ChartConfig config)
+    [HttpPost("preview")]
+    public async Task<ActionResult<ApiResponse<ChartQueryResult>>> Preview([FromBody] ChartPreviewDto dto)
     {
-        result.Categories = new List<string>();
-        result.Series = new List<SeriesData>();
+        var dataset = await _db.Datasets
+            .Include(d => d.Datasource)
+            .Include(d => d.Fields)
+            .FirstOrDefaultAsync(d => d.Id == dto.DatasetId);
 
-        if (result.RawData.Count == 0) return;
+        if (dataset?.Datasource == null)
+            return Ok(ApiResponse<ChartQueryResult>.Fail("数据集或数据源不存在"));
 
-        var dimensions = config.Dimensions;
-        if (dimensions == null || dimensions.Count == 0)
+        var userId = CurrentUser.Id(HttpContext);
+        try
         {
-            // AI保存的图表无配置时，自动推断：第一列作为维度，其余数值列作为度量
-            var columns = result.RawData[0].Keys.ToList();
-            if (columns.Count == 0) return;
-
-            // 第一列作为X轴类别
-            var dimField = columns[0];
-            result.Categories = result.RawData
-                .Select(r => r.TryGetValue(dimField, out var v) ? v?.ToString() ?? "" : "")
+            var spec = ChartSpecV2Parser.Parse(string.IsNullOrWhiteSpace(dto.SpecJson) ? "{}" : dto.SpecJson);
+            var allowedFields = BuildAllowedFields(dataset.Fields);
+            var external = dto.Filters?
+                .Select(f => new ChartFilterSpec { Field = f.Field, Operator = f.Operator, Value = f.Value })
                 .ToList();
 
-            // 剩余列中数值类型的自动作为系列
-            foreach (var col in columns.Skip(1))
+            var plan = ChartQueryEngine.BuildPlan(spec, dataset.SqlText, dataset.Datasource.Type, external, allowedFields,
+                userId: userId, datasourceId: dataset.Id);
+
+            var main = await _sqlGateway.ExecuteAsync(new BusinessQueryRequest
             {
-                var sampleVal = result.RawData.FirstOrDefault(r => r.TryGetValue(col, out var v) && v != null)?[col];
-                if (sampleVal != null && IsNumericType(sampleVal))
+                Sql = plan.MainSql,
+                Parameters = plan.Parameters,
+                MaxRows = 2000,
+                DatasourceType = dataset.Datasource.Type,
+                ConnString = dataset.Datasource.ConnString,
+                DatasourceId = dataset.Id,
+                Purpose = "ChartPreview",
+                UserId = userId
+            });
+            var rows = main.Rows;
+
+            if (plan.OtherSql != null && plan.NeedOtherWhenFull && rows.Count == plan.TopNRows)
+            {
+                var other = await _sqlGateway.ExecuteAsync(new BusinessQueryRequest
                 {
-                    result.Series.Add(new SeriesData
-                    {
-                        Name = col,
-                        Data = result.RawData.Select(r => r.TryGetValue(col, out var v) ? v : null).ToList()
-                    });
+                    Sql = plan.OtherSql,
+                    Parameters = plan.OtherParameters,
+                    MaxRows = 2,
+                    DatasourceType = dataset.Datasource.Type,
+                    ConnString = dataset.Datasource.ConnString,
+                    DatasourceId = dataset.Id,
+                    Purpose = "ChartPreviewOther",
+                    UserId = userId
+                });
+                var otherRow = other.Rows.FirstOrDefault();
+                if (otherRow != null) rows.Add(otherRow);
+            }
+
+            List<Dictionary<string, object?>>? yoyRows = null, momRows = null;
+            if (spec.Dimensions.Count > 0 && plan.DateRange != null && spec.Compare != null)
+            {
+                if (spec.Compare.YoyEnabled)
+                {
+                    var y = ChartQueryEngine.BuildShiftedQuery(plan, plan.DateRange, yearShift: -1, dayShift: 0);
+                    if (y != null)
+                        yoyRows = (await ExecuteChartQueryAsync(y.Value.Sql, y.Value.Params, dataset.Datasource, null, userId)).Rows;
+                }
+                if (spec.Compare.MomEnabled)
+                {
+                    var spanDays = plan.DateRange.StartValue.HasValue && plan.DateRange.EndValue.HasValue
+                        ? (plan.DateRange.EndValue.Value - plan.DateRange.StartValue.Value).Days + 1
+                        : 30;
+                    var m = ChartQueryEngine.BuildShiftedQuery(plan, plan.DateRange, yearShift: 0, dayShift: -spanDays);
+                    if (m != null)
+                        momRows = (await ExecuteChartQueryAsync(m.Value.Sql, m.Value.Params, dataset.Datasource, null, userId)).Rows;
                 }
             }
-            return;
-        }
 
-        var dimField2 = dimensions[0].Field;
-        result.Categories = result.RawData
-            .Select(r => r.TryGetValue(dimField2, out var v) ? v?.ToString() ?? "" : "")
-            .ToList();
-
-        if (config.Measures == null) return;
-
-        foreach (var m in config.Measures)
-        {
-            result.Series.Add(new SeriesData
+            KpiCompareResult? kpi = null;
+            if (plan.KpiCompareSql != null)
             {
-                Name = m.Alias ?? m.Field,
-                Data = result.RawData.Select(r => r.TryGetValue(m.Field, out var v) ? v : null).ToList()
-            });
+                var kr = await ExecuteChartQueryAsync(plan.KpiCompareSql, plan.KpiCompareParameters, dataset.Datasource, null, userId);
+                kpi = ChartQueryEngine.ParseKpiRow(kr.Rows);
+            }
+
+            var result2 = ChartQueryEngine.Reshape(spec, dataset.Datasource.Type, rows, null, yoyRows, momRows);
+            var resp = new ChartQueryResult
+            {
+                Categories = result2.Categories,
+                Series = result2.Series.Select(s => new SeriesData { Name = s.Name, Data = s.Data }).ToList(),
+                RawData = result2.RawData,
+                YoySeries = result2.YoySeries?.Select(s => new SeriesData { Name = s.Name, Data = s.Data }).ToList(),
+                MomSeries = result2.MomSeries?.Select(s => new SeriesData { Name = s.Name, Data = s.Data }).ToList(),
+                Kpi = kpi,
+                Truncated = result2.Truncated,
+                SpecJson = ChartSpecV2Parser.Serialize(spec),
+                Skipped = plan.Skipped.Count > 0 ? plan.Skipped : null
+            };
+
+            return Ok(ApiResponse<ChartQueryResult>.Success(resp));
+        }
+        catch (BusinessSqlRejectException ex)
+        {
+            return Ok(ApiResponse<ChartQueryResult>.Fail(ex.Message));
+        }
+        catch (Exception ex)
+        {
+            return Ok(ApiResponse<ChartQueryResult>.Fail($"预览失败: {ex.Message}"));
         }
     }
 
-    private static bool IsNumericType(object val)
-    {
-        return val is int or long or float or double or decimal or short or byte or uint or ulong or ushort or sbyte;
-    }
+    // ---------- 私有 ----------
 
-    /// <summary>
-    /// 构建数据集字段白名单（字段名 + 别名）
-    /// </summary>
+    /// <summary>构建数据集字段白名单（字段名 + 别名）</summary>
     private static HashSet<string>? BuildAllowedFields(IEnumerable<DatasetField> fields)
     {
         var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -334,236 +439,42 @@ public class ChartController : ControllerBase
         return set;
     }
 
-    /// <summary>
-    /// 计算同环比数据
-    /// </summary>
-    private async Task CalculateCompareData(ChartQueryResult result, ChartConfig config, string baseSql, Datasource datasource, List<FilterCondition>? filters, HashSet<string>? allowedFields, long? userId)
+    private async Task<BusinessQueryResult> ExecuteChartQueryAsync(
+        string sql, List<BusinessSqlParam>? parameters, Datasource datasource, long? chartId, long? userId)
     {
-        if (config.Compare == null || string.IsNullOrEmpty(config.Compare.DateField))
-            return;
-
-        var dateField = config.Compare.DateField;
-        var granularity = config.Compare.DateGranularity ?? "month";
-
-        // 从当前数据中获取日期范围
-        if (result.RawData.Count == 0) return;
-
-        // 尝试获取日期范围
-        var dates = result.RawData
-            .Select(r => r.TryGetValue(dateField, out var v) ? v : null)
-            .Where(v => v != null)
-            .Select(v => {
-                if (v is DateTime dt) return dt;
-                if (DateTime.TryParse(v?.ToString(), out var parsed)) return parsed;
-                return (DateTime?)null;
-            })
-            .Where(d => d.HasValue)
-            .Select(d => d!.Value)
-            .ToList();
-
-        if (dates.Count == 0) return;
-
-        var minDate = dates.Min();
-        var maxDate = dates.Max();
-
-        // 计算同比区间（去年同期）
-        if (config.Compare.YoyEnabled)
+        return await _sqlGateway.ExecuteAsync(new BusinessQueryRequest
         {
-            var yoyFilters = new List<FilterCondition>(filters ?? new());
-            var yoyMinDate = minDate.AddYears(-1);
-            var yoyMaxDate = maxDate.AddYears(-1);
-            yoyFilters.Add(new FilterCondition { Field = dateField, Operator = ">=", Value = yoyMinDate.ToString("yyyy-MM-dd") });
-            yoyFilters.Add(new FilterCondition { Field = dateField, Operator = "<=", Value = yoyMaxDate.ToString("yyyy-MM-dd") });
-
-            var yoyData = await ExecuteCompareQuery(baseSql, config, datasource, yoyFilters, allowedFields, userId);
-            if (yoyData.Count > 0 && config.Measures != null)
-            {
-                result.YoySeries = new List<SeriesData>();
-                foreach (var m in config.Measures)
-                {
-                    result.YoySeries.Add(new SeriesData
-                    {
-                        Name = $"{m.Alias ?? m.Field}(同比)",
-                        Data = yoyData.Select(r => r.TryGetValue(m.Field, out var v) ? v : null).ToList()
-                    });
-                }
-            }
-        }
-
-        // 计算环比区间（上期）
-        if (config.Compare.MomEnabled)
-        {
-            var momFilters = new List<FilterCondition>(filters ?? new());
-            var span = maxDate - minDate;
-            var momMinDate = minDate - span - TimeSpan.FromDays(1);
-            var momMaxDate = minDate.AddDays(-1);
-            momFilters.Add(new FilterCondition { Field = dateField, Operator = ">=", Value = momMinDate.ToString("yyyy-MM-dd") });
-            momFilters.Add(new FilterCondition { Field = dateField, Operator = "<=", Value = momMaxDate.ToString("yyyy-MM-dd") });
-
-            var momData = await ExecuteCompareQuery(baseSql, config, datasource, momFilters, allowedFields, userId);
-            if (momData.Count > 0 && config.Measures != null)
-            {
-                result.MomSeries = new List<SeriesData>();
-                foreach (var m in config.Measures)
-                {
-                    result.MomSeries.Add(new SeriesData
-                    {
-                        Name = $"{m.Alias ?? m.Field}(环比)",
-                        Data = momData.Select(r => r.TryGetValue(m.Field, out var v) ? v : null).ToList()
-                    });
-                }
-            }
-        }
-    }
-
-    /// <summary>
-    /// 执行对比期查询（经由统一SQL网关，维度/度量白名单 + 筛选参数化）
-    /// </summary>
-    private async Task<List<Dictionary<string, object?>>> ExecuteCompareQuery(
-        string baseSql, ChartConfig config, Datasource datasource, List<FilterCondition> filters,
-        HashSet<string>? allowedFields, long? userId)
-    {
-        var spec = new ChartSqlSpec
-        {
-            BaseSql = baseSql,
-            DbType = datasource.Type,
-            Dimensions = config.Dimensions?.Select(d => d.Field).ToList() ?? new List<string>(),
-            Measures = config.Measures?.Select(m => new ChartMeasureSpec { Field = m.Field, Agg = m.AggType ?? "sum" }).ToList() ?? new List<ChartMeasureSpec>(),
-            Filters = filters.Select(f => new ChartFilterSpec { Field = f.Field, Operator = f.Operator, Value = f.Value }).ToList(),
-            AllowedFields = allowedFields
-        };
-        var built = ChartSqlBuilder.Build(spec, msg => _logger.LogWarning("同环比对比查询条件已跳过: {Reason}", msg));
-
-        var result = await _sqlGateway.ExecuteAsync(new BusinessQueryRequest
-        {
-            Sql = built.Sql,
-            Parameters = built.Parameters,
+            Sql = sql,
+            Parameters = parameters,
             MaxRows = 5000,
             DatasourceType = datasource.Type,
             ConnString = datasource.ConnString,
             DatasourceId = datasource.Id,
+            ChartId = chartId,
             Purpose = "ChartCompare",
             UserId = userId
         });
-        return result.Rows;
     }
 }
 
-/// <summary>
-/// 图表配置 - 新格式支持对象化的维度/度量配置
-/// </summary>
-public class ChartConfig
+/// <summary>图表草稿预览请求</summary>
+public class ChartPreviewDto
 {
-    /// <summary>
-    /// 维度配置列表
-    /// </summary>
-    public List<DimensionConfig>? Dimensions { get; set; }
+    /// <summary>数据集ID</summary>
+    public long DatasetId { get; set; }
 
-    /// <summary>
-    /// 度量配置列表
-    /// </summary>
-    public List<MeasureConfig>? Measures { get; set; }
+    /// <summary>图表定义 v2 的 JSON（草稿，未保存）</summary>
+    public string SpecJson { get; set; } = "{}";
 
-    /// <summary>
-    /// 预筛选条件（图表内置筛选）
-    /// </summary>
-    public List<PreFilterConfig>? PreFilters { get; set; }
-
-    /// <summary>
-    /// 同环比配置
-    /// </summary>
-    public CompareConfig? Compare { get; set; }
-
-    public string? Title { get; set; }
-    public bool? ShowLegend { get; set; }
-    public JsonElement? EchartsOption { get; set; }
+    /// <summary>外部筛选条件</summary>
+    public List<FilterCondition>? Filters { get; set; }
 }
 
-/// <summary>
-/// 预筛选配置
-/// </summary>
-public class PreFilterConfig
+/// <summary>图表引用位置</summary>
+public class ChartUsageDto
 {
-    /// <summary>
-    /// 字段名
-    /// </summary>
-    public string Field { get; set; } = "";
-
-    /// <summary>
-    /// 操作符：=, !=, >, <, >=, <=, like, in, between
-    /// </summary>
-    public string Operator { get; set; } = "=";
-
-    /// <summary>
-    /// 筛选值（单值或数组）
-    /// </summary>
-    public object? Value { get; set; }
-
-    /// <summary>
-    /// 是否启用
-    /// </summary>
-    public bool Enabled { get; set; } = true;
-}
-
-/// <summary>
-/// 同环比配置
-/// </summary>
-public class CompareConfig
-{
-    /// <summary>
-    /// 是否启用同比
-    /// </summary>
-    public bool YoyEnabled { get; set; }
-
-    /// <summary>
-    /// 是否启用环比
-    /// </summary>
-    public bool MomEnabled { get; set; }
-
-    /// <summary>
-    /// 日期字段名
-    /// </summary>
-    public string? DateField { get; set; }
-
-    /// <summary>
-    /// 日期粒度：day, week, month, quarter, year
-    /// </summary>
-    public string? DateGranularity { get; set; }
-}
-
-/// <summary>
-/// 维度配置
-/// </summary>
-public class DimensionConfig
-{
-    /// <summary>
-    /// 字段名
-    /// </summary>
-    public string Field { get; set; } = "";
-
-    /// <summary>
-    /// 显示别名
-    /// </summary>
-    public string? Alias { get; set; }
-}
-
-/// <summary>
-/// 度量配置
-/// </summary>
-public class MeasureConfig
-{
-    /// <summary>
-    /// 字段名
-    /// </summary>
-    public string Field { get; set; } = "";
-
-    /// <summary>
-    /// 显示别名
-    /// </summary>
-    public string? Alias { get; set; }
-
-    /// <summary>
-    /// 聚合类型：sum, count, avg, max, min
-    /// </summary>
-    public string AggType { get; set; } = "sum";
+    /// <summary>引用类型：panel/report/alert</summary>
+    public string Type { get; set; } = string.Empty;
+    public long Id { get; set; }
+    public string Name { get; set; } = string.Empty;
 }
