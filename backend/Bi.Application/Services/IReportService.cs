@@ -170,13 +170,13 @@ public class ReportItemRenderDto
 {
     public long Id { get; set; }
     public string ItemType { get; set; } = "chart";
+    public long? ChartId { get; set; }
+    public long? PanelId { get; set; }
     public string LayoutJson { get; set; } = "{}";
     public string StyleJson { get; set; } = "{}";
-    // 图表渲染数据
     public object? ChartData { get; set; }
     public string? ChartType { get; set; }
     public string? ChartConfig { get; set; }
-    // 文本/图片
     public string? TextContent { get; set; }
     public string? ImageUrl { get; set; }
 }

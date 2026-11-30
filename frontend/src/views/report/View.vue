@@ -11,10 +11,16 @@
 
     <div class="report-content">
       <div class="page-canvas">
-        <div v-for="item in currentPageItems" :key="item.id" 
+        <div v-for="item in currentPageItems" :key="item.id"
              class="report-item" :style="getItemStyle(item)">
           <!-- 图表 -->
-          <div v-if="item.itemType === 'chart'" class="chart-container" :ref="el => chartRefs[item.id] = el">
+          <div v-if="item.itemType === 'chart' && item.chartId" class="chart-container">
+            <ChartRenderer
+              :type="item.chartType || 'bar'"
+              :result="chartData.get(item.chartId) || null"
+              :spec="chartSpecs.get(item.chartId) || null"
+              :height="parseInt(item.layoutJson ? JSON.parse(item.layoutJson).height || 200 : 200)"
+            />
           </div>
           <!-- 文本 -->
           <div v-else-if="item.itemType === 'text'" class="text-container" v-html="item.textContent"></div>
@@ -31,9 +37,9 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, watch, nextTick } from 'vue'
 import { useRoute } from 'vue-router'
-import * as echarts from 'echarts'
 import { getReportRenderData } from '@/api/report'
-import { queryChart } from '@/api/chart'
+import { queryChart, type ChartQueryResult } from '@/api/chart'
+import ChartRenderer from '@/components/chart/ChartRenderer.vue'
 
 const route = useRoute()
 const reportId = Number(route.params.id)
@@ -41,8 +47,10 @@ const reportId = Number(route.params.id)
 const loading = ref(false)
 const report = ref<any>(null)
 const currentPageIndex = ref(0)
-const chartRefs = ref<Record<number, any>>({})
-const chartInstances = ref<Record<number, echarts.ECharts>>({})
+
+/** 图表查询结果缓存 */
+const chartData = ref<Map<number, ChartQueryResult>>(new Map())
+const chartSpecs = ref<Map<number, any>>(new Map())
 
 const currentPage = computed(() => report.value?.pages?.[currentPageIndex.value])
 const currentPageItems = computed(() => currentPage.value?.items || [])
@@ -53,7 +61,7 @@ onMounted(async () => {
 
 watch(currentPageIndex, async () => {
   await nextTick()
-  await renderCharts()
+  await loadChartsForPage()
 })
 
 async function loadReport() {
@@ -62,7 +70,7 @@ async function loadReport() {
     const res = await getReportRenderData(reportId)
     report.value = res.data
     await nextTick()
-    await renderCharts()
+    await loadChartsForPage()
   } catch (e) {
     console.error(e)
   } finally {
@@ -70,53 +78,24 @@ async function loadReport() {
   }
 }
 
-async function renderCharts() {
+/** 只加载当前页的图表（切页时追加） */
+async function loadChartsForPage() {
   for (const item of currentPageItems.value) {
-    if (item.itemType === 'chart' && item.chartId) {
-      await renderChart(item)
+    if (item.itemType === 'chart' && item.chartId && !chartData.value.has(item.chartId)) {
+      await fetchChartData(item.chartId)
     }
   }
 }
 
-async function renderChart(item: any) {
-  const container = chartRefs.value[item.id]
-  if (!container) return
-
+async function fetchChartData(chartId: number) {
   try {
-    // 获取图表数据
-    const res = await queryChart(item.chartId)
-    const queryResult = res.data
-    if (!queryResult) return
-
-    // 初始化或获取 ECharts 实例
-    let chart = chartInstances.value[item.id]
-    if (!chart) {
-      chart = echarts.init(container)
-      chartInstances.value[item.id] = chart
+    const res = await queryChart(chartId)
+    if (res.code === 0 && res.data) {
+      chartData.value.set(chartId, res.data)
+      if (res.data.specJson) chartSpecs.value.set(chartId, JSON.parse(res.data.specJson))
     }
-
-    // 解析配置
-    const chartType = item.chartType || 'bar'
-
-    // 构建 ECharts 配置
-    const option: echarts.EChartsOption = {
-      tooltip: { trigger: chartType === 'pie' ? 'item' : 'axis' },
-      legend: { bottom: 10 },
-      grid: { left: '3%', right: '4%', bottom: '15%', containLabel: true },
-      xAxis: chartType === 'pie' ? undefined : { type: 'category', data: queryResult.categories },
-      yAxis: chartType === 'pie' ? undefined : { type: 'value' },
-      series: queryResult.series.map((s: any) => ({
-        name: s.name,
-        type: chartType,
-        data: chartType === 'pie'
-          ? queryResult.categories.map((c: string, i: number) => ({ name: c, value: s.data[i] }))
-          : s.data
-      }))
-    }
-
-    chart.setOption(option, true)
   } catch (e) {
-    console.error('渲染图表失败:', e)
+    console.warn('报表图表取数失败:', chartId, e)
   }
 }
 
@@ -142,11 +121,9 @@ function getItemStyle(item: any): Record<string, string> {
 .report-header h1 { margin: 0 0 16px 0; font-size: 24px; }
 .page-nav { display: flex; justify-content: center; align-items: center; gap: 16px; }
 .report-content { display: flex; justify-content: center; }
-.page-canvas { position: relative; width: 960px; min-height: 600px; background: #fff; box-shadow: 0 2px 8px rgba(0,0,0,0.1); }
-.report-item { overflow: hidden; }
+.page-canvas { position: relative; width: 900px; min-height: 600px; background: #fff; border-radius: 4px; box-shadow: 0 1px 4px rgba(0,0,0,0.1); }
+.report-item { position: absolute; overflow: hidden; }
 .chart-container { width: 100%; height: 100%; }
-.text-container { padding: 12px; height: 100%; overflow: auto; }
-.image-container { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; }
-.image-container img { max-width: 100%; max-height: 100%; object-fit: contain; }
+.text-container { font-size: 14px; line-height: 1.6; }
+.image-container img { max-width: 100%; }
 </style>
-

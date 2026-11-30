@@ -265,18 +265,18 @@ public class ReportService : IReportService
                 {
                     Id = item.Id,
                     ItemType = item.ItemType,
+                    ChartId = item.ChartId,
+                    PanelId = item.PanelId,
                     LayoutJson = item.LayoutJson,
                     StyleJson = item.StyleJson,
                     TextContent = item.TextContent,
                     ImageUrl = item.ImageUrl
                 };
 
-                // 如果是图表类型，返回图表配置（数据由前端单独请求）
                 if (item.ItemType == "chart" && item.ChartId.HasValue && item.Chart != null)
                 {
                     itemRender.ChartType = item.Chart.ChartType;
                     itemRender.ChartConfig = item.Chart.ConfigJson;
-                    // ChartData 留空，前端通过 /chart/{id}/query 接口获取
                 }
 
                 pageRender.Items.Add(itemRender);
