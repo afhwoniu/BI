@@ -602,7 +602,7 @@ public class AiController : ControllerBase
                         Title = ExtractCleanTitle(request.Question),
                         Mode = "bi",  // 设置会话模式
                         DatasourceId = request.DatasourceId,
-                        UserId = 1,  // TODO: 从当前用户获取
+                        UserId = CurrentUser.Id(HttpContext) ?? 0,
                         CreatedAt = DateTime.UtcNow,
                         LastActiveAt = DateTime.UtcNow
                     };
@@ -1194,7 +1194,7 @@ public class AiController : ControllerBase
                         Title = ExtractCleanTitle(request.Question),
                         Mode = "report",
                         DatasourceId = request.DatasourceId,
-                        UserId = 1,
+                        UserId = CurrentUser.Id(HttpContext) ?? 0,
                         CreatedAt = DateTime.UtcNow,
                         LastActiveAt = DateTime.UtcNow
                     };
@@ -1457,7 +1457,7 @@ public class AiController : ControllerBase
                     Title = ExtractCleanTitle(request.Question),  // 使用干净标题
                     Mode = mode,
                     DatasourceId = request.DatasourceId,
-                    UserId = 1,
+                    UserId = CurrentUser.Id(HttpContext) ?? 0,
                     CreatedAt = DateTime.UtcNow,
                     LastActiveAt = DateTime.UtcNow
                 };
