@@ -22,14 +22,29 @@ public class ChartController : ControllerBase
     private readonly BiDbContext _db;
     private readonly IChartCacheService _cacheService;
     private readonly IBusinessSqlGateway _sqlGateway;
+    private readonly Bi.Application.Permissions.IDataPermissionService _dataPermission;
     private readonly ILogger<ChartController> _logger;
 
-    public ChartController(BiDbContext db, IChartCacheService cacheService, IBusinessSqlGateway sqlGateway, ILogger<ChartController> logger)
+    public ChartController(BiDbContext db, IChartCacheService cacheService, IBusinessSqlGateway sqlGateway,
+        Bi.Application.Permissions.IDataPermissionService dataPermission, ILogger<ChartController> logger)
     {
         _db = db;
         _cacheService = cacheService;
         _sqlGateway = sqlGateway;
+        _dataPermission = dataPermission;
         _logger = logger;
+    }
+
+    /// <summary>解析数据集的权限字段映射 JSON</summary>
+    private static PermissionFieldMapping? ParsePermissionFields(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        try
+        {
+            return System.Text.Json.JsonSerializer.Deserialize<PermissionFieldMapping>(json,
+                new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+        }
+        catch { return null; }
     }
 
     /// <summary>
@@ -213,6 +228,38 @@ public class ChartController : ControllerBase
             var external = dto?.Filters?
                 .Select(f => new ChartFilterSpec { Field = f.Field, Operator = f.Operator, Value = f.Value })
                 .ToList();
+
+            // ★ 数据权限：取行级过滤条件并追加为强制筛选（有权限字段声明的数据集才生效）
+            var permFilters = await _dataPermission.GetUserFiltersAsync(userId);
+            if (permFilters.Count > 0)
+            {
+                var permissionFields = ParsePermissionFields(ds.PermissionFields);
+                if (permissionFields != null)
+                {
+                    foreach (var pf in permFilters)
+                    {
+                        var colName = pf.ScopeKind switch
+                        {
+                            "org" => permissionFields.Org,
+                            "dept" => permissionFields.Dept,
+                            _ => null
+                        };
+                        if (!string.IsNullOrEmpty(colName))
+                            external ??= new List<ChartFilterSpec>();
+                            external.Add(new ChartFilterSpec
+                            {
+                                Field = colName,
+                                Operator = "in",
+                                Value = System.Text.Json.JsonSerializer.SerializeToElement(pf.AllowedValues)
+                            });
+                    }
+                }
+                else
+                {
+                    // 数据集未声明权限字段，对受限用户默认拒绝
+                    return Ok(ApiResponse<ChartQueryResult>.Fail("该数据集未配置数据权限字段，无法执行查询。请联系管理员在数据集中声明机构/科室字段。"));
+                }
+            }
 
             var plan = ChartQueryEngine.BuildPlan(spec, ds.SqlText, datasource.Type, external, allowedFields,
                 userId: userId, chartId: id, datasourceId: datasource.Id);
@@ -479,4 +526,13 @@ public class ChartUsageDto
     public string Type { get; set; } = string.Empty;
     public long Id { get; set; }
     public string Name { get; set; } = string.Empty;
+}
+
+/// <summary>数据集权限字段映射</summary>
+public class PermissionFieldMapping
+{
+    public string? Org { get; set; }
+    public string? Dept { get; set; }
+
+    public bool IsEmpty => string.IsNullOrEmpty(Org) && string.IsNullOrEmpty(Dept);
 }
