@@ -33,6 +33,11 @@ instance.interceptors.response.use(
   (response) => response.data,
   (error) => {
     if (error.response?.status === 401) {
+      const url: string = error.config?.url || ''
+      // 门户发布访问的业务 401（需登录/密码错误/无权限）：由页面自行展示，不触发登出跳转
+      if (url.startsWith('/portal/view')) {
+        return Promise.reject(error)
+      }
       const userStore = useUserStore()
       userStore.logout()
       router.push('/login')

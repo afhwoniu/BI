@@ -120,10 +120,9 @@ public class ReportController : ControllerBase
     }
 
     /// <summary>
-    /// 获取报表渲染数据
+    /// 获取报表渲染数据（需登录；阶段3门户将统一走发布 Token 访问）
     /// </summary>
     [HttpGet("{id:long}/render")]
-    [AllowAnonymous]
     public async Task<IActionResult> GetRenderData(long id)
     {
         var data = await _reportService.GetRenderDataAsync(id);

@@ -75,7 +75,8 @@ public class PortalController : ControllerBase
     }
 
     /// <summary>
-    /// 通过Token访问发布内容
+    /// 通过Token访问发布内容。
+    /// 访问范围校验：public 匿名可访问；private 仅发布者本人（登录）；role 需登录且角色在 AllowedRoles 内。
     /// </summary>
     [HttpGet("view/{token}")]
     public async Task<IActionResult> ViewByToken(string token, [FromQuery] string? password = null)
@@ -89,6 +90,36 @@ public class PortalController : ControllerBase
 
         if (publish.ExpireAt.HasValue && publish.ExpireAt < DateTime.UtcNow)
             return BadRequest(new { code = 400, message = "该链接已过期" });
+
+        // ★ 访问范围校验（此前任何拿到链接的人都能匿名访问 private/role 发布）
+        var scope = publish.AccessScope ?? "private";
+        var isAuthenticated = User.Identity?.IsAuthenticated == true;
+        long? userId = null;
+        List<long> userRoleIds = new();
+        if (isAuthenticated)
+        {
+            userId = long.TryParse(User.FindFirst(ClaimTypes.NameIdentifier)?.Value, out var uid) ? uid : null;
+            if (userId.HasValue)
+                userRoleIds = await _db.UserRoles.Where(ur => ur.UserId == userId.Value).Select(ur => ur.RoleId).ToListAsync();
+        }
+
+        if (scope != "public")
+        {
+            if (!isAuthenticated)
+                return Unauthorized(new { code = 401, message = "该内容需要登录后访问" });
+
+            if (scope == "private")
+            {
+                if (publish.PublishedBy != userId)
+                    return StatusCode(403, new { code = 403, message = "该内容为私有，仅发布者可访问" });
+            }
+            else if (scope == "role")
+            {
+                var allowedRoles = ParseAllowedRoles(publish.AllowedRoles);
+                if (allowedRoles.Count == 0 || !allowedRoles.Any(id => userRoleIds.Contains(id)))
+                    return StatusCode(403, new { code = 403, message = "您没有权限访问该内容" });
+            }
+        }
 
         if (!string.IsNullOrEmpty(publish.AccessPassword) && publish.AccessPassword != password)
             return Unauthorized(new { code = 401, message = "访问密码错误", needPassword = true });
@@ -186,6 +217,20 @@ public class PortalController : ControllerBase
             })
             .Cast<object>()
             .ToList();
+    }
+
+    /// <summary>解析 AllowedRoles（角色ID数组的 JSON 字符串），解析失败视为空（拒绝访问）</summary>
+    private static List<long> ParseAllowedRoles(string? allowedRolesJson)
+    {
+        if (string.IsNullOrWhiteSpace(allowedRolesJson)) return new List<long>();
+        try
+        {
+            return System.Text.Json.JsonSerializer.Deserialize<List<long>>(allowedRolesJson) ?? new List<long>();
+        }
+        catch
+        {
+            return new List<long>();
+        }
     }
 }
 
