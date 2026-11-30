@@ -123,8 +123,12 @@ public class BiDbContext : DbContext
             entity.Property(e => e.Role).HasColumnName("role").HasMaxLength(20).IsRequired();
             entity.Property(e => e.AggType).HasColumnName("agg_type").HasMaxLength(20).HasDefaultValue("none");
             entity.Property(e => e.SortOrder).HasColumnName("sort_order").HasDefaultValue(0);
+            entity.Property(e => e.ValueFormat).HasColumnName("value_format").HasMaxLength(200);
+            entity.Property(e => e.Description).HasColumnName("description").HasMaxLength(500);
+            entity.Property(e => e.IsFilterable).HasColumnName("is_filterable").HasDefaultValue(true);
             entity.Property(e => e.CreatedAt).HasColumnName("created_at");
             entity.Property(e => e.UpdatedAt).HasColumnName("updated_at");
+            entity.HasIndex(e => new { e.DatasetId, e.FieldName }).IsUnique();
             entity.HasOne(e => e.Dataset).WithMany(d => d.Fields).HasForeignKey(e => e.DatasetId).OnDelete(DeleteBehavior.Cascade);
             entity.HasComment("数据集字段元数据表");
         });

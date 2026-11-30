@@ -79,6 +79,7 @@ const grainOptions = [
 ]
 
 const dimFields = computed(() => fields.value.filter(f => (f.role || 'dim') === 'dim'))
+const dateFields = computed(() => fields.value.filter(f => f.role === 'date'))
 const measureFields = computed(() => fields.value.filter(f => f.role === 'measure'))
 const isDateField = (f: DatasetField) => /date|time|年|月|日/i.test(f.dataType) || /日期|时间|月份/i.test(f.fieldName)
 
@@ -154,15 +155,16 @@ function parseSpec(configJson: string): any {
 
 // ---------- 字段操作 ----------
 
-function addDimension(f: DatasetField) {
+function addDimension(f: DatasetField, forcedGrain?: string) {
   if (spec.value.dimensions.length >= 1) {
     ElMessage.info('当前支持 1 个行维度；如需多系列请使用"系列维度"')
     return
   }
+  const grain = forcedGrain ?? (f.role === 'date' || isDateField(f) ? 'month' : null)
   spec.value.dimensions.push({
     field: f.fieldName,
     alias: f.fieldAlias || f.fieldName,
-    granularity: isDateField(f) ? 'month' : null
+    granularity: grain
   })
   markDirty()
   schedulePreview()
@@ -382,6 +384,13 @@ const enableCompare = computed({
           <el-select v-model="form.datasetId" placeholder="选择数据集" style="width:100%">
             <el-option v-for="d in datasetList" :key="d.id" :label="d.name" :value="d.id" />
           </el-select>
+          <el-divider content-position="left">日期字段（支持粒度切换）</el-divider>
+          <div v-if="dateFields.length === 0" class="hint">无日期角色字段（可在数据集中设置）</div>
+          <div v-for="f in dateFields" :key="'d' + f.id" class="field-row">
+            <span class="fname" :title="fieldLabel(f)">{{ fieldLabel(f) }}</span>
+            <span class="dtype">{{ f.dataType }}</span>
+            <span class="ops"><span class="op" title="加入行维度（默认按月）" @click="addDimension(f, 'month')">行</span></span>
+          </div>
           <el-divider content-position="left">维度字段（点击加入行）</el-divider>
           <div v-if="dimFields.length === 0" class="hint">该数据集暂无维度字段</div>
           <div v-for="f in dimFields" :key="f.id" class="field-row">

@@ -10,10 +10,24 @@ import {
   deleteDataset,
   previewDataset,
   syncDatasetFields,
+  parseFieldFormat,
+  serializeFieldFormat,
   type Dataset,
   type DatasetField,
   type ColumnInfo
 } from '@/api/dataset'
+
+/** 把 valueFormat JSON 物化为 row.fmt（表格可直接绑定），保存时序列化回 JSON */
+function materializeFmt(row: DatasetField) {
+  ;(row as any).fmt = parseFieldFormat(row)
+}
+
+/** 保存前把 row.fmt 序列化回 valueFormat */
+function serializeAllFmt(fields: DatasetField[]) {
+  for (const f of fields) {
+    if ((f as any).fmt) f.valueFormat = serializeFieldFormat((f as any).fmt)
+  }
+}
 import { getDatasourceList, type Datasource } from '@/api/datasource'
 const loading = ref(false)
 const list = ref<Dataset[]>([])
@@ -75,6 +89,8 @@ async function handleEdit(row: Dataset) {
   try {
     const res = await getDatasetDetail(row.id)
     if (res.code === 0 && res.data) {
+      const fields = res.data.fields || []
+      fields.forEach(materializeFmt)
       form.value = {
         id: res.data.id,
         name: res.data.name,
@@ -82,7 +98,7 @@ async function handleEdit(row: Dataset) {
         sqlText: res.data.sqlText,
         paramSchema: res.data.paramSchema || '',
         remark: res.data.remark || '',
-        fields: res.data.fields || []
+        fields
       }
       previewColumns.value = []
       previewRows.value = []
@@ -140,6 +156,7 @@ async function doSyncFields(datasetId: number) {
   const res = await syncDatasetFields(datasetId)
   if (res.code === 0) {
     form.value.fields = res.data || []
+    form.value.fields.forEach(materializeFmt)
     ElMessage.success(res.message || '字段同步完成')
   } else {
     ElMessage.error(res.message || '字段同步失败')
@@ -153,6 +170,7 @@ async function handleSave() {
   }
   saving.value = true
   try {
+    serializeAllFmt(form.value.fields) // 表格编辑的 fmt 物化字段序列化回 valueFormat
     const payload = {
       name: form.value.name,
       datasourceId: form.value.datasourceId,
@@ -243,20 +261,49 @@ async function handleSave() {
         </el-form-item>
       </el-form>
 
-      <!-- 字段列表 - 只定义字段名、别名、类型 -->
+      <!-- 字段列表 - 可编辑：别名/角色/聚合/格式/说明 -->
       <div v-if="form.fields.length > 0" style="margin-top: 16px;">
-        <h4>字段列表</h4>
-        <p class="field-hint">提示：维度/度量/聚合方式将在图表设计器中配置</p>
-        <el-table :data="form.fields" size="small" max-height="200">
-          <el-table-column prop="fieldName" label="字段名" width="180" />
-          <el-table-column prop="fieldAlias" label="显示名称" min-width="180">
+        <h4>字段列表（语义层）</h4>
+        <p class="field-hint">角色与中文名由保存时自动推断（取底层列注释），可在此调整；人工设置在字段同步时保留。</p>
+        <el-table :data="form.fields" size="small" max-height="360">
+          <el-table-column prop="fieldName" label="字段名" width="160" show-overflow-tooltip />
+          <el-table-column label="显示名" min-width="140">
             <template #default="{ row }">
-              <el-input v-model="row.fieldAlias" size="small" placeholder="设置显示名称" />
+              <el-input v-model="row.fieldAlias" size="small" placeholder="中文名" />
             </template>
           </el-table-column>
-          <el-table-column prop="dataType" label="数据类型" width="150">
+          <el-table-column label="角色" width="110">
             <template #default="{ row }">
-              <el-tag size="small" type="info">{{ row.dataType }}</el-tag>
+              <el-select v-model="row.role" size="small">
+                <el-option label="维度" value="dim" />
+                <el-option label="度量" value="measure" />
+                <el-option label="日期" value="date" />
+              </el-select>
+            </template>
+          </el-table-column>
+          <el-table-column label="默认聚合" width="120">
+            <template #default="{ row }">
+              <el-select v-if="row.role === 'measure'" v-model="row.aggType" size="small">
+                <el-option label="求和" value="sum" />
+                <el-option label="计数" value="count" />
+                <el-option label="去重计数" value="count_distinct" />
+                <el-option label="平均" value="avg" />
+                <el-option label="最大" value="max" />
+                <el-option label="最小" value="min" />
+              </el-select>
+              <span v-else style="color:#c0c4cc">-</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="小数位" width="90">
+            <template #default="{ row }">
+              <el-input-number v-if="row.role === 'measure' && row.fmt" v-model="row.fmt.decimals" size="small" :min="0" :max="4"
+                               controls-position="right" style="width:70px" />
+              <span v-else style="color:#c0c4cc">-</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="说明" min-width="150">
+            <template #default="{ row }">
+              <el-input v-model="row.description" size="small" placeholder="业务口径" />
             </template>
           </el-table-column>
         </el-table>

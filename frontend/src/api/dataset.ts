@@ -5,9 +5,30 @@ export interface DatasetField {
   fieldName: string
   fieldAlias?: string
   dataType: string
-  role: 'dim' | 'measure'
+  role: 'dim' | 'measure' | 'date'
   aggType: string
   sortOrder: number
+  /** 数值格式JSON：{"type":"number|percent","decimals":0,"unit":""} */
+  valueFormat?: string | null
+  /** 字段说明（业务口径） */
+  description?: string | null
+  /** 是否可作为筛选字段 */
+  isFilterable?: boolean
+}
+
+/** 解析字段的数值格式（容错） */
+export function parseFieldFormat(f: DatasetField): { type: string; decimals: number; unit: string } {
+  try {
+    if (f.valueFormat) {
+      const parsed = JSON.parse(f.valueFormat)
+      return { type: parsed.type || 'number', decimals: parsed.decimals ?? 0, unit: parsed.unit || '' }
+    }
+  } catch { /* fallthrough */ }
+  return { type: 'number', decimals: 0, unit: '' }
+}
+
+export function serializeFieldFormat(fmt: { type: string; decimals: number; unit: string }): string {
+  return JSON.stringify(fmt)
 }
 
 export interface Dataset {

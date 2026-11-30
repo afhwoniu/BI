@@ -1,4 +1,6 @@
 using Bi.Api.Models;
+using Bi.Application.Charts;
+using Bi.Application.Services;
 using Bi.Application.Sql;
 using Bi.Domain.Entities;
 using Bi.Infrastructure.Data;
@@ -18,12 +20,14 @@ public partial class DatasetController : ControllerBase
 {
     private readonly BiDbContext _db;
     private readonly IBusinessSqlGateway _sqlGateway;
+    private readonly ISchemaService _schemaService;
     private readonly ILogger<DatasetController> _logger;
 
-    public DatasetController(BiDbContext db, IBusinessSqlGateway sqlGateway, ILogger<DatasetController> logger)
+    public DatasetController(BiDbContext db, IBusinessSqlGateway sqlGateway, ISchemaService schemaService, ILogger<DatasetController> logger)
     {
         _db = db;
         _sqlGateway = sqlGateway;
+        _schemaService = schemaService;
         _logger = logger;
     }
 
@@ -196,7 +200,9 @@ public partial class DatasetController : ControllerBase
 
     /// <summary>
     /// 按数据集 SQL 的真实输出列同步字段：新增缺失列、删除已不存在的列；
-    /// 相同字段名的人工设置（别名/角色/聚合/类型）全部保留，仅修正排序与底层类型。
+    /// 相同字段名的人工设置（别名/角色/聚合/格式/说明）全部保留，仅修正排序与底层类型。
+    /// 新增列走语义推断：底层列类型 + 字段名 + 值采样 判定角色与默认聚合；
+    /// 输出列能对应到底层表列时自动取列注释作为中文名与说明。
     /// </summary>
     [HttpPost("{id}/sync-fields")]
     public async Task<ActionResult<ApiResponse<List<DatasetFieldDto>>>> SyncFields(long id)
@@ -211,17 +217,38 @@ public partial class DatasetController : ControllerBase
 
         try
         {
-            // 执行数据集 SQL 取真实输出列（只取 1 行，目的仅为列名与列类型）
+            // 执行数据集 SQL 采样（50 行：列名/类型 + 值样本供编号列识别）
             var result = await _sqlGateway.ExecuteAsync(new BusinessQueryRequest
             {
                 Sql = dataset.SqlText,
-                MaxRows = 1,
+                MaxRows = 50,
                 DatasourceType = datasource.Type,
                 ConnString = datasource.ConnString,
                 DatasourceId = datasource.Id,
                 Purpose = "DatasetSync",
                 UserId = CurrentUser.Id(HttpContext)
             });
+
+            // 底层列注释映射（输出列名 → 注释），用于中文名推断；失败时静默降级为字段名
+            var commentMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                var tableNames = SqlFieldExtractor.ExtractTableNames(dataset.SqlText).Take(5);
+                foreach (var table in tableNames)
+                {
+                    var columns = await _schemaService.GetColumnsAsync(datasource.Id, table);
+                    foreach (var col in columns)
+                    {
+                        if (string.IsNullOrWhiteSpace(col.Comment)) continue;
+                        if (!commentMap.ContainsKey(col.Name.Trim()))
+                            commentMap[col.Name.Trim()] = col.Comment.Trim();
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "底层列注释获取失败（中文名推断降级为字段名）: datasetId={DatasetId}", dataset.Id);
+            }
 
             var existing = dataset.Fields.ToDictionary(f => f.FieldName, StringComparer.OrdinalIgnoreCase);
             var synced = new List<DatasetField>();
@@ -235,7 +262,7 @@ public partial class DatasetController : ControllerBase
 
                 if (existing.TryGetValue(colName, out var f))
                 {
-                    // 保留人工设置：别名/角色/聚合不动，仅同步底层类型与排序
+                    // 保留人工设置：别名/角色/聚合/格式/说明不动，仅同步底层类型与排序
                     f.DataType = colType;
                     f.SortOrder = i;
                     f.UpdatedAt = DateTime.UtcNow;
@@ -243,16 +270,21 @@ public partial class DatasetController : ControllerBase
                 }
                 else
                 {
-                    // 新列：按类型给默认角色与聚合（度量默认求和，其余为维度）
-                    var isNumeric = IsNumericColumnType(colType);
+                    // 新列：语义推断（角色/聚合）+ 中文别名（列注释）
+                    var samples = result.Rows.Select(r => r.TryGetValue(colName, out var v) ? v : null).ToList();
+                    var (role, agg) = DatasetFieldInference.InferRoleAndAgg(colType, colName, samples);
+                    commentMap.TryGetValue(colName, out var comment);
+
                     synced.Add(new DatasetField
                     {
                         DatasetId = dataset.Id,
                         FieldName = colName,
-                        FieldAlias = colName,
+                        FieldAlias = string.IsNullOrEmpty(comment) ? colName : comment,
                         DataType = colType,
-                        Role = isNumeric ? "measure" : "dim",
-                        AggType = isNumeric ? "sum" : "none",
+                        Role = role,
+                        AggType = agg,
+                        IsFilterable = true,
+                        Description = comment,
                         SortOrder = i,
                         CreatedAt = DateTime.UtcNow,
                         UpdatedAt = DateTime.UtcNow
@@ -287,7 +319,10 @@ public partial class DatasetController : ControllerBase
                     DataType = f.DataType,
                     Role = f.Role,
                     AggType = f.AggType,
-                    SortOrder = f.SortOrder
+                    SortOrder = f.SortOrder,
+                    ValueFormat = f.ValueFormat,
+                    Description = f.Description,
+                    IsFilterable = f.IsFilterable
                 }).ToList(), $"字段同步完成：新增 {added}，移除 {removed}，共 {synced.Count} 个字段"));
         }
         catch (BusinessSqlRejectException ex)
@@ -301,14 +336,6 @@ public partial class DatasetController : ControllerBase
     }
 
     /// <summary>按底层列类型判断是否数值列（度量）</summary>
-    private static bool IsNumericColumnType(string dataType)
-    {
-        if (string.IsNullOrEmpty(dataType)) return false;
-        var t = dataType.ToLowerInvariant();
-        return t.Contains("int") || t.Contains("numeric") || t.Contains("decimal")
-            || t.Contains("double") || t.Contains("float") || t.Contains("real")
-            || t == "number" || t == "money" || t == "smallmoney" || t == "bit";
-    }
 
     /// <summary>
     /// 预览数据集
@@ -345,7 +372,7 @@ public partial class DatasetController : ControllerBase
             var preview = new DatasetPreviewResult();
             for (int i = 0; i < result.Columns.Count; i++)
             {
-                preview.Columns.Add(new ColumnInfo
+                preview.Columns.Add(new Bi.Api.Models.ColumnInfo
                 {
                     Name = result.Columns[i],
                     DataType = i < result.ColumnTypes.Count ? result.ColumnTypes[i] : ""

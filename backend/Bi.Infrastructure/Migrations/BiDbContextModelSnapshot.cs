@@ -1292,6 +1292,11 @@ namespace Bi.Infrastructure.Migrations
                         .HasColumnType("bigint")
                         .HasColumnName("dataset_id");
 
+                    b.Property<string>("Description")
+                        .HasMaxLength(500)
+                        .HasColumnType("character varying(500)")
+                        .HasColumnName("description");
+
                     b.Property<string>("FieldAlias")
                         .HasMaxLength(100)
                         .HasColumnType("character varying(100)")
@@ -1302,6 +1307,12 @@ namespace Bi.Infrastructure.Migrations
                         .HasMaxLength(100)
                         .HasColumnType("character varying(100)")
                         .HasColumnName("field_name");
+
+                    b.Property<bool>("IsFilterable")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("boolean")
+                        .HasDefaultValue(true)
+                        .HasColumnName("is_filterable");
 
                     b.Property<string>("Role")
                         .IsRequired()
@@ -1319,9 +1330,15 @@ namespace Bi.Infrastructure.Migrations
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("updated_at");
 
+                    b.Property<string>("ValueFormat")
+                        .HasMaxLength(200)
+                        .HasColumnType("character varying(200)")
+                        .HasColumnName("value_format");
+
                     b.HasKey("Id");
 
-                    b.HasIndex("DatasetId");
+                    b.HasIndex("DatasetId", "FieldName")
+                        .IsUnique();
 
                     b.ToTable("bi_dataset_field", null, t =>
                         {

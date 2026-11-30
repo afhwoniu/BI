@@ -40,6 +40,15 @@ public class DatasetFieldDto
     public string Role { get; set; } = "dim";
     public string AggType { get; set; } = "none";
     public int SortOrder { get; set; }
+
+    /// <summary>数值格式JSON：{"type":"number|percent","decimals":0,"unit":""}</summary>
+    public string? ValueFormat { get; set; }
+
+    /// <summary>字段说明（业务口径）</summary>
+    public string? Description { get; set; }
+
+    /// <summary>是否可作为筛选字段</summary>
+    public bool IsFilterable { get; set; } = true;
 }
 
 /// <summary>
