@@ -91,14 +91,14 @@ public static class ChartSqlBuilder
 
         foreach (var f in spec.PreFilters)
         {
-            if (TryBuildCondition(f, parameters, ref paramIndex, out var condition, out var skip))
+            if (TryBuildCondition(f, spec.AllowedFields, parameters, ref paramIndex, out var condition, out var skip))
                 whereParts.Add(condition!);
             else if (skip != null)
                 onSkipped?.Invoke(skip);
         }
         foreach (var f in spec.Filters)
         {
-            if (TryBuildCondition(f, parameters, ref paramIndex, out var condition, out var skip))
+            if (TryBuildCondition(f, spec.AllowedFields, parameters, ref paramIndex, out var condition, out var skip))
                 whereParts.Add(condition!);
             else if (skip != null)
                 onSkipped?.Invoke(skip);
@@ -121,7 +121,7 @@ public static class ChartSqlBuilder
     }
 
     private static bool TryBuildCondition(
-        ChartFilterSpec f, List<BusinessSqlParam> parameters, ref int index,
+        ChartFilterSpec f, HashSet<string>? allowedFields, List<BusinessSqlParam> parameters, ref int index,
         out string? condition, out string? skipReason)
     {
         condition = null;
@@ -135,6 +135,12 @@ public static class ChartSqlBuilder
         if (!SqlIdentifier.IsValidName(f.Field))
         {
             skipReason = $"筛选字段 \"{f.Field}\" 不合法，已跳过";
+            return false;
+        }
+        // 筛选字段必须落在数据集输出列内（白名单）；面板联动的占位字段（如 _drill_dim_）不在此列，跳过而不报错
+        if (!IsAcceptableField(f.Field, allowedFields))
+        {
+            skipReason = $"筛选字段 \"{f.Field}\" 不在数据集字段白名单中，已跳过";
             return false;
         }
         var op = (f.Operator ?? "=").Trim();
