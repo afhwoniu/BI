@@ -109,9 +109,10 @@ export function previewDataset(data: DatasetPreview) {
   return request.post<PreviewResult>('/dataset/preview', data)
 }
 
-// 按数据集 SQL 真实输出列同步字段（保留人工设置的别名/角色/聚合）
-export function syncDatasetFields(id: number) {
-  return request.post<DatasetField[]>(`/dataset/${id}/sync-fields`)
+// 按数据集 SQL 真实输出列同步字段（保留人工设置的别名/角色/聚合）；
+// reinfer=true 为"重新识别"：已有字段的角色/默认聚合也按当前规则重置，中文名/格式/说明保留
+export function syncDatasetFields(id: number, reinfer = false) {
+  return request.post<DatasetField[]>(`/dataset/${id}/sync-fields`, undefined, { params: reinfer ? { reinfer: true } : undefined })
 }
 
 export interface DatasetFieldPatch {

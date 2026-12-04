@@ -151,15 +151,38 @@ async function handlePreview() {
   }
 }
 
-// 按真实输出列同步字段（保留人工设置的别名/角色/聚合）
-async function doSyncFields(datasetId: number) {
-  const res = await syncDatasetFields(datasetId)
+// 按真实输出列同步字段（保留人工设置的别名/角色/聚合）；reinfer=true 为"重新识别"，角色/默认聚合也重置
+async function doSyncFields(datasetId: number, reinfer = false) {
+  const res = await syncDatasetFields(datasetId, reinfer)
   if (res.code === 0) {
     form.value.fields = res.data || []
     form.value.fields.forEach(materializeFmt)
-    ElMessage.success(res.message || '字段同步完成')
+    // 旧版后端不认识 reinfer 参数：返回消息里没有"重置角色"就说明并没有真正重新识别
+    if (reinfer && !/重置角色/.test(res.message || '')) {
+      ElMessage.info('后端仍是旧版本，重启后端后才能按新规则重新识别')
+    } else {
+      ElMessage.success(res.message || '字段同步完成')
+    }
   } else {
     ElMessage.error(res.message || '字段同步失败')
+  }
+}
+
+const reinferring = ref(false)
+
+// 重新识别：全部字段的角色/默认聚合按当前规则重置（中文名、格式、说明保留），用于修正旧规则识别错的角色
+async function handleReinfer() {
+  if (!form.value.id) return
+  try {
+    await ElMessageBox.confirm('将按当前识别规则重置全部字段的角色和默认聚合（中文名、格式、说明保留），表格里未保存的修改会丢失。继续？', '重新识别', { type: 'warning' })
+  } catch {
+    return
+  }
+  reinferring.value = true
+  try {
+    await doSyncFields(form.value.id, true)
+  } finally {
+    reinferring.value = false
   }
 }
 
@@ -263,7 +286,10 @@ async function handleSave() {
 
       <!-- 字段列表 - 可编辑：别名/角色/聚合/格式/说明 -->
       <div v-if="form.fields.length > 0" style="margin-top: 16px;">
-        <h4>字段列表（语义层）</h4>
+        <div class="field-head">
+          <h4>字段列表（语义层）</h4>
+          <el-button v-if="form.id" link type="primary" size="small" :loading="reinferring" @click="handleReinfer">重新识别</el-button>
+        </div>
         <p class="field-hint">角色与中文名由保存时自动推断（取底层列注释），可在此调整；人工设置在字段同步时保留。</p>
         <el-table :data="form.fields" size="small" max-height="360">
           <el-table-column prop="fieldName" label="字段名" width="160" show-overflow-tooltip />
@@ -328,6 +354,7 @@ async function handleSave() {
 <style scoped>
 .card-header { display: flex; justify-content: space-between; align-items: center; }
 h4 { margin: 0 0 8px 0; font-size: 14px; color: #606266; }
+.field-head { display: flex; justify-content: space-between; align-items: center; }
 .field-hint { font-size: 12px; color: #909399; margin: 0 0 8px 0; }
 </style>
 

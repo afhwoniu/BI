@@ -263,9 +263,10 @@ public partial class DatasetController : ControllerBase
     /// 相同字段名的人工设置（别名/角色/聚合/格式/说明）全部保留，仅修正排序与底层类型。
     /// 新增列走语义推断：底层列类型 + 字段名 + 值采样 判定角色与默认聚合；
     /// 输出列能对应到底层表列时自动取列注释作为中文名与说明。
+    /// reinfer=true（用户主动"重新识别"）：已有字段的角色与默认聚合也按当前规则重置，中文名/格式/说明仍保留。
     /// </summary>
     [HttpPost("{id}/sync-fields")]
-    public async Task<ActionResult<ApiResponse<List<DatasetFieldDto>>>> SyncFields(long id)
+    public async Task<ActionResult<ApiResponse<List<DatasetFieldDto>>>> SyncFields(long id, [FromQuery] bool reinfer = false)
     {
         var dataset = await _db.Datasets.Include(d => d.Fields).FirstOrDefaultAsync(d => d.Id == id);
         if (dataset == null)
@@ -297,15 +298,29 @@ public partial class DatasetController : ControllerBase
             var synced = new List<DatasetField>();
             var added = 0;
             var removed = 0;
+            var reset = 0;
 
             for (int i = 0; i < result.Columns.Count; i++)
             {
                 var colName = result.Columns[i];
                 var colType = i < result.ColumnTypes.Count ? result.ColumnTypes[i] : "";
 
+                // 语义推断：底层列类型 + 字段名 + 值采样；注释里的取值说明（"性别代码 sys_codeitems.collectcode=01_102"）
+                // 不参与语义判断，也不进中文名
+                commentMap.TryGetValue(colName, out var rawComment);
+                var semantic = DatasetFieldInference.StripCommentNoise(rawComment);
+                var samples = result.Rows.Select(r => r.TryGetValue(colName, out var v) ? v : null).ToList();
+                var (role, agg) = DatasetFieldInference.InferRoleAndAgg(colType, colName, samples, semantic);
+
                 if (existing.TryGetValue(colName, out var f))
                 {
                     // 保留人工设置：别名/角色/聚合/格式/说明不动，仅同步底层类型与排序
+                    if (reinfer)
+                    {
+                        f.Role = role;
+                        f.AggType = agg;
+                        reset++;
+                    }
                     f.DataType = colType;
                     f.SortOrder = i;
                     f.UpdatedAt = DateTime.UtcNow;
@@ -314,12 +329,6 @@ public partial class DatasetController : ControllerBase
                 else
                 {
                     // 新列：语义推断（角色/聚合）+ 中文别名（列注释）
-                    var samples = result.Rows.Select(r => r.TryGetValue(colName, out var v) ? v : null).ToList();
-                    commentMap.TryGetValue(colName, out var rawComment);
-                    // 注释里的取值说明（"性别代码 sys_codeitems.collectcode=01_102"）不参与语义判断，也不进中文名
-                    var semantic = DatasetFieldInference.StripCommentNoise(rawComment);
-                    var (role, agg) = DatasetFieldInference.InferRoleAndAgg(colType, colName, samples, semantic);
-
                     synced.Add(new DatasetField
                     {
                         DatasetId = dataset.Id,
@@ -350,13 +359,14 @@ public partial class DatasetController : ControllerBase
             foreach (var f in synced.Where(x => x.Id == 0)) _db.DatasetFields.Add(f);
             await _db.SaveChangesAsync();
 
-            if (added > 0 || removed > 0)
-                _logger.LogInformation("数据集字段已同步: datasetId={DatasetId}, 新增={Added}, 移除={Removed}, 总数={Total}",
-                    dataset.Id, added, removed, synced.Count);
+            if (added > 0 || removed > 0 || reset > 0)
+                _logger.LogInformation("数据集字段已同步: datasetId={DatasetId}, 新增={Added}, 移除={Removed}, 重置角色={Reset}, 总数={Total}",
+                    dataset.Id, added, removed, reset, synced.Count);
 
             return Ok(ApiResponse<List<DatasetFieldDto>>.Success(synced
                 .OrderBy(f => f.SortOrder)
-                .Select(ToFieldDto).ToList(), $"字段同步完成：新增 {added}，移除 {removed}，共 {synced.Count} 个字段"));
+                .Select(ToFieldDto).ToList(),
+                $"字段同步完成：新增 {added}，移除 {removed}" + (reinfer ? $"，重置角色 {reset}" : "") + $"，共 {synced.Count} 个字段"));
         }
         catch (BusinessSqlRejectException ex)
         {

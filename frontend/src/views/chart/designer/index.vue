@@ -376,15 +376,20 @@ async function onDatasetChange(nv: number) {
 
 const syncing = ref(false)
 
-async function syncFields() {
+async function syncFields(reinfer = false) {
   if (!form.value.datasetId) return
   syncing.value = true
   try {
-    const res = await syncDatasetFields(form.value.datasetId)
+    const res = await syncDatasetFields(form.value.datasetId, reinfer)
     if (res.code === 0 && res.data) {
       fields.value = res.data
       loadedDatasetId = form.value.datasetId
-      ElMessage.success(res.message || '字段同步完成')
+      // 旧版后端不认识 reinfer 参数：返回消息里没有"重置角色"就说明并没有真正重新识别
+      if (reinfer && !/重置角色/.test(res.message || '')) {
+        ElMessage.info('后端仍是旧版本，重启后端后才能按新规则重新识别')
+      } else {
+        ElMessage.success(res.message || '字段同步完成')
+      }
       if (isEmptySpec.value) autoConfigure()
     } else {
       ElMessage.error(res.message || '字段同步失败')
@@ -392,6 +397,16 @@ async function syncFields() {
   } finally {
     syncing.value = false
   }
+}
+
+// 重新识别：全部字段的角色/默认聚合按当前规则重置（中文名、格式、说明保留），已配好的槽位不动
+async function reinferFields() {
+  try {
+    await ElMessageBox.confirm('将按当前识别规则重置该数据集全部字段的角色和默认聚合（中文名、格式、说明保留）。继续？', '重新识别', { type: 'warning' })
+  } catch {
+    return
+  }
+  syncFields(true)
 }
 
 function removeDimension() {
@@ -581,12 +596,13 @@ const enableCompare = computed({
           <template #header>
             <div class="card-head">
               <span class="pt">数据集与字段</span>
-              <span class="hint">拖到槽位 · 双击快速加入</span>
+              <el-button v-if="form.datasetId && fields.length" link type="primary" size="small" :loading="syncing" @click="reinferFields">重新识别</el-button>
             </div>
           </template>
           <el-select v-model="datasetIdModel" placeholder="选择数据集" filterable style="width:100%" @change="onDatasetChange">
             <el-option v-for="d in datasetList" :key="d.id" :label="d.name" :value="d.id" />
           </el-select>
+          <div class="hint line">拖到槽位或双击加入，点角色标签切换</div>
 
           <div class="field-tools">
             <el-input v-model="fieldKeyword" size="small" clearable placeholder="搜索字段名 / 中文名" :prefix-icon="Search" />
@@ -601,7 +617,7 @@ const enableCompare = computed({
           <div v-if="!form.datasetId" class="hint block">请先选择数据集</div>
           <div v-else-if="fields.length === 0" class="hint block">
             该数据集还没有字段
-            <el-button link type="primary" size="small" :loading="syncing" @click="syncFields">同步字段</el-button>
+            <el-button link type="primary" size="small" :loading="syncing" @click="syncFields()">同步字段</el-button>
           </div>
           <div v-else-if="shownFields.length === 0" class="hint block">没有匹配的字段</div>
 
@@ -874,6 +890,7 @@ const enableCompare = computed({
 .pt { font-weight: 600; font-size: 14px; }
 .hint { color: #909399; font-size: 12px; }
 .hint.block { padding: 14px 4px; text-align: center; }
+.hint.line { margin-top: 6px; }
 
 .left { width: 300px; display: flex; }
 .fields-card { width: 100%; display: flex; flex-direction: column;

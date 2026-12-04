@@ -348,6 +348,22 @@ public class ChartSpecAndEngineTests
     }
 
     [Fact]
+    public void Build_Should_Aggregate_Whole_Table_When_No_Dimension()
+    {
+        // KPI / 仪表盘不放维度：整表聚合成一行，不能带 GROUP BY / ORDER BY
+        var spec = NewSpec(s =>
+        {
+            s.Measures.Add(new ChartSpecMeasure { Field = "费用", Alias = "总费用", Agg = "sum" });
+            s.Sort = new ChartSpecSort { Field = "", Dir = "desc" }; // 设计器的默认值
+        });
+
+        var plan = ChartQueryEngine.BuildPlan(spec, "SELECT 1", "mysql", null, Allowed);
+
+        Assert.Equal("SELECT SUM(费用) AS 总费用 FROM (SELECT * FROM (SELECT 1) AS t) AS t", plan.MainSql);
+        Assert.Empty(plan.Parameters);
+    }
+
+    [Fact]
     public void Build_Should_Keep_NonDate_Filters_In_Kpi_Compare()
     {
         var spec = NewSpec(s =>
