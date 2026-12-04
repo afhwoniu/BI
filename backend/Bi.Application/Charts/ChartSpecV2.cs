@@ -142,6 +142,9 @@ public class ChartSpecStyle
 
     /// <summary>Y轴名称</summary>
     public string? YAxisName { get; set; }
+
+    /// <summary>仪表盘量程上限（空或<=0 用渲染端默认 100）</summary>
+    public double? GaugeMax { get; set; }
 }
 
 /// <summary>

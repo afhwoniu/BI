@@ -47,8 +47,8 @@ public class DatasetFieldDto
     /// <summary>字段说明（业务口径）</summary>
     public string? Description { get; set; }
 
-    /// <summary>是否可作为筛选字段</summary>
-    public bool IsFilterable { get; set; } = true;
+    /// <summary>是否可作为筛选字段（请求里不带 = 保持原值）</summary>
+    public bool? IsFilterable { get; set; }
 }
 
 /// <summary>
@@ -92,17 +92,32 @@ public class DatasetPreviewDto
 /// </summary>
 public class DatasetPreviewResult
 {
-    public List<ColumnInfo> Columns { get; set; } = new();
+    // 复用 SchemaService 的列信息类型：API 层再定义同名 ColumnInfo 会让 Swagger 的 schemaId 冲突
+    public List<global::Bi.Application.Services.ColumnInfo> Columns { get; set; } = new();
     public List<Dictionary<string, object?>> Rows { get; set; } = new();
     public int TotalRows { get; set; }
 }
 
 /// <summary>
-/// 列信息
+/// 修改单个数据集字段请求（未传的属性保持不变）
 /// </summary>
-public class ColumnInfo
+public class DatasetFieldPatchDto
 {
-    public string Name { get; set; } = string.Empty;
-    public string DataType { get; set; } = string.Empty;
+    /// <summary>字段角色：dim / measure / date</summary>
+    public string? Role { get; set; }
+
+    /// <summary>默认聚合：sum / count / count_distinct / avg / max / min / none</summary>
+    public string? AggType { get; set; }
+
+    public string? FieldAlias { get; set; }
+
+    /// <summary>数值格式JSON：{"type":"number|percent","decimals":0,"unit":""}</summary>
+    public string? ValueFormat { get; set; }
+
+    /// <summary>字段说明（业务口径）</summary>
+    public string? Description { get; set; }
+
+    /// <summary>是否可作为筛选字段</summary>
+    public bool? IsFilterable { get; set; }
 }
 

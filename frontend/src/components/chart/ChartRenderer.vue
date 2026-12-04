@@ -59,6 +59,70 @@ function formatValue(v: any, seriesName?: string): string {
   return out
 }
 
+// ---------- 类别顺序 ----------
+
+/** X 轴标签的自动旋转角度：按可用宽度和最长标签估算，放不下才转 30°，差得多转 60° */
+function autoRotate(categories: string[]): number {
+  if (categories.length <= 1) return 0
+  const width = containerRef.value?.clientWidth || 600
+  const slot = (width - 80) / categories.length
+  const maxLen = categories.reduce((m, c) => Math.max(m, String(c).length), 0)
+  const need = maxLen * 13 // 一个汉字约 13px
+  if (need <= slot) return 0
+  return need > slot * 3 ? 60 : 30
+}
+
+/**
+ * 类别顺序兜底，规则与后端一致：未指定排序时，日期粒度维度按时间升序（趋势图）、其余按第一个度量降序
+ * （有系列维度时按各系列合计）；指定了排序则按维度或按对应度量，"其他"固定在最后，空值排最后。
+ * 后端已排序时这里不改顺序；旧后端或外部数据源返回乱序时，图上顺序仍然正确。
+ */
+function orderedResult(r: ChartQueryResult, type: string): Pick<ChartQueryResult, 'categories' | 'series' | 'yoySeries' | 'momSeries'> {
+  const categories = r.categories || []
+  const series = r.series || []
+  const keep = () => ({ categories, series, yoySeries: r.yoySeries, momSeries: r.momSeries })
+  if (categories.length < 2 || type === 'kpi' || type === 'gauge') return keep()
+
+  const dim = props.spec?.dimensions?.[0]
+  const grain = dim?.granularity
+  const sortField: string = props.spec?.sort?.field || ''
+  const desc: boolean = (props.spec?.sort?.dir || 'desc').toLowerCase() !== 'asc'
+  const byMeasure = !sortField || sortField === 'measure'
+  const cmp = (a: any, b: any) => String(a).localeCompare(String(b))
+  const positions = categories.map((_, i) => i)
+
+  let order: number[]
+  if (grain && byMeasure) {
+    // 粒度格式 YYYY / YYYY-Qn / YYYY-MM / YYYY-Wnn / YYYY-MM-DD 可直接按字符串比较
+    order = positions.sort((a, b) => cmp(categories[a], categories[b]))
+  } else if (sortField === 'dimension' || (dim?.field && sortField === dim.field)) {
+    order = positions.sort((a, b) => (desc ? cmp(categories[b], categories[a]) : cmp(categories[a], categories[b])))
+  } else if (byMeasure || series.some(s => s.name === sortField)) {
+    const target = byMeasure ? null : series.find(s => s.name === sortField)
+    const source = target ? [target] : series
+    const value = (i: number) => {
+      if (target) return Number(target.data[i]) || 0
+      if (props.spec?.seriesDimension) return series.reduce((acc, s) => acc + (Number(s.data[i]) || 0), 0)
+      return Number(series[0]?.data[i]) || 0
+    }
+    const empty = (i: number) => source.length > 0 && source.every(s => s.data[i] === null || s.data[i] === undefined)
+    const isOther = (i: number) => categories[i] === '其他'
+    order = positions.filter(i => !isOther(i))
+      .sort((a, b) => (Number(empty(a)) - Number(empty(b))) || (desc ? value(b) - value(a) : value(a) - value(b)))
+    order.push(...positions.filter(isOther))
+  } else {
+    return keep()
+  }
+
+  const reorder = (arr: any[]) => order.map(i => arr[i])
+  return {
+    categories: reorder(categories),
+    series: series.map(s => ({ ...s, data: reorder(s.data) })),
+    yoySeries: (r.yoySeries || []).map(s => ({ ...s, data: reorder(s.data) })),
+    momSeries: (r.momSeries || []).map(s => ({ ...s, data: reorder(s.data) }))
+  }
+}
+
 // ---------- ECharts option ----------
 
 function buildOption(): echarts.EChartsOption | null {
@@ -78,9 +142,9 @@ function buildOption(): echarts.EChartsOption | null {
     return null // 表格走 HTML 分支
   }
 
-  const categories = r.categories || []
-  const series = r.series || []
-  const rotate = style.xAxisRotate ?? (categories.length > 8 ? 30 : 0)
+  const { categories, series, yoySeries, momSeries } = orderedResult(r, type)
+  // X 轴标签旋转：配置了大于 0 的角度则用它；否则自动——标签多或很长、会互相遮挡时才旋转
+  const rotate = Number(style.xAxisRotate) > 0 ? Number(style.xAxisRotate) : autoRotate(categories)
   const isPieLike = type === 'pie' || type === 'donut'
 
   const echartsSeries: any[] = []
@@ -90,8 +154,10 @@ function buildOption(): echarts.EChartsOption | null {
     if (s0) {
       echartsSeries.push({
         type: 'pie',
-        radius: type === 'donut' ? ['45%', '70%'] : '65%',
-        label: { show: style.showLabel !== false, formatter: '{b}: {d}%' },
+        // 上移圆心给底部图例留位置
+        center: ['50%', '46%'],
+        radius: type === 'donut' ? ['40%', '66%'] : '62%',
+        label: { show: style.showLabel === true, formatter: '{b}: {d}%' },
         data: categories.map((c, i) => ({ name: c, value: s0.data[i] }))
       })
     }
@@ -109,7 +175,16 @@ function buildOption(): echarts.EChartsOption | null {
     const val = Number(s0?.data?.[0]) || 0
     echartsSeries.push({
       type: 'gauge',
-      detail: { formatter: formatValue(val, s0?.name), fontSize: 24, color: props.dark ? '#fff' : '#303133' },
+      // 仪表盘量程：样式里配置了最大值则用它，否则按 ECharts 默认 100
+      max: Number(style.gaugeMax) > 0 ? Number(style.gaugeMax) : 100,
+      detail: {
+        formatter: formatValue(val, s0?.name),
+        fontSize: 26,
+        offsetCenter: [0, '-8%'],
+        color: props.dark ? '#fff' : '#303133'
+      },
+      // 指标名放在数值下方，避免和数值叠在一起
+      title: { show: !!s0?.name, offsetCenter: [0, '34%'], fontSize: 14, color: textColor() },
       data: [{ value: val, name: s0?.name || '' }],
       axisLine: { lineStyle: { width: 16 } },
       progress: { show: true }
@@ -130,12 +205,13 @@ function buildOption(): echarts.EChartsOption | null {
         stack,
         areaStyle: type === 'area' ? { opacity: 0.3 } : undefined,
         barMaxWidth: 40,
-        label: style.showLabel ? { show: true, position: 'top' } : undefined,
+        // 数值标签：柱图放柱顶，条形图放条右侧（放顶部会和上一根条重叠）
+        label: style.showLabel ? { show: true, position: type === 'hbar' ? 'right' : 'top' } : undefined,
         data: s.data
       })
     }
     // 同环比虚线系列
-    for (const extra of [r.yoySeries, r.momSeries]) {
+    for (const extra of [yoySeries, momSeries]) {
       for (const s of extra || []) {
         echartsSeries.push({
           name: s.name,
@@ -155,7 +231,8 @@ function buildOption(): echarts.EChartsOption | null {
       valueFormatter: (v: any) => formatValue(v)
     },
     legend: {
-      show: style.showLegend !== false && (series.length > 1 || (r.yoySeries?.length ?? 0) + (r.momSeries?.length ?? 0) > 0),
+      // 饼/环形单系列也要图例（否则看不出每块对应什么）
+      show: style.showLegend !== false && (series.length > 1 || isPieLike || (yoySeries?.length ?? 0) + (momSeries?.length ?? 0) > 0),
       bottom: 0,
       type: 'scroll',
       textStyle: { color: textColor() }
@@ -165,7 +242,8 @@ function buildOption(): echarts.EChartsOption | null {
 
   if (type === 'hbar') {
     option.xAxis = { type: 'value', axisLabel: { color: textColor() }, splitLine: { lineStyle: { color: axisColor() } } }
-    option.yAxis = { type: 'category', data: categories, axisLabel: { color: textColor() } }
+    // 类别轴倒序：排第一的（最大值）显示在最上面
+    option.yAxis = { type: 'category', data: categories, inverse: true, axisLabel: { color: textColor() } }
     option.grid = { left: '3%', right: '8%', bottom: '8%', top: '6%', containLabel: true }
   } else if (type === 'heatmap') {
     option.xAxis = { type: 'category', data: categories, axisLabel: { color: textColor(), rotate } }
@@ -191,19 +269,19 @@ function maxOf(series: SeriesData[]): number {
 function tableHtml(): string {
   const r = props.result
   if (!r) return ''
-  const cols = (r.series || []).map(s => s.name)
-  const rows = r.categories || []
+  const { categories: rows, series } = orderedResult(r, 'table')
+  const cols = (series || []).map(s => s.name)
   let html = '<table class="cr-table"><thead><tr><th>' + (props.spec?.dimensions?.[0]?.alias || '分类') + '</th>'
   for (const c of cols) html += `<th>${c}</th>`
   html += '</tr></thead><tbody>'
   rows.forEach((row, i) => {
     html += `<tr><td>${row}</td>`
-    for (const s of r.series || []) html += `<td class="num">${formatValue(s.data[i], s.name)}</td>`
+    for (const s of series) html += `<td class="num">${formatValue(s.data[i], s.name)}</td>`
     html += '</tr>'
   })
   if (r.kpi) {
     html += `<tr class="summary"><td>合计</td>`
-    for (const s of r.series || []) html += `<td class="num">${formatValue(s.data.reduce((a: number, b: any) => a + (Number(b) || 0), 0), s.name)}</td>`
+    for (const s of series) html += `<td class="num">${formatValue(s.data.reduce((a: number, b: any) => a + (Number(b) || 0), 0), s.name)}</td>`
     html += '</tr>'
   }
   html += '</tbody></table>'

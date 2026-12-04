@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using Bi.Api.Models;
 using Bi.Api.Services;
+using Bi.Application.Charts;
 using Bi.Application.Services;
 using Bi.Application.Sql;
 using Bi.Domain.Entities;
@@ -1662,72 +1663,61 @@ public class AiController : ControllerBase
             _db.Datasets.Add(dataset);
             await _db.SaveChangesAsync();
 
-            // 执行SQL探测字段（只需首行，行数限制1），自动生成DatasetField和ChartConfig
-            var dimensions = new List<object>();
-            var measures = new List<object>();
+            // 探测输出列：取真实列类型 + 最多 50 行采样，按语义推断角色/聚合（与数据集"同步字段"同一套规则），
+            // 再据此生成默认图表定义 v2。以前"首列一律当维度、其余按首行值猜"，单列数值结果会被标成维度而出不了图。
+            var chartType = request.ChartType ?? "bar";
+            ChartSpecV2 spec;
             try
             {
-                var sampleData = await ExecuteSqlAsync(datasource.Type, datasource.ConnString, request.Sql,
-                    datasource.Id, null, 1, "AiSaveAsChart");
-                if (sampleData.Count > 0)
+                var sample = await _sqlGateway.ExecuteAsync(new BusinessQueryRequest
                 {
-                    var columns = sampleData[0].Keys.ToList();
-                    for (int i = 0; i < columns.Count; i++)
+                    Sql = request.Sql,
+                    MaxRows = 50,
+                    DatasourceType = datasource.Type,
+                    ConnString = datasource.ConnString,
+                    DatasourceId = datasource.Id,
+                    Purpose = "AiSaveAsChart",
+                    UserId = CurrentUser.Id(HttpContext)
+                }, HttpContext.RequestAborted);
+
+                var commentMap = await DatasetFieldInference.LoadCommentMapAsync(
+                    _schemaService, datasource.Id, request.Sql, _logger);
+
+                var columns = new List<DatasetColumnInfo>();
+                for (int i = 0; i < sample.Columns.Count; i++)
+                {
+                    var fieldName = sample.Columns[i];
+                    var colType = i < sample.ColumnTypes.Count ? sample.ColumnTypes[i] : "";
+                    var samples = sample.Rows.Select(r => r.TryGetValue(fieldName, out var v) ? v : null).ToList();
+                    commentMap.TryGetValue(fieldName, out var rawComment);
+                    var semantic = DatasetFieldInference.StripCommentNoise(rawComment);
+                    var (role, agg) = DatasetFieldInference.InferRoleAndAgg(colType, fieldName, samples, semantic);
+                    var alias = semantic.Length > 0 && semantic != fieldName ? semantic : fieldName;
+
+                    columns.Add(new DatasetColumnInfo(fieldName, alias, colType, role, agg, samples));
+                    _db.DatasetFields.Add(new Domain.Entities.DatasetField
                     {
-                        var fieldName = columns[i];
-                        var sampleVal = sampleData[0][fieldName];
-                        var isNumeric = sampleVal != null && IsNumericValue(sampleVal);
-                        var role = (i == 0 || !isNumeric) ? "dim" : "measure";
-                        var aggType = isNumeric ? "sum" : "none";
-
-                        if (isNumeric && i > 0)
-                        {
-                            measures.Add(new { field = fieldName, alias = fieldName, aggType = "sum" });
-                        }
-                        else
-                        {
-                            dimensions.Add(new { field = fieldName, alias = fieldName });
-                        }
-
-                        _db.DatasetFields.Add(new Domain.Entities.DatasetField
-                        {
-                            DatasetId = dataset.Id,
-                            FieldName = fieldName,
-                            FieldAlias = fieldName,
-                            DataType = isNumeric ? "number" : "text",
-                            Role = role,
-                            AggType = aggType,
-                            SortOrder = i
-                        });
-                    }
-                    await _db.SaveChangesAsync();
+                        DatasetId = dataset.Id,
+                        FieldName = fieldName,
+                        FieldAlias = alias,
+                        DataType = colType,
+                        Role = role,
+                        AggType = agg,
+                        IsFilterable = true,
+                        Description = string.IsNullOrWhiteSpace(rawComment) ? null : rawComment.Trim(),
+                        SortOrder = i
+                    });
                 }
+                await _db.SaveChangesAsync();
+
+                spec = ChartAutoSpecBuilder.Build(columns, chartType, ChartAutoSpecBuilder.HasGroupBy(request.Sql), request.Title);
             }
             catch (Exception ex)
             {
                 _logger.LogWarning(ex, "探测字段失败，跳过字段自动生成: {Sql}", request.Sql);
+                spec = new ChartSpecV2 { Title = request.Title };
             }
-
-            // 构建ChartConfig JSON
-            var chartType = request.ChartType ?? "bar";
-            string configJson;
-            if (chartType == "kpi")
-            {
-                configJson = System.Text.Json.JsonSerializer.Serialize(new
-                {
-                    dimensions,
-                    measures,
-                    title = request.Title
-                });
-            }
-            else
-            {
-                configJson = System.Text.Json.JsonSerializer.Serialize(new
-                {
-                    dimensions,
-                    measures
-                });
-            }
+            var configJson = ChartSpecV2Parser.Serialize(spec);
 
             // 创建图表
             var chart = new Domain.Entities.Chart
@@ -1742,7 +1732,7 @@ public class AiController : ControllerBase
             await _db.SaveChangesAsync();
 
             _logger.LogInformation("保存图表成功: ChartId={ChartId}, DatasetId={DatasetId}, Dimensions={DimCount}, Measures={MeasureCount}",
-                chart.Id, dataset.Id, dimensions.Count, measures.Count);
+                chart.Id, dataset.Id, spec.Dimensions.Count, spec.Measures.Count);
 
             return Ok(ApiResponse<long>.Success(chart.Id));
         }

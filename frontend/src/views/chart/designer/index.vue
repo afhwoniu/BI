@@ -2,8 +2,8 @@
 import { ref, computed, watch, onMounted } from 'vue'
 import { useRoute, useRouter, onBeforeRouteLeave } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Close, Delete, Plus } from '@element-plus/icons-vue'
-import { getDatasetList, getDatasetDetail, type Dataset, type DatasetField } from '@/api/dataset'
+import { Close, Delete, Plus, Rank, Search, MagicStick } from '@element-plus/icons-vue'
+import { getDatasetList, getDatasetDetail, syncDatasetFields, updateDatasetField, type Dataset, type DatasetField } from '@/api/dataset'
 import { getChartDetail, createChart, updateChart, previewChart, type ChartQueryResult } from '@/api/chart'
 import ChartRenderer, { type ChartTypeV2 } from '@/components/chart/ChartRenderer.vue'
 
@@ -41,7 +41,7 @@ const spec = ref<any>({
   sort: { field: '', dir: 'desc' },
   topN: { enabled: false, count: 10, showOther: true },
   compare: null,
-  style: { showLegend: true, showLabel: false, stack: false, colors: [], xAxisRotate: 0, yAxisName: '' }
+  style: { showLegend: true, showLabel: false, stack: false, colors: [], xAxisRotate: 0, yAxisName: '', gaugeMax: null }
 })
 
 const chartTypes: { value: ChartTypeV2 | string; label: string; slots: string }[] = [
@@ -67,6 +67,7 @@ const aggOptions = [
   { label: '最大', value: 'max' },
   { label: '最小', value: 'min' }
 ]
+const AGG_VALUES = aggOptions.map(o => o.value)
 
 const operatorOptions = ['=', '!=', '>', '<', '>=', '<=', 'like', 'in', 'notnull', 'isnull']
 
@@ -78,12 +79,66 @@ const grainOptions = [
   { label: '日', value: 'day' }
 ]
 
-const dimFields = computed(() => fields.value.filter(f => (f.role || 'dim') === 'dim'))
-const dateFields = computed(() => fields.value.filter(f => f.role === 'date'))
-const measureFields = computed(() => fields.value.filter(f => f.role === 'measure'))
-const isDateField = (f: DatasetField) => /date|time|年|月|日/i.test(f.dataType) || /日期|时间|月份/i.test(f.fieldName)
+// ---------- 字段 ----------
+// 角色只是"初始建议"：自动识别可能不准，任意字段都能拖进任意槽位，角色可在字段行上直接改。
 
+type FieldRole = 'dim' | 'measure' | 'date'
+type SlotKind = 'dim' | 'series' | 'measure'
+
+const roleKinds: FieldRole[] = ['dim', 'measure', 'date']
+const roleLabel: Record<FieldRole, string> = { dim: '维度', measure: '度量', date: '日期' }
+const roleOf = (f: DatasetField): FieldRole => (f.role === 'measure' || f.role === 'date' ? f.role : 'dim')
+
+const NUMERIC_TYPE = /int|numeric|decimal|double|float|real|number|money|serial/i
+const isNumeric = (f: DatasetField) => NUMERIC_TYPE.test(f.dataType || '')
+
+// 未选择数据集时下拉框显示占位符（而不是 0）
+const datasetIdModel = computed({
+  get: () => form.value.datasetId || undefined,
+  set: (v: number | undefined) => { form.value.datasetId = v ?? 0 }
+})
+
+// 日期判定：角色为准；其次看底层类型，再看字段名/中文名（xxx_date / xxx_time / 日期 / 月份 …）
+const isDateField = (f: DatasetField) => {
+  if (f.role === 'date') return true
+  if (/date|time|timestamp/i.test(f.dataType || '')) return true
+  const n = (f.fieldName || '').toLowerCase()
+  return /(^|_)(date|time|datetime|timestamp|month|year|quarter)(_|$)/.test(n)
+    || /(date|time|_at)$/.test(n)
+    || /日期|时间|年月|月份|年份|季度/.test(f.fieldAlias || '')
+}
+
+const fieldByName = (name: string) => fields.value.find(f => f.fieldName === name)
 const fieldLabel = (f: DatasetField) => (f.fieldAlias && f.fieldAlias !== f.fieldName ? `${f.fieldAlias} (${f.fieldName})` : f.fieldName)
+
+const fieldKeyword = ref('')
+const roleFilter = ref<'all' | FieldRole>('all')
+const shownFields = computed(() => {
+  const kw = fieldKeyword.value.trim().toLowerCase()
+  return fields.value.filter(f => {
+    if (roleFilter.value !== 'all' && roleOf(f) !== roleFilter.value) return false
+    if (kw && !`${f.fieldName} ${f.fieldAlias || ''}`.toLowerCase().includes(kw)) return false
+    return true
+  })
+})
+
+// 默认聚合：数据集里已为度量配了聚合则沿用；数值列求和；非数值列计数
+const defaultAgg = (f: DatasetField) => {
+  if (f.role === 'measure' && f.aggType && AGG_VALUES.includes(f.aggType)) return f.aggType
+  return isNumeric(f) ? 'sum' : 'count'
+}
+const defaultGrain = (f: DatasetField) => (isDateField(f) ? 'month' : null)
+
+// 非数值字段只能计数；数值字段可用全部聚合
+const aggOptionsFor = (m: any) => {
+  const f = fieldByName(m.field)
+  return f && !isNumeric(f) ? aggOptions.filter(o => o.value === 'count' || o.value === 'count_distinct') : aggOptions
+}
+// 槽位里的维度是否按日期粒度聚合（来源字段找得到就按字段判断，找不到沿用已有粒度）
+const dimIsDateLike = (d: any) => {
+  const f = d ? fieldByName(d.field) : undefined
+  return f ? isDateField(f) : !!d?.granularity
+}
 
 // ---------- 加载 ----------
 
@@ -101,9 +156,21 @@ async function loadDatasets() {
   if (res.code === 0) datasetList.value = res.data || []
 }
 
-async function loadDatasetFields(datasetId: number) {
-  const res = await getDatasetDetail(datasetId)
-  if (res.code === 0 && res.data) fields.value = res.data.fields || []
+// 字段按数据集缓存，避免 watch 与显式调用重复请求
+let loadedDatasetId = 0
+let fieldsRequest: Promise<void> | null = null
+
+function loadDatasetFields(datasetId: number): Promise<void> {
+  if (loadedDatasetId === datasetId && (fieldsRequest || fields.value.length > 0)) {
+    return fieldsRequest ?? Promise.resolve()
+  }
+  loadedDatasetId = datasetId
+  fieldsRequest = getDatasetDetail(datasetId)
+    .then(res => {
+      if (res.code === 0 && res.data) fields.value = res.data.fields || []
+    })
+    .finally(() => { fieldsRequest = null })
+  return fieldsRequest
 }
 
 async function loadChart(id: number) {
@@ -118,7 +185,7 @@ async function loadChart(id: number) {
   savedName.value = res.data.name
   // v2 或旧配置统一由后端解析成 v2（后端返回的 configJson 原文仍是旧格式，
   // 前端直接 Parse：含 version=2 用 v2，否则按 v1 形状迁移）
-  spec.value = parseSpec(res.data.configJson)
+  spec.value = normalizeSpec(parseSpec(res.data.configJson))
   await loadDatasetFields(res.data.datasetId)
   schedulePreview()
 }
@@ -145,7 +212,7 @@ function parseSpec(configJson: string): any {
             granularity: obj.compare.dateGranularity || 'month'
           }
         : null,
-      style: { showLegend: true, showLabel: false, stack: false, colors: [], xAxisRotate: 0, yAxisName: '' }
+      style: { showLegend: true, showLabel: false, stack: false, colors: [], xAxisRotate: 0, yAxisName: '', gaugeMax: null }
     }
     return v2
   } catch {
@@ -153,44 +220,178 @@ function parseSpec(configJson: string): any {
   }
 }
 
+// 补齐旧定义里缺的节点，保证 v-model 绑定到存在的属性
+function normalizeSpec(s: any) {
+  s.dimensions = s.dimensions || []
+  s.seriesDimension = s.seriesDimension || null
+  s.measures = (s.measures || []).map((m: any) => ({ format: null, ...m }))
+  s.filters = s.filters || []
+  s.sort = { field: '', dir: 'desc', ...(s.sort || {}) }
+  s.topN = { enabled: false, count: 10, showOther: true, ...(s.topN || {}) }
+  s.style = { showLegend: true, showLabel: false, stack: false, colors: [], xAxisRotate: 0, yAxisName: '', gaugeMax: null, ...(s.style || {}) }
+  return s
+}
+
 // ---------- 字段操作 ----------
 
-function addDimension(f: DatasetField, forcedGrain?: string) {
-  if (spec.value.dimensions.length >= 1) {
-    ElMessage.info('当前支持 1 个行维度；如需多系列请使用"系列维度"')
-    return
-  }
-  const grain = forcedGrain ?? (f.role === 'date' || isDateField(f) ? 'month' : null)
-  spec.value.dimensions.push({
-    field: f.fieldName,
-    alias: f.fieldAlias || f.fieldName,
-    granularity: grain
-  })
-  markDirty()
-  schedulePreview()
-}
-
-function addSeriesDimension(f: DatasetField) {
-  spec.value.seriesDimension = {
-    field: f.fieldName,
-    alias: f.fieldAlias || f.fieldName,
-    granularity: isDateField(f) ? 'month' : null
+// 把字段放进槽位：行/系列维度各只放一个（再放即替换）；度量可放多个
+function addToSlot(f: DatasetField | undefined, slot: SlotKind) {
+  if (!f || !f.fieldName) return
+  const alias = f.fieldAlias || f.fieldName
+  if (slot === 'dim') {
+    spec.value.dimensions = [{ field: f.fieldName, alias, granularity: defaultGrain(f) }]
+  } else if (slot === 'series') {
+    spec.value.seriesDimension = { field: f.fieldName, alias, granularity: defaultGrain(f) }
+  } else {
+    const agg = defaultAgg(f)
+    if (spec.value.measures.find((m: any) => m.field === f.fieldName && m.agg === agg)) {
+      ElMessage.info('该字段已在度量中，可在度量标签上切换聚合方式')
+      return
+    }
+    spec.value.measures.push({ field: f.fieldName, alias, agg, format: { type: 'number', decimals: 0, unit: '' } })
   }
   markDirty()
   schedulePreview()
 }
 
-function addMeasure(f: DatasetField) {
-  if (spec.value.measures.find((m: any) => m.field === f.fieldName)) return
-  const isNumeric = /int|numeric|decimal|double|float|real|number/i.test(f.dataType)
-  spec.value.measures.push({
-    field: f.fieldName,
-    alias: f.fieldAlias || f.fieldName,
-    agg: isNumeric ? 'sum' : 'count',
-    format: { type: 'number', decimals: 0, unit: '' }
-  })
+// 双击字段快速加入：度量角色的字段→度量（文本列靠计数），其余→行维度
+function quickAdd(f: DatasetField) {
+  if (roleOf(f) === 'measure' && !isDateField(f)) addToSlot(f, 'measure')
+  else addToSlot(f, 'dim')
+}
+
+// 字段当前被用在哪些槽位（字段行上的高亮）
+function usageOf(f: DatasetField): SlotKind[] {
+  const used: SlotKind[] = []
+  if (spec.value.dimensions.some((d: any) => d.field === f.fieldName)) used.push('dim')
+  if (spec.value.seriesDimension?.field === f.fieldName) used.push('series')
+  if (spec.value.measures.some((m: any) => m.field === f.fieldName)) used.push('measure')
+  return used
+}
+
+// 行内切换角色：本地立即生效，并保存回数据集（保存失败只是临时生效，不影响出图）
+async function changeRole(f: DatasetField, role: string) {
+  if (!roleKinds.includes(role as FieldRole) || roleOf(f) === role) return
+  const idx = fields.value.indexOf(f)
+  if (idx < 0) return
+  const next: DatasetField = {
+    ...f,
+    role: role as FieldRole,
+    aggType: role === 'measure' ? defaultAgg(f) : 'none'
+  }
+  fields.value.splice(idx, 1, next)
+  if (!form.value.datasetId || !f.id) return
+  const res = await updateDatasetField(form.value.datasetId, f.id, { role: next.role, aggType: next.aggType })
+  if (res.code === 404) {
+    ElMessage.info('角色已临时生效；重启后端到最新版本后可保存回数据集')
+  } else if (res.code !== 0) {
+    ElMessage.warning(`角色已临时生效，保存到数据集失败：${res.message || '请求失败'}`)
+  }
+}
+
+// 拖拽：字段行 → 槽位（拖到预览区则按字段角色自动决定去向）
+const draggingField = ref<DatasetField | null>(null)
+const hoverSlot = ref<SlotKind | 'chart' | ''>('')
+
+function onDragStart(f: DatasetField, e: DragEvent) {
+  draggingField.value = f
+  if (e.dataTransfer) {
+    e.dataTransfer.setData('text/plain', f.fieldName)
+    e.dataTransfer.effectAllowed = 'copy'
+  }
+}
+
+function onDragEnd() {
+  draggingField.value = null
+  hoverSlot.value = ''
+}
+
+function onDrop(slot: SlotKind | 'auto') {
+  const f = draggingField.value
+  onDragEnd()
+  if (!f) return
+  if (slot === 'auto') quickAdd(f)
+  else addToSlot(f, slot)
+}
+
+// 在区域内部的子元素之间移动不算离开
+function onDragLeave(slot: SlotKind | 'chart', e: DragEvent) {
+  const el = e.currentTarget as HTMLElement | null
+  if (el && e.relatedTarget && el.contains(e.relatedTarget as Node)) return
+  if (hoverSlot.value === slot) hoverSlot.value = ''
+}
+
+const isEmptySpec = computed(() =>
+  spec.value.dimensions.length === 0 && !spec.value.seriesDimension && spec.value.measures.length === 0
+)
+
+function clearSlots() {
+  spec.value.dimensions = []
+  spec.value.seriesDimension = null
+  spec.value.measures = []
+  result.value = null
   markDirty()
-  schedulePreview()
+}
+
+// 智能配图：按字段角色给出一张能直接出图的默认配置
+// 有日期字段→按月趋势（折线）；有文本维度→维度对比（柱状）；只有数值→KPI
+function autoConfigure() {
+  const fs = fields.value
+  if (fs.length === 0) return
+  const date = fs.find(f => roleOf(f) === 'date') || fs.find(isDateField)
+  const dim = fs.find(f => roleOf(f) === 'dim' && !isNumeric(f))
+  // 度量候选：角色是度量的字段优先（就诊号这类文本列靠去重计数做度量，不能只看是否数值列）
+  const measureRole = fs.filter(f => roleOf(f) === 'measure' && !isDateField(f))
+  const numeric = fs.filter(f => isNumeric(f) && !isDateField(f))
+  const ms = (measureRole.length > 0 ? measureRole : numeric).slice(0, 2)
+
+  spec.value.dimensions = []
+  spec.value.seriesDimension = null
+  spec.value.measures = []
+  if (date) addToSlot(date, 'dim')
+  else if (dim) addToSlot(dim, 'dim')
+  for (const m of ms) addToSlot(m, 'measure')
+  if (!date && !dim && ms.length === 0) addToSlot(fs[0], 'measure')
+  form.value.chartType = date ? 'line' : dim ? 'bar' : 'kpi'
+}
+
+async function applyAuto() {
+  if (!isEmptySpec.value) {
+    try {
+      await ElMessageBox.confirm('将用智能推荐替换当前的字段配置，是否继续？', '智能配图', { type: 'warning' })
+    } catch {
+      return
+    }
+  }
+  autoConfigure()
+}
+
+// 用户主动切换数据集：旧字段配置已不适用，加载字段后直接配一张图
+async function onDatasetChange(nv: number) {
+  if (!nv) return
+  await loadDatasetFields(nv)
+  clearSlots()
+  autoConfigure()
+}
+
+const syncing = ref(false)
+
+async function syncFields() {
+  if (!form.value.datasetId) return
+  syncing.value = true
+  try {
+    const res = await syncDatasetFields(form.value.datasetId)
+    if (res.code === 0 && res.data) {
+      fields.value = res.data
+      loadedDatasetId = form.value.datasetId
+      ElMessage.success(res.message || '字段同步完成')
+      if (isEmptySpec.value) autoConfigure()
+    } else {
+      ElMessage.error(res.message || '字段同步失败')
+    }
+  } finally {
+    syncing.value = false
+  }
 }
 
 function removeDimension() {
@@ -260,16 +461,13 @@ watch(() => JSON.stringify(spec.value), () => {
   schedulePreview()
 })
 
-watch(() => form.value.datasetId, async (nv, ov) => {
-  if (!nv) { fields.value = []; return }
-  await loadDatasetFields(nv)
-  if (ov && ov !== nv) {
-    spec.value.dimensions = []
-    spec.value.seriesDimension = null
-    spec.value.measures = []
-    spec.value.filters = []
-    result.value = null
+watch(() => form.value.datasetId, (nv) => {
+  if (!nv) {
+    fields.value = []
+    loadedDatasetId = 0
+    return
   }
+  loadDatasetFields(nv)
 })
 
 // ---------- 保存 ----------
@@ -366,7 +564,7 @@ const enableCompare = computed({
 </script>
 
 <template>
-  <div class="designer">
+  <div class="designer" :class="{ 'is-dragging': !!draggingField }">
     <div class="designer-header">
       <el-button text @click="goBack">← 返回</el-button>
       <span class="title">{{ chartId ? '编辑图表' : '新建图表' }}{{ dirty ? ' *' : '' }}</span>
@@ -377,36 +575,61 @@ const enableCompare = computed({
     </div>
 
     <div class="designer-body">
-      <!-- 左：字段 -->
+      <!-- 左：数据集与全部字段（拖拽 / 双击 / 点按钮加入槽位） -->
       <div class="left">
-        <el-card shadow="never">
-          <template #header><span class="pt">数据集与字段</span></template>
-          <el-select v-model="form.datasetId" placeholder="选择数据集" style="width:100%">
+        <el-card shadow="never" class="fields-card">
+          <template #header>
+            <div class="card-head">
+              <span class="pt">数据集与字段</span>
+              <span class="hint">拖到槽位 · 双击快速加入</span>
+            </div>
+          </template>
+          <el-select v-model="datasetIdModel" placeholder="选择数据集" filterable style="width:100%" @change="onDatasetChange">
             <el-option v-for="d in datasetList" :key="d.id" :label="d.name" :value="d.id" />
           </el-select>
-          <el-divider content-position="left">日期字段（支持粒度切换）</el-divider>
-          <div v-if="dateFields.length === 0" class="hint">无日期角色字段（可在数据集中设置）</div>
-          <div v-for="f in dateFields" :key="'d' + f.id" class="field-row">
-            <span class="fname" :title="fieldLabel(f)">{{ fieldLabel(f) }}</span>
-            <span class="dtype">{{ f.dataType }}</span>
-            <span class="ops"><span class="op" title="加入行维度（默认按月）" @click="addDimension(f, 'month')">行</span></span>
+
+          <div class="field-tools">
+            <el-input v-model="fieldKeyword" size="small" clearable placeholder="搜索字段名 / 中文名" :prefix-icon="Search" />
+            <el-radio-group v-model="roleFilter" size="small" class="role-filter">
+              <el-radio-button value="all">全部</el-radio-button>
+              <el-radio-button value="date">日期</el-radio-button>
+              <el-radio-button value="dim">维度</el-radio-button>
+              <el-radio-button value="measure">度量</el-radio-button>
+            </el-radio-group>
           </div>
-          <el-divider content-position="left">维度字段（点击加入行）</el-divider>
-          <div v-if="dimFields.length === 0" class="hint">该数据集暂无维度字段</div>
-          <div v-for="f in dimFields" :key="f.id" class="field-row">
-            <span class="fname" :title="fieldLabel(f)">{{ fieldLabel(f) }}</span>
-            <span class="dtype">{{ f.dataType }}</span>
-            <span class="ops">
-              <span class="op" title="加入行维度" @click="addDimension(f)">行</span>
-              <span class="op" title="加入系列维度" @click="addSeriesDimension(f)">系列</span>
-            </span>
+
+          <div v-if="!form.datasetId" class="hint block">请先选择数据集</div>
+          <div v-else-if="fields.length === 0" class="hint block">
+            该数据集还没有字段
+            <el-button link type="primary" size="small" :loading="syncing" @click="syncFields">同步字段</el-button>
           </div>
-          <el-divider content-position="left">度量字段（点击加入度量）</el-divider>
-          <div v-if="measureFields.length === 0" class="hint">该数据集暂无度量字段</div>
-          <div v-for="f in measureFields" :key="f.id" class="field-row">
-            <span class="fname" :title="fieldLabel(f)">{{ fieldLabel(f) }}</span>
-            <span class="dtype">{{ f.dataType }}</span>
-            <span class="ops"><span class="op" title="加入度量" @click="addMeasure(f)">＋</span></span>
+          <div v-else-if="shownFields.length === 0" class="hint block">没有匹配的字段</div>
+
+          <div v-else class="field-list">
+            <div v-for="f in shownFields" :key="f.id ?? f.fieldName" class="field-row" draggable="true"
+                 :title="`${fieldLabel(f)} · ${f.dataType}`"
+                 @dragstart="onDragStart(f, $event)" @dragend="onDragEnd" @dblclick="quickAdd(f)">
+              <div class="row1">
+                <el-icon class="drag-handle"><Rank /></el-icon>
+                <span class="fname">{{ f.fieldAlias && f.fieldAlias !== f.fieldName ? f.fieldAlias : f.fieldName }}</span>
+                <el-dropdown trigger="click" placement="bottom-end" @command="(cmd: string) => changeRole(f, cmd)">
+                  <span class="role-tag" :class="roleOf(f)" title="点击切换字段角色">{{ roleLabel[roleOf(f)] }} ▾</span>
+                  <template #dropdown>
+                    <el-dropdown-menu>
+                      <el-dropdown-item v-for="r in roleKinds" :key="r" :command="r" :disabled="roleOf(f) === r">{{ roleLabel[r] }}</el-dropdown-item>
+                    </el-dropdown-menu>
+                  </template>
+                </el-dropdown>
+              </div>
+              <div class="row2">
+                <span class="fmeta">{{ f.fieldAlias && f.fieldAlias !== f.fieldName ? f.fieldName + ' · ' : '' }}{{ f.dataType }}</span>
+                <span class="ops">
+                  <span class="op" :class="{ active: usageOf(f).includes('dim') }" title="加入行维度" @click="addToSlot(f, 'dim')">行</span>
+                  <span class="op" :class="{ active: usageOf(f).includes('series') }" title="加入系列维度" @click="addToSlot(f, 'series')">系列</span>
+                  <span class="op" :class="{ active: usageOf(f).includes('measure') }" title="加入度量" @click="addToSlot(f, 'measure')">＋</span>
+                </span>
+              </div>
+            </div>
           </div>
         </el-card>
       </div>
@@ -424,44 +647,59 @@ const enableCompare = computed({
             </div>
           </template>
 
-          <!-- 槽位 -->
+          <!-- 槽位（拖拽放置区） -->
           <div class="slots">
-            <div class="slot-row">
+            <div class="slots-head">
+              <span>字段配置</span>
+              <div>
+                <el-button link type="primary" size="small" :icon="MagicStick" :disabled="fields.length === 0" @click="applyAuto">智能配图</el-button>
+                <el-button link size="small" :disabled="isEmptySpec" @click="clearSlots">清空</el-button>
+              </div>
+            </div>
+            <div class="slot-row" :class="{ 'drop-over': hoverSlot === 'dim' }"
+                 @dragover.prevent="hoverSlot = 'dim'" @dragleave="onDragLeave('dim', $event)" @drop.prevent="onDrop('dim')">
               <span class="slot-label">行维度</span>
               <div class="slot-content">
-                <span v-if="spec.dimensions.length === 0" class="hint">点击左侧维度的"行"</span>
+                <span v-if="spec.dimensions.length === 0" class="hint">把左侧字段拖到这里，或点击字段行的“行”</span>
                 <div v-for="(d, i) in spec.dimensions" :key="i" class="slot-tag dim">
                   {{ d.alias || d.field }}
-                  <el-select v-if="d.granularity !== null" v-model="d.granularity" size="small"
+                  <el-select v-if="dimIsDateLike(d)" v-model="d.granularity" size="small"
                              style="width:76px;margin-left:6px" placeholder="粒度" clearable
-                             @clear="d.granularity = null" @change="schedulePreview">
+                             @clear="d.granularity = null">
                     <el-option v-for="g in grainOptions" :key="g.value" :label="g.label" :value="g.value" />
                   </el-select>
-                  <el-icon class="rm" @click="removeDimension"><Close /></el-icon>
+                  <el-icon class="rm" title="移除" @click="removeDimension"><Close /></el-icon>
                 </div>
               </div>
             </div>
-            <div class="slot-row">
+            <div class="slot-row" :class="{ 'drop-over': hoverSlot === 'series' }"
+                 @dragover.prevent="hoverSlot = 'series'" @dragleave="onDragLeave('series', $event)" @drop.prevent="onDrop('series')">
               <span class="slot-label">系列维度</span>
               <div class="slot-content">
                 <span v-if="!spec.seriesDimension" class="hint">可选；每个取值一条系列</span>
                 <div v-if="spec.seriesDimension" class="slot-tag dim">
                   {{ spec.seriesDimension.alias || spec.seriesDimension.field }}
-                  <el-icon class="rm" @click="removeSeriesDimension"><Close /></el-icon>
+                  <el-select v-if="dimIsDateLike(spec.seriesDimension)" v-model="spec.seriesDimension.granularity" size="small"
+                             style="width:76px;margin-left:6px" placeholder="粒度" clearable
+                             @clear="spec.seriesDimension.granularity = null">
+                    <el-option v-for="g in grainOptions" :key="g.value" :label="g.label" :value="g.value" />
+                  </el-select>
+                  <el-icon class="rm" title="移除" @click="removeSeriesDimension"><Close /></el-icon>
                 </div>
               </div>
             </div>
-            <div class="slot-row">
+            <div class="slot-row" :class="{ 'drop-over': hoverSlot === 'measure' }"
+                 @dragover.prevent="hoverSlot = 'measure'" @dragleave="onDragLeave('measure', $event)" @drop.prevent="onDrop('measure')">
               <span class="slot-label">度量</span>
               <div class="slot-content">
-                <span v-if="spec.measures.length === 0" class="hint">点击左侧度量的"＋"</span>
+                <span v-if="spec.measures.length === 0" class="hint">把左侧字段拖到这里，或点击字段行的“＋”；可放多个</span>
                 <div v-for="(m, i) in spec.measures" :key="i" class="slot-tag measure">
                   <el-select v-model="m.agg" size="small" style="width:96px">
-                    <el-option v-for="o in aggOptions" :key="o.value" :label="o.label" :value="o.value" />
+                    <el-option v-for="o in aggOptionsFor(m)" :key="o.value" :label="o.label" :value="o.value" />
                   </el-select>
                   <span class="mname">{{ m.alias || m.field }}</span>
                   <el-input-number v-model="m.format!.decimals" size="small" style="width:70px" :min="0" :max="4" placeholder="小数位" controls-position="right" />
-                  <el-icon class="rm" @click="removeMeasure(Number(i))"><Close /></el-icon>
+                  <el-icon class="rm" title="移除" @click="removeMeasure(Number(i))"><Close /></el-icon>
                 </div>
               </div>
             </div>
@@ -471,7 +709,8 @@ const enableCompare = computed({
             <div v-for="(s, i) in skippedHints" :key="i">{{ s }}</div>
           </el-alert>
 
-          <div class="chart-area">
+          <div class="chart-area" :class="{ 'drop-over': hoverSlot === 'chart' }"
+               @dragover.prevent="hoverSlot = 'chart'" @dragleave="onDragLeave('chart', $event)" @drop.prevent="onDrop('auto')">
             <div v-if="!result" class="empty">配置维度与度量后自动预览</div>
             <ChartRenderer
               v-else
@@ -506,6 +745,9 @@ const enableCompare = computed({
                 <el-form-item label="图例"><el-switch v-model="spec.style.showLegend" /></el-form-item>
                 <el-form-item label="数值标签"><el-switch v-model="spec.style.showLabel" /></el-form-item>
                 <el-form-item label="堆叠（柱类）"><el-switch v-model="spec.style.stack" /></el-form-item>
+                <el-form-item v-if="form.chartType === 'gauge'" label="仪表盘最大值">
+                  <el-input-number v-model="spec.style.gaugeMax" :min="0" :step="10" placeholder="默认 100" style="width:100%" />
+                </el-form-item>
                 <el-form-item label="X轴标签旋转（度）">
                   <el-input-number v-model="spec.style.xAxisRotate" :min="0" :max="90" :step="15" />
                 </el-form-item>
@@ -631,24 +873,72 @@ const enableCompare = computed({
 }
 .pt { font-weight: 600; font-size: 14px; }
 .hint { color: #909399; font-size: 12px; }
-.left { width: 280px; overflow-y: auto; :deep(.el-card__body) { padding: 12px; } }
+.hint.block { padding: 14px 4px; text-align: center; }
+
+.left { width: 300px; display: flex; }
+.fields-card { width: 100%; display: flex; flex-direction: column;
+  :deep(.el-card__header) { padding: 10px 12px; }
+  :deep(.el-card__body) { flex: 1; padding: 12px; overflow-y: auto; }
+}
+.card-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+
+.field-tools {
+  margin: 10px 0 8px;
+  .role-filter { margin-top: 8px; display: flex; }
+  :deep(.el-radio-button__inner) { padding: 5px 11px; }
+}
+
+.field-row {
+  padding: 4px 6px 3px;
+  margin-bottom: 2px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  cursor: grab;
+  user-select: none;
+  &:hover { background: #f5f7fa; border-color: #ebeef5; }
+  &:active { cursor: grabbing; }
+  .row1, .row2 { display: flex; align-items: center; gap: 4px; }
+  .row2 { padding-left: 20px; min-height: 22px; }
+  .drag-handle { color: #c0c4cc; flex-shrink: 0; }
+  &:hover .drag-handle { color: #409eff; }
+  .fname { flex: 1; font-size: 13px; color: #303133; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .fmeta { flex: 1; font-size: 11px; color: #a8abb2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ops { display: flex; gap: 2px; flex-shrink: 0; }
+  .op {
+    cursor: pointer; font-size: 12px; line-height: 20px; padding: 0 6px; border-radius: 4px; color: #606266;
+    &:hover { color: #409eff; background: #ecf5ff; }
+    &.active { color: #409eff; background: #ecf5ff; font-weight: 600; }
+  }
+}
+.role-tag {
+  flex-shrink: 0; font-size: 11px; line-height: 18px; padding: 0 7px; border-radius: 9px; cursor: pointer;
+  border: 1px solid transparent; outline: none;
+  &.dim { color: #409eff; background: #ecf5ff; border-color: #d9ecff; }
+  &.measure { color: #67c23a; background: #f0f9eb; border-color: #e1f3d8; }
+  &.date { color: #e6a23c; background: #fdf6ec; border-color: #faecd8; }
+}
+
 .center { flex: 1; min-width: 0; display: flex; }
-.preview-card { width: 100%; display: flex; flex-direction: column; :deep(.el-card__body) { flex: 1; padding: 12px; } }
+.preview-card { width: 100%; display: flex; flex-direction: column;
+  :deep(.el-card__body) { flex: 1; padding: 12px; display: flex; flex-direction: column; }
+}
 .preview-head { display: flex; justify-content: space-between; align-items: center; }
 .right { width: 300px; overflow-y: auto; :deep(.el-card__body) { padding: 12px; } }
 
-.field-row {
-  display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-radius: 6px; background: #fafafa; margin-bottom: 4px;
-  &:hover { background: #f0f2f5; }
-  .fname { flex: 1; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .dtype { font-size: 11px; color: #909399; }
-  .op { cursor: pointer; font-size: 12px; color: #409eff; padding: 1px 6px; border-radius: 4px; &:hover { background: #409eff20; } }
+.slots {
+  background: #fafafa; border-radius: 8px; padding: 8px 14px 6px; margin-bottom: 12px;
+  .slots-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; font-size: 12px; font-weight: 600; color: #606266; }
 }
-
-.slots { background: #fafafa; border-radius: 8px; padding: 12px; margin-bottom: 12px; }
-.slot-row { display: flex; align-items: flex-start; margin-bottom: 8px; &:last-child { margin-bottom: 0; } }
-.slot-label { width: 76px; font-size: 13px; font-weight: 600; color: #606266; padding-top: 4px; flex-shrink: 0; }
-.slot-content { flex: 1; display: flex; flex-wrap: wrap; gap: 6px; min-height: 28px; align-items: center; }
+.slot-row {
+  display: flex; align-items: flex-start;
+  margin-bottom: 6px; padding: 4px 8px; border: 1px dashed transparent; border-radius: 8px;
+  transition: background .15s, border-color .15s;
+  &:last-child { margin-bottom: 0; }
+  .is-dragging & { border-color: #b1d2ff; }
+  &.drop-over { border-color: #409eff; background: #ecf5ff; }
+}
+.slot-label { width: 68px; font-size: 13px; font-weight: 600; color: #606266; padding-top: 4px; flex-shrink: 0; }
+.slot-content { flex: 1; display: flex; flex-wrap: wrap; gap: 6px; min-height: 26px; align-items: center; }
 .slot-tag {
   display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border-radius: 6px; font-size: 13px;
   &.dim { background: #ecf5ff; color: #409eff; }
@@ -656,7 +946,11 @@ const enableCompare = computed({
   .rm { cursor: pointer; color: #909399; &:hover { color: #f56c6c; } }
   .mname { margin: 0 4px; }
 }
-.chart-area { min-height: 360px; }
+.chart-area {
+  min-height: 360px; flex: 1; border-radius: 8px; transition: box-shadow .15s;
+  .is-dragging & { box-shadow: inset 0 0 0 2px #b1d2ff; }
+  &.drop-over { box-shadow: inset 0 0 0 2px #409eff; }
+}
 .empty { display: flex; align-items: center; justify-content: center; height: 360px; color: #909399; }
 .filter-item { background: #f5f7fa; padding: 8px; border-radius: 6px; margin-bottom: 8px; }
 .filter-row { display: flex; align-items: center; gap: 4px; }

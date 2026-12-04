@@ -222,7 +222,7 @@ public class ChartSpecAndEngineTests
         Assert.Contains("ORDER BY 2 DESC LIMIT 10", plan.MainSql);
         Assert.NotNull(plan.OtherSql);
         Assert.Contains("'其他' AS 科室", plan.OtherSql!);
-        Assert.Contains("LIMIT 10, 18446744073709551615", plan.OtherSql);
+        Assert.Contains("LIMIT 10, 100000", plan.OtherSql); // 偏移后的行数上限取网关硬上限（ulong.MaxValue 在 Doris 上语法报错）
         Assert.True(plan.NeedOtherWhenFull);
     }
 
@@ -481,6 +481,7 @@ public class ChartSpecAndEngineTests
             s.Dimensions.Add(new ChartSpecDimension { Field = "月份" });
             s.Measures.Add(new ChartSpecMeasure { Field = "费用", Alias = "费用" });
             s.Compare = new ChartSpecCompare { YoyEnabled = true, DateField = "就诊日期" };
+            s.Sort = new ChartSpecSort { Field = "dimension", Dir = "asc" }; // 固定类别顺序，下面的断言按下标对齐
         });
 
         var rows = new List<Dictionary<string, object?>>
@@ -520,5 +521,172 @@ public class ChartSpecAndEngineTests
         Assert.Equal(80m, kpi.Yoy);
         Assert.Equal(20m, kpi.MomRate);
         Assert.Equal(50m, kpi.YoyRate);
+    }
+
+    // ---------- 无维度 / 默认排序（样例图表在 Doris 数据源上实测暴露） ----------
+
+    [Fact]
+    public void Reshape_Should_Emit_One_Point_Per_Measure_When_No_Dimension()
+    {
+        // KPI / 仪表盘不放行维度：整表聚合成一行，每个度量一条只有一个点的系列
+        var spec = NewSpec(s =>
+        {
+            s.Measures.Add(new ChartSpecMeasure { Field = "就诊号", Alias = "挂号人次" });
+            s.Measures.Add(new ChartSpecMeasure { Field = "患者", Alias = "患者人数" });
+        });
+        var rows = new List<Dictionary<string, object?>> { new() { ["挂号人次"] = 501m, ["患者人数"] = 185m } };
+
+        var result = ChartQueryEngine.Reshape(spec, "mysql", rows, null, null, null);
+
+        Assert.Equal(new[] { "合计" }, result.Categories);
+        Assert.Equal(2, result.Series.Count);
+        Assert.Equal(new List<object?> { 501m }, result.Series[0].Data);
+        Assert.Equal(new List<object?> { 185m }, result.Series[1].Data);
+
+        // 没有数据时也给一个空点，渲染端显示"-"而不是整体"暂无数据"
+        var empty = ChartQueryEngine.Reshape(spec, "mysql", new List<Dictionary<string, object?>>(), null, null, null);
+        Assert.Equal(2, empty.Series.Count);
+        Assert.All(empty.Series, s => Assert.Equal(new List<object?> { null }, s.Data));
+    }
+
+    [Fact]
+    public void Reshape_Should_Sort_By_First_Measure_Desc_By_Default()
+    {
+        var spec = NewSpec(s =>
+        {
+            s.Dimensions.Add(new ChartSpecDimension { Field = "科室" });
+            s.Measures.Add(new ChartSpecMeasure { Field = "人次", Alias = "人次" });
+            s.Measures.Add(new ChartSpecMeasure { Field = "费用", Alias = "费用" });
+            s.Sort = new ChartSpecSort { Field = "", Dir = "desc" }; // 设计器的默认值 = 未指定排序依据
+        });
+        var rows = new List<Dictionary<string, object?>>
+        {
+            new() { ["科室"] = "内科", ["人次"] = 10m, ["费用"] = 999m },
+            new() { ["科室"] = "外科", ["人次"] = 30m, ["费用"] = 1m },
+            new() { ["科室"] = "儿科", ["人次"] = null, ["费用"] = 5m }
+        };
+
+        var result = ChartQueryEngine.Reshape(spec, "mysql", rows, null, null, null);
+
+        Assert.Equal(new[] { "外科", "内科", "儿科" }, result.Categories); // 按第一个度量降序，空值最后
+        Assert.Equal(new List<object?> { 30m, 10m, null }, result.Series[0].Data);
+    }
+
+    [Fact]
+    public void Reshape_Should_Sort_Time_Series_Chronologically_By_Default()
+    {
+        var spec = NewSpec(s =>
+        {
+            s.Dimensions.Add(new ChartSpecDimension { Field = "月份", Granularity = "month" });
+            s.Measures.Add(new ChartSpecMeasure { Field = "人次", Alias = "人次" });
+            s.Sort = new ChartSpecSort { Field = "", Dir = "desc" };
+        });
+        var rows = new List<Dictionary<string, object?>> // 数据库返回的顺序是乱的
+        {
+            new() { ["月份"] = "2025-03", ["人次"] = 69m },
+            new() { ["月份"] = "2025-01", ["人次"] = 77m },
+            new() { ["月份"] = "2025-02", ["人次"] = 54m }
+        };
+
+        var result = ChartQueryEngine.Reshape(spec, "mysql", rows, null, null, null);
+
+        Assert.Equal(new[] { "2025-01", "2025-02", "2025-03" }, result.Categories);
+        Assert.Equal(new List<object?> { 77m, 54m, 69m }, result.Series[0].Data);
+    }
+
+    [Fact]
+    public void Reshape_Series_Should_Order_Categories_By_Total()
+    {
+        var spec = NewSpec(s =>
+        {
+            s.Dimensions.Add(new ChartSpecDimension { Field = "病区" });
+            s.SeriesDimension = new ChartSpecDimension { Field = "性别" };
+            s.Measures.Add(new ChartSpecMeasure { Field = "人次", Alias = "人次" });
+        });
+        var rows = new List<Dictionary<string, object?>>
+        {
+            new() { ["病区"] = "骨科病区", ["性别"] = "男", ["人次"] = 2m },
+            new() { ["病区"] = "骨科病区", ["性别"] = "女", ["人次"] = 4m },
+            new() { ["病区"] = "ICU病区", ["性别"] = "男", ["人次"] = 4m },
+            new() { ["病区"] = "ICU病区", ["性别"] = "女", ["人次"] = 7m },
+            new() { ["病区"] = "康复病区", ["性别"] = "男", ["人次"] = 4m },
+            new() { ["病区"] = "康复病区", ["性别"] = "女", ["人次"] = 3m }
+        };
+
+        var result = ChartQueryEngine.Reshape(spec, "mysql", rows, null, null, null);
+
+        // 类别按各系列合计降序：ICU 11、康复 7、骨科 6
+        Assert.Equal(new[] { "ICU病区", "康复病区", "骨科病区" }, result.Categories);
+        Assert.Equal(new List<object?> { 7m, 3m, 4m }, result.Series.First(s => s.Name == "女").Data);
+        Assert.Equal(new List<object?> { 4m, 4m, 2m }, result.Series.First(s => s.Name == "男").Data);
+    }
+
+    [Fact]
+    public void Reshape_Series_Should_Merge_Overflow_Values_Into_Other()
+    {
+        // 系列取值超过 MaxSeries(12)：前 12 个单独成系列，其余合并成"其他(n+)"，第 12 个不能被重复计入
+        var spec = NewSpec(s =>
+        {
+            s.Dimensions.Add(new ChartSpecDimension { Field = "月份" });
+            s.SeriesDimension = new ChartSpecDimension { Field = "科室" };
+            s.Measures.Add(new ChartSpecMeasure { Field = "人次", Alias = "人次" });
+        });
+        var rows = new List<Dictionary<string, object?>>();
+        for (var i = 14; i >= 1; i--)
+        {
+            rows.Add(new() { ["月份"] = "2026-01", ["科室"] = $"S{i:00}", ["人次"] = (decimal)i });
+            rows.Add(new() { ["月份"] = "2026-02", ["科室"] = $"S{i:00}", ["人次"] = (decimal)i * 10 });
+        }
+
+        var result = ChartQueryEngine.Reshape(spec, "mysql", rows, null, null, null);
+
+        Assert.Equal(13, result.Series.Count);
+        Assert.Equal(new[] { "S01", "S02" }, result.Series.Take(2).Select(s => s.Name));
+        Assert.Equal("其他(2+)", result.Series.Last().Name); // 只有 S13、S14 被合并
+        // 类别按合计降序：2026-02(130+140) 在前，2026-01(13+14) 在后
+        Assert.Equal(new List<object?> { 270m, 27m }, result.Series.Last().Data);
+        Assert.Equal(new List<object?> { 120m, 12m }, result.Series.First(s => s.Name == "S12").Data);
+    }
+
+    [Fact]
+    public void Build_Should_Sort_By_First_Measure_Ordinal_With_Multiple_Measures()
+    {
+        var spec = NewSpec(s =>
+        {
+            s.Dimensions.Add(new ChartSpecDimension { Field = "科室" });
+            s.Measures.Add(new ChartSpecMeasure { Field = "医生", Alias = "医生" });
+            s.Measures.Add(new ChartSpecMeasure { Field = "费用", Alias = "费用" });
+        });
+
+        // 列序：维度(1)、度量1(2)、度量2(3)；旧算法按"1 + 度量个数"算成了第 3 列
+        var plan = ChartQueryEngine.BuildPlan(spec, "SELECT 1", "mysql", null, Allowed);
+        Assert.Contains("ORDER BY 2 DESC", plan.MainSql);
+
+        var withSeries = NewSpec(s =>
+        {
+            s.Dimensions.Add(new ChartSpecDimension { Field = "科室" });
+            s.SeriesDimension = new ChartSpecDimension { Field = "医生" };
+            s.Measures.Add(new ChartSpecMeasure { Field = "费用" });
+        });
+        var plan2 = ChartQueryEngine.BuildPlan(withSeries, "SELECT 1", "mysql", null, Allowed);
+        Assert.Contains("ORDER BY 3 DESC", plan2.MainSql); // 维度(1)、系列(2)、度量(3)
+    }
+
+    [Fact]
+    public void Build_Time_Series_Should_Default_To_Dimension_Asc()
+    {
+        var spec = NewSpec(s =>
+        {
+            s.Dimensions.Add(new ChartSpecDimension { Field = "就诊月份", Granularity = "month" });
+            s.Measures.Add(new ChartSpecMeasure { Field = "费用" });
+            s.Sort = new ChartSpecSort { Field = "", Dir = "desc" }; // 未指定排序依据
+        });
+        var plan = ChartQueryEngine.BuildPlan(spec, "SELECT 1", "mysql", null, Allowed);
+        Assert.Contains("ORDER BY 1 ASC", plan.MainSql);
+
+        // 明确按度量排则尊重用户设置
+        spec.Sort = new ChartSpecSort { Field = "费用", Dir = "asc" };
+        plan = ChartQueryEngine.BuildPlan(spec, "SELECT 1", "mysql", null, Allowed);
+        Assert.Contains("ORDER BY 2 ASC", plan.MainSql);
     }
 }

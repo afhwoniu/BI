@@ -78,6 +78,7 @@ public static class ChartQueryEngine
 {
     private const int MaxSeries = 12;
     private const string OtherLabel = "其他";
+    private const string TotalLabel = "合计";
 
     private static readonly HashSet<string> AllowedAggs = new(StringComparer.OrdinalIgnoreCase)
         { "sum", "count", "count_distinct", "avg", "max", "min" };
@@ -267,9 +268,16 @@ public static class ChartQueryEngine
             (groupParts.Count > 0 ? $" GROUP BY {string.Join(", ", groupParts)}" : "");
 
         // ---------- 排序 + TOP N ----------
+        // 缺省排序：日期粒度维度按时间升序（趋势图），其余按第一个度量降序（排名/对比）
         var sort = spec.Sort;
+        var explicitField = !string.IsNullOrWhiteSpace(sort?.Field);
         var dir = SqlIdentifier.SanitizeOrderDirection(sort?.Dir) ?? "DESC";
         var ordinal = ResolveSortOrdinal(sort?.Field, dim.Field, measureAliases, seriesDim != null ? 2 : 1);
+        if (!explicitField && HasGrain(dim))
+        {
+            ordinal = 1;
+            dir = "ASC";
+        }
         plan.SortOrdinal = ordinal;
         plan.SortDir = dir;
 
@@ -295,7 +303,9 @@ public static class ChartQueryEngine
                 {
                     "sqlserver" => $"SELECT * FROM ({innerWithGroup}) __gw ORDER BY {ordinal} {dir} OFFSET {n} ROWS",
                     "postgres" => $"{orderedInner} OFFSET {n}",
-                    _ => $"{orderedInner} LIMIT {n}, 18446744073709551615"
+                    // 取 TOP N 之后的全部行：偏移量后的行数上限取网关硬上限。
+                    // 不能写 ulong.MaxValue（MySQL 官方写法），Doris 等按有符号整数解析会直接语法报错
+                    _ => $"{orderedInner} LIMIT {n}, {BusinessQueryRequest.HardMaxRows}"
                 };
                 // 剩余行折叠为一行"其他"：度量在剩余行上重新 SUM
                 var otherSelect = new List<string> { $"'{OtherLabel}' AS {dim.Field}" };
@@ -350,13 +360,33 @@ public static class ChartQueryEngine
         List<Dictionary<string, object?>> rows, Dictionary<string, object?>? otherRow,
         List<Dictionary<string, object?>>? yoyRows, List<Dictionary<string, object?>>? momRows)
     {
-        var result = new ChartQueryResultV2 { RawData = rows };
+        var result = new ChartQueryResultV2();
         var dim = spec.Dimensions.FirstOrDefault();
         var seriesDim = spec.SeriesDimension;
         var dialect = BusinessDbConnectionFactory.NormalizeType(dbType);
 
         if (dim == null)
+        {
+            // 无维度（KPI / 仪表盘）：整表聚合成一行，每个度量一条只有一个数据点的系列
+            var total = rows.FirstOrDefault() ?? new Dictionary<string, object?>();
+            result.RawData = rows;
+            result.Categories.Add(TotalLabel);
+            foreach (var m in spec.Measures)
+            {
+                var alias = MeasureAlias(m);
+                result.Series.Add(new SeriesDataV2
+                {
+                    Name = alias,
+                    Data = new List<object?> { total.TryGetValue(alias, out var v) ? v : null }
+                });
+            }
             return result;
+        }
+
+        // 排序兜底：派生表里的 ORDER BY 并非所有数据库都保证生效（Doris 会丢弃无 LIMIT 子查询里的排序），
+        // 取回后按图表定义的排序规则再排一次，保证输出顺序稳定
+        rows = SortRows(spec, rows, dim, seriesDim);
+        result.RawData = rows;
 
         string DimVal(Dictionary<string, object?> r) =>
             r.TryGetValue(dim.Field, out var v) ? v?.ToString() ?? string.Empty : string.Empty;
@@ -391,26 +421,32 @@ public static class ChartQueryEngine
         }
         else
         {
-            // 系列拆分：每 seriesDim 值一条系列
+            // 系列拆分：每 seriesDim 值一条系列；超过 MaxSeries 的取值合并成一条"其他(n+)"
             var categories = new List<string>();
             var seenCats = new HashSet<string>(StringComparer.Ordinal);
             var seriesValues = new List<string>();
             var seenSeries = new HashSet<string>(StringComparer.Ordinal);
             var cell = new Dictionary<string, object?>(); // "cat\u0001series" -> 度量值
+            var measureAlias = MeasureAlias(spec.Measures.FirstOrDefault() ?? new ChartSpecMeasure());
+            string SeriesVal(Dictionary<string, object?> r)
+                => r.TryGetValue(seriesDim.Field, out var svv) ? svv?.ToString() ?? "空" : "空";
 
+            var overflow = 0;
             foreach (var r in rows)
             {
                 var cat = DimVal(r);
-                var sv = r.TryGetValue(seriesDim.Field, out var svv) ? svv?.ToString() ?? "空" : "空";
+                var sv = SeriesVal(r);
                 if (seenCats.Add(cat) && cat.Length > 0) categories.Add(cat);
-                if (seenSeries.Add(sv) && seriesValues.Count < MaxSeries) seriesValues.Add(sv);
-                cell[$"{cat}\u0001{sv}"] = r.TryGetValue(MeasureAlias(spec.Measures.FirstOrDefault() ?? new ChartSpecMeasure()), out var v) ? v : null;
+                if (seenSeries.Add(sv))
+                {
+                    if (seriesValues.Count < MaxSeries) seriesValues.Add(sv);
+                    else overflow++;
+                }
+                cell[$"{cat}\u0001{sv}"] = r.TryGetValue(measureAlias, out var v) ? v : null;
             }
-            if (seriesValues.Count >= MaxSeries)
-                seriesValues.Add($"{OtherLabel}({seriesValues.Count - MaxSeries + 1}+)");
+            if (overflow > 0) seriesValues.Add($"{OtherLabel}({overflow}+)");
 
             result.Categories = categories;
-            var measureAlias = MeasureAlias(spec.Measures.FirstOrDefault() ?? new ChartSpecMeasure());
             foreach (var sv in seriesValues)
             {
                 var data = new List<object?>();
@@ -418,10 +454,10 @@ public static class ChartQueryEngine
                 {
                     if (sv.StartsWith(OtherLabel) && sv.Contains('+'))
                     {
-                        // 合并溢出系列：取所有未列入前 MaxSeries-1 个系列值的合计
-                        var known = seriesValues.Take(MaxSeries - 1).ToHashSet(StringComparer.Ordinal);
+                        // 合并溢出系列：取所有未单独列出的系列值在当前类别上的合计
+                        var known = new HashSet<string>(seriesValues.Where(x => !(x.StartsWith(OtherLabel) && x.Contains('+'))), StringComparer.Ordinal);
                         var overflowSum = rows
-                            .Where(r => !known.Contains(r.TryGetValue(seriesDim.Field, out var s2) ? s2?.ToString() ?? "空" : "空"))
+                            .Where(r => !known.Contains(SeriesVal(r)))
                             .Where(r => DimVal(r) == cat)
                             .Select(r => r.TryGetValue(measureAlias, out var v) ? v : null)
                             .OfType<IConvertible>().Select(x => x.ToDecimal(null)).Sum();
@@ -638,16 +674,93 @@ public static class ChartQueryEngine
 
     private static int ResolveSortOrdinal(string? sortField, string dimField, List<string> measureAliases, int seriesOffset)
     {
+        // 列序：维度(1)、[系列(2)]、度量…；seriesOffset = 系列列之后第一个度量的序号
+        var firstMeasure = 1 + seriesOffset;
         if (string.IsNullOrWhiteSpace(sortField) || sortField == "measure")
-            return 1 + measureAliases.Count + (seriesOffset - 1); // 第一个度量列
+            return firstMeasure; // 第一个度量列
         if (sortField == "dimension") return 1;
         // 度量别名或字段名匹配
         for (int i = 0; i < measureAliases.Count; i++)
             if (string.Equals(measureAliases[i], sortField, StringComparison.OrdinalIgnoreCase))
-                return 1 + measureAliases.Count + (seriesOffset - 1) + i;
+                return firstMeasure + i;
         if (string.Equals(sortField, dimField, StringComparison.OrdinalIgnoreCase))
             return 1;
-        return 1 + measureAliases.Count + (seriesOffset - 1); // 缺省按第一个度量
+        return firstMeasure; // 缺省按第一个度量
+    }
+
+    /// <summary>维度是否带有效的日期粒度</summary>
+    private static bool HasGrain(ChartSpecDimension dim)
+        => !string.IsNullOrWhiteSpace(dim.Granularity) && !string.Equals(dim.Granularity.Trim(), "none", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// 取回后的结果排序，规则与 BuildPlan 一致：指定按维度 → 按维度值；指定度量 → 按该度量；
+    /// 缺省 → 日期粒度维度按时间升序，其余按第一个度量降序。空值始终排在最后。
+    /// </summary>
+    private static List<Dictionary<string, object?>> SortRows(
+        ChartSpecV2 spec, List<Dictionary<string, object?>> rows, ChartSpecDimension dim, ChartSpecDimension? seriesDim)
+    {
+        if (rows.Count < 2) return rows;
+
+        var sortField = spec.Sort?.Field?.Trim();
+        var configured = !string.IsNullOrEmpty(sortField);
+        var defaultAsc = !configured && HasGrain(dim);
+        var byDim = defaultAsc
+            || (configured && (sortField == "dimension" || string.Equals(sortField, dim.Field, StringComparison.OrdinalIgnoreCase)));
+
+        string? measureAlias = null;
+        if (!byDim)
+        {
+            var target = configured
+                ? spec.Measures.FirstOrDefault(x => string.Equals(MeasureAlias(x), sortField, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(x.Field, sortField, StringComparison.OrdinalIgnoreCase))
+                : null;
+            measureAlias = MeasureAlias(target ?? spec.Measures.FirstOrDefault() ?? new ChartSpecMeasure());
+        }
+
+        var dir = defaultAsc ? "ASC" : (SqlIdentifier.SanitizeOrderDirection(spec.Sort?.Dir) ?? "DESC");
+        var ascending = string.Equals(dir, "ASC", StringComparison.OrdinalIgnoreCase);
+
+        string DimValue(Dictionary<string, object?> r, string field)
+            => r.TryGetValue(field, out var v) ? v?.ToString() ?? string.Empty : string.Empty;
+        decimal? MeasureValue(Dictionary<string, object?> r)
+            => measureAlias != null && r.TryGetValue(measureAlias, out var v) ? ToDecimal(v) : null;
+
+        if (seriesDim == null)
+        {
+            // 一行一个类别
+            if (byDim)
+            {
+                return (ascending
+                        ? rows.OrderBy(r => DimValue(r, dim.Field), StringComparer.Ordinal)
+                        : rows.OrderByDescending(r => DimValue(r, dim.Field), StringComparer.Ordinal))
+                    .ToList();
+            }
+            return (ascending
+                    ? rows.OrderBy(r => MeasureValue(r).HasValue ? 0 : 1).ThenBy(r => MeasureValue(r))
+                    : rows.OrderBy(r => MeasureValue(r).HasValue ? 0 : 1).ThenByDescending(r => MeasureValue(r)))
+                .ToList();
+        }
+
+        // 系列拆分：类别按维度值（或该类别各系列的合计）排序，类别内按系列值排序
+        var groups = rows.GroupBy(r => DimValue(r, dim.Field)).ToList();
+        IOrderedEnumerable<IGrouping<string, Dictionary<string, object?>>> orderedGroups;
+        if (byDim)
+        {
+            orderedGroups = ascending
+                ? groups.OrderBy(g => g.Key, StringComparer.Ordinal)
+                : groups.OrderByDescending(g => g.Key, StringComparer.Ordinal);
+        }
+        else
+        {
+            // 全空的类别排最后
+            var nonEmptyFirst = groups.OrderBy(g => g.Any(r => MeasureValue(r).HasValue) ? 0 : 1);
+            orderedGroups = ascending
+                ? nonEmptyFirst.ThenBy(g => g.Sum(r => MeasureValue(r) ?? 0))
+                : nonEmptyFirst.ThenByDescending(g => g.Sum(r => MeasureValue(r) ?? 0));
+        }
+        return orderedGroups
+            .SelectMany(g => g.OrderBy(r => DimValue(r, seriesDim.Field), StringComparer.Ordinal))
+            .ToList();
     }
 
     /// <summary>把筛选参数值解析为日期（JsonElement 传入时多为字符串）</summary>

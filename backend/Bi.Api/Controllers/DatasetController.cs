@@ -74,18 +74,24 @@ public partial class DatasetController : ControllerBase
             SqlText = ds.SqlText,
             ParamSchema = ds.ParamSchema,
             Remark = ds.Remark,
-            Fields = ds.Fields.OrderBy(f => f.SortOrder).Select(f => new DatasetFieldDto
-            {
-                Id = f.Id,
-                FieldName = f.FieldName,
-                FieldAlias = f.FieldAlias,
-                DataType = f.DataType,
-                Role = f.Role,
-                AggType = f.AggType,
-                SortOrder = f.SortOrder
-            }).ToList()
+            Fields = ds.Fields.OrderBy(f => f.SortOrder).Select(ToFieldDto).ToList()
         }));
     }
+
+    /// <summary>字段实体 → DTO（含数值格式/说明/可筛选：详情接口要原样带回，否则编辑保存会冲掉）</summary>
+    private static DatasetFieldDto ToFieldDto(DatasetField f) => new()
+    {
+        Id = f.Id,
+        FieldName = f.FieldName,
+        FieldAlias = f.FieldAlias,
+        DataType = f.DataType,
+        Role = f.Role,
+        AggType = f.AggType,
+        SortOrder = f.SortOrder,
+        ValueFormat = f.ValueFormat,
+        Description = f.Description,
+        IsFilterable = f.IsFilterable
+    };
 
     /// <summary>
     /// 新增数据集
@@ -154,27 +160,81 @@ public partial class DatasetController : ControllerBase
         entity.Remark = dto.Remark;
         entity.UpdatedAt = DateTime.UtcNow;
 
-        // 更新字段：先删后加
-        _db.DatasetFields.RemoveRange(entity.Fields);
-        if (dto.Fields != null && dto.Fields.Count > 0)
+        // 更新字段：按字段名合并。请求里没出现的字段删除；同名字段就地更新（Id 保持不变），
+        // 并保留请求里没带的设置（数值格式/说明/是否可筛选），避免编辑一次数据集就把这些列冲掉
+        var incoming = dto.Fields ?? new List<DatasetFieldDto>();
+        var byName = entity.Fields.ToDictionary(f => f.FieldName, StringComparer.OrdinalIgnoreCase);
+        var kept = new HashSet<DatasetField>();
+        var order = 0;
+        foreach (var f in incoming)
         {
-            var fields = dto.Fields.Select((f, i) => new DatasetField
+            if (string.IsNullOrWhiteSpace(f.FieldName)) continue;
+            if (!byName.TryGetValue(f.FieldName.Trim(), out var field))
             {
-                DatasetId = entity.Id,
-                FieldName = f.FieldName,
-                FieldAlias = f.FieldAlias,
-                DataType = f.DataType,
-                Role = f.Role,
-                AggType = f.AggType,
-                SortOrder = i,
-                CreatedAt = DateTime.UtcNow,
-                UpdatedAt = DateTime.UtcNow
-            }).ToList();
-            _db.DatasetFields.AddRange(fields);
+                field = new DatasetField { DatasetId = entity.Id, FieldName = f.FieldName.Trim(), CreatedAt = DateTime.UtcNow };
+                _db.DatasetFields.Add(field);
+            }
+
+            field.FieldAlias = f.FieldAlias;
+            field.DataType = f.DataType ?? string.Empty;
+            field.Role = string.IsNullOrEmpty(f.Role) ? "dim" : f.Role;
+            field.AggType = string.IsNullOrEmpty(f.AggType) ? "none" : f.AggType;
+            field.SortOrder = order++;
+            field.UpdatedAt = DateTime.UtcNow;
+            if (f.ValueFormat != null) field.ValueFormat = f.ValueFormat;
+            if (f.Description != null) field.Description = f.Description;
+            if (f.IsFilterable.HasValue) field.IsFilterable = f.IsFilterable.Value;
+            kept.Add(field);
         }
+
+        var removedFields = entity.Fields.Except(kept).ToList();
+        if (removedFields.Count > 0) _db.DatasetFields.RemoveRange(removedFields);
 
         await _db.SaveChangesAsync();
         return Ok(ApiResponse<bool>.Success(true));
+    }
+
+    /// <summary>
+    /// 修改单个字段的设置（角色/聚合/别名/格式/说明），不影响数据集的其他字段。
+    /// 设计器里行内切换字段角色用；角色只接受 dim / measure / date。
+    /// </summary>
+    [HttpPut("{id}/fields/{fieldId}")]
+    public async Task<ActionResult<ApiResponse<DatasetFieldDto>>> UpdateField(long id, long fieldId, [FromBody] DatasetFieldPatchDto dto)
+    {
+        var field = await _db.DatasetFields.FirstOrDefaultAsync(f => f.Id == fieldId && f.DatasetId == id);
+        if (field == null)
+            return Ok(ApiResponse<DatasetFieldDto>.Fail("字段不存在", 404));
+
+        if (!string.IsNullOrEmpty(dto.Role))
+        {
+            var role = dto.Role.Trim().ToLowerInvariant();
+            if (role is not ("dim" or "measure" or "date"))
+                return Ok(ApiResponse<DatasetFieldDto>.Fail("字段角色只能是 dim / measure / date"));
+            field.Role = role;
+        }
+
+        if (!string.IsNullOrEmpty(dto.AggType))
+        {
+            var agg = dto.AggType.Trim().ToLowerInvariant();
+            if (!SqlIdentifier.TryNormalizeAggregate(agg, out _) && agg != "none" && agg != "count_distinct")
+                return Ok(ApiResponse<DatasetFieldDto>.Fail("聚合方式不合法"));
+            field.AggType = agg;
+        }
+        else if (!string.IsNullOrEmpty(dto.Role) && field.Role != "measure")
+        {
+            // 整列改成维度/日期：默认聚合没有意义，除非请求里明确给了
+            field.AggType = "none";
+        }
+
+        if (dto.FieldAlias != null)
+            field.FieldAlias = string.IsNullOrWhiteSpace(dto.FieldAlias) ? field.FieldName : dto.FieldAlias.Trim();
+        if (dto.ValueFormat != null) field.ValueFormat = dto.ValueFormat;
+        if (dto.Description != null) field.Description = dto.Description;
+        if (dto.IsFilterable.HasValue) field.IsFilterable = dto.IsFilterable.Value;
+        field.UpdatedAt = DateTime.UtcNow;
+
+        await _db.SaveChangesAsync();
+        return Ok(ApiResponse<DatasetFieldDto>.Success(ToFieldDto(field)));
     }
 
     /// <summary>
@@ -229,26 +289,9 @@ public partial class DatasetController : ControllerBase
                 UserId = CurrentUser.Id(HttpContext)
             });
 
-            // 底层列注释映射（输出列名 → 注释），用于中文名推断；失败时静默降级为字段名
-            var commentMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            try
-            {
-                var tableNames = SqlFieldExtractor.ExtractTableNames(dataset.SqlText).Take(5);
-                foreach (var table in tableNames)
-                {
-                    var columns = await _schemaService.GetColumnsAsync(datasource.Id, table);
-                    foreach (var col in columns)
-                    {
-                        if (string.IsNullOrWhiteSpace(col.Comment)) continue;
-                        if (!commentMap.ContainsKey(col.Name.Trim()))
-                            commentMap[col.Name.Trim()] = col.Comment.Trim();
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "底层列注释获取失败（中文名推断降级为字段名）: datasetId={DatasetId}", dataset.Id);
-            }
+            // 底层列注释映射（输出列名 → 注释），用于中文名推断；取不到时降级为字段名
+            var commentMap = await DatasetFieldInference.LoadCommentMapAsync(
+                _schemaService, datasource.Id, dataset.SqlText, _logger);
 
             var existing = dataset.Fields.ToDictionary(f => f.FieldName, StringComparer.OrdinalIgnoreCase);
             var synced = new List<DatasetField>();
@@ -272,19 +315,21 @@ public partial class DatasetController : ControllerBase
                 {
                     // 新列：语义推断（角色/聚合）+ 中文别名（列注释）
                     var samples = result.Rows.Select(r => r.TryGetValue(colName, out var v) ? v : null).ToList();
-                    var (role, agg) = DatasetFieldInference.InferRoleAndAgg(colType, colName, samples);
-                    commentMap.TryGetValue(colName, out var comment);
+                    commentMap.TryGetValue(colName, out var rawComment);
+                    // 注释里的取值说明（"性别代码 sys_codeitems.collectcode=01_102"）不参与语义判断，也不进中文名
+                    var semantic = DatasetFieldInference.StripCommentNoise(rawComment);
+                    var (role, agg) = DatasetFieldInference.InferRoleAndAgg(colType, colName, samples, semantic);
 
                     synced.Add(new DatasetField
                     {
                         DatasetId = dataset.Id,
                         FieldName = colName,
-                        FieldAlias = string.IsNullOrEmpty(comment) ? colName : comment,
+                        FieldAlias = string.IsNullOrEmpty(semantic) ? colName : semantic.Trim(),
                         DataType = colType,
                         Role = role,
                         AggType = agg,
                         IsFilterable = true,
-                        Description = comment,
+                        Description = string.IsNullOrEmpty(rawComment) ? null : rawComment.Trim(),
                         SortOrder = i,
                         CreatedAt = DateTime.UtcNow,
                         UpdatedAt = DateTime.UtcNow
@@ -311,19 +356,7 @@ public partial class DatasetController : ControllerBase
 
             return Ok(ApiResponse<List<DatasetFieldDto>>.Success(synced
                 .OrderBy(f => f.SortOrder)
-                .Select(f => new DatasetFieldDto
-                {
-                    Id = f.Id,
-                    FieldName = f.FieldName,
-                    FieldAlias = f.FieldAlias,
-                    DataType = f.DataType,
-                    Role = f.Role,
-                    AggType = f.AggType,
-                    SortOrder = f.SortOrder,
-                    ValueFormat = f.ValueFormat,
-                    Description = f.Description,
-                    IsFilterable = f.IsFilterable
-                }).ToList(), $"字段同步完成：新增 {added}，移除 {removed}，共 {synced.Count} 个字段"));
+                .Select(ToFieldDto).ToList(), $"字段同步完成：新增 {added}，移除 {removed}，共 {synced.Count} 个字段"));
         }
         catch (BusinessSqlRejectException ex)
         {
@@ -372,7 +405,7 @@ public partial class DatasetController : ControllerBase
             var preview = new DatasetPreviewResult();
             for (int i = 0; i < result.Columns.Count; i++)
             {
-                preview.Columns.Add(new Bi.Api.Models.ColumnInfo
+                preview.Columns.Add(new ColumnInfo
                 {
                     Name = result.Columns[i],
                     DataType = i < result.ColumnTypes.Count ? result.ColumnTypes[i] : ""

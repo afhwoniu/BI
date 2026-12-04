@@ -58,11 +58,6 @@ public class SysRole : BaseEntity
 public class DataRule : BaseEntity
 {
     /// <summary>
-    /// 规则ID
-    /// </summary>
-    public long Id { get; set; }
-
-    /// <summary>
     /// 所属角色ID
     /// </summary>
     public long RoleId { get; set; }

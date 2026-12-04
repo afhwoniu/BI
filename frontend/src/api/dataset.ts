@@ -114,3 +114,21 @@ export function syncDatasetFields(id: number) {
   return request.post<DatasetField[]>(`/dataset/${id}/sync-fields`)
 }
 
+export interface DatasetFieldPatch {
+  role?: 'dim' | 'measure' | 'date'
+  aggType?: string
+  fieldAlias?: string
+}
+
+/**
+ * 修改单个字段设置（角色/聚合/别名），不影响数据集的其他字段。
+ * 失败时不弹全局提示，返回 code=HTTP状态码，由调用方决定是否降级。
+ */
+export async function updateDatasetField(datasetId: number, fieldId: number, patch: DatasetFieldPatch) {
+  try {
+    return await request.put<boolean>(`/dataset/${datasetId}/fields/${fieldId}`, patch, { skipErrorToast: true })
+  } catch (e: any) {
+    return { code: e?.response?.status || -1, message: e?.response?.data?.message || '请求失败', data: false } as const
+  }
+}
+

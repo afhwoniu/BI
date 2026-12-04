@@ -10,6 +10,13 @@ export interface ApiResponse<T = any> {
   data: T
 }
 
+declare module 'axios' {
+  export interface AxiosRequestConfig {
+    /** 请求失败时不弹全局错误提示，由调用方自行处理 */
+    skipErrorToast?: boolean
+  }
+}
+
 // 创建axios实例
 const instance = axios.create({
   baseURL: '/api/v1',
@@ -32,6 +39,10 @@ instance.interceptors.request.use(
 instance.interceptors.response.use(
   (response) => response.data,
   (error) => {
+    // 调用方自行处理失败（如降级为本地生效）时不弹通用提示；登录过期仍走统一登出
+    if (error.config?.skipErrorToast && error.response?.status !== 401) {
+      return Promise.reject(error)
+    }
     if (error.response?.status === 401) {
       const url: string = error.config?.url || ''
       // 门户发布访问的业务 401（需登录/密码错误/无权限）：由页面自行展示，不触发登出跳转
