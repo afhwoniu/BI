@@ -21,6 +21,7 @@
         </el-button>
       </div>
       <div class="right">
+        <el-button @click="filterDialogVisible = true">筛选器{{ filterRoles.length ? `（${filterRoles.length}）` : '' }}</el-button>
         <el-button type="primary" @click="handleSave" :loading="saving">保存</el-button>
       </div>
     </div>
@@ -97,6 +98,22 @@
                 <el-input v-model="selectedItem.imageUrl" placeholder="图片地址" />
               </el-form-item>
             </template>
+            <template v-if="selectedItem.itemType === 'chart' && filterRoles.length > 0">
+              <el-divider content-position="left">筛选绑定</el-divider>
+              <el-form-item v-for="fr in filterRoles" :key="fr.id" :label="fr.label">
+                <el-select
+                  :model-value="bindingsOf(selectedItem)[fr.id] || ''"
+                  placeholder="自动（按数据集参数字段映射）"
+                  clearable
+                  filterable
+                  :loading="bindingsLoading"
+                  @update:model-value="(v: string) => setBinding(selectedItem!, fr.id, v)"
+                >
+                  <el-option v-for="f in chartFieldsOf(selectedItem!)" :key="f.id" :label="f.fieldAlias || f.fieldName" :value="f.fieldName" />
+                </el-select>
+              </el-form-item>
+              <p class="binding-hint">标准角色（时间/机构/科室/医生）不绑定也能按数据集的参数字段映射自动匹配；绑定后以绑定为准。</p>
+            </template>
           </el-form>
         </template>
         <div v-else class="no-selection">
@@ -104,6 +121,53 @@
         </div>
       </div>
     </div>
+
+    <!-- 筛选器编辑弹窗（报表级参数，阶段5 参数统一） -->
+    <el-dialog v-model="filterDialogVisible" title="报表筛选器（参数角色）" width="560px">
+      <el-alert type="info" :closable="false" style="margin-bottom: 12px">
+        <template #title>
+          机构/科室取值是组织节点，服务端翻译成业务取值并核对数据范围；URL 参数 ?f.角色ID=值 也可以驱动这些筛选器。
+        </template>
+      </el-alert>
+      <el-empty v-if="filterRoles.length === 0" description="还没有筛选器" :image-size="60" />
+      <div v-for="(filter, idx) in filterRoles" :key="filter.id" class="report-filter-config">
+        <div class="filter-row">
+          <el-input v-model="filter.label" placeholder="显示标签" size="small" />
+          <el-icon class="remove-btn" @click="filterRoles.splice(idx, 1)"><Close /></el-icon>
+        </div>
+        <div class="filter-grid">
+          <el-select v-model="filter.role" size="small" placeholder="角色">
+            <el-option v-for="r in roleOptions" :key="r.value" :label="`角色：${r.label}`" :value="r.value" />
+          </el-select>
+          <el-select v-model="filter.type" size="small" placeholder="控件">
+            <el-option label="输入框" value="input" />
+            <el-option label="下拉选择" value="select" />
+            <el-option label="日期" value="date" />
+            <el-option label="日期范围" value="daterange" />
+          </el-select>
+        </div>
+        <el-input
+          v-if="filter.type === 'select'"
+          :model-value="Array.isArray(filter.options) ? filter.options.join(',') : (filter.options || '')"
+          @update:model-value="(v: string) => filter.options = v.split(',')"
+          placeholder="静态选项，逗号分隔（机构/科室自动用组织树）"
+          size="small"
+          style="margin-top: 4px"
+        />
+        <div class="filter-flags">
+          <el-checkbox v-model="filter.required" size="small">必填</el-checkbox>
+          <el-checkbox v-if="filter.type === 'select' || filter.role === 'org' || filter.role === 'dept'" v-model="filter.multi" size="small">多选</el-checkbox>
+        </div>
+        <el-select v-model="filter.defaultSource" size="small" style="width: 100%; margin-top: 4px" placeholder="默认值">
+          <el-option v-for="o in defaultSourceOptions.filter(o => filterDefaultApplies(filter, o.value))" :key="o.value" :label="o.label" :value="o.value" />
+        </el-select>
+        <el-input v-if="filter.defaultSource === 'fixed'" v-model="filter.defaultValue" placeholder="默认值（多值逗号分隔；机构/科室填组织节点ID）" size="small" style="margin-top: 4px" />
+      </div>
+      <el-button type="primary" link size="small" :icon="Plus" @click="addFilterRole">添加筛选器</el-button>
+      <template #footer>
+        <el-button @click="filterDialogVisible = false">关闭</el-button>
+      </template>
+    </el-dialog>
 
     <!-- 图表选择器弹窗 -->
     <el-dialog v-model="showChartPicker" title="选择图表" width="600px">
@@ -127,14 +191,92 @@ import {
   saveReportPage, 
   saveReportItem,
   deleteReportItem,
+  parseReportConfig,
   type ReportDetail, 
   type ReportPage, 
-  type ReportItem 
+  type ReportItem,
+  type ReportFilterRole
 } from '@/api/report'
-import { getChartList, type Chart } from '@/api/chart'
+import { getChartList, getChartDetail, type Chart } from '@/api/chart'
+import { getDatasetDetail, type DatasetField } from '@/api/dataset'
+import { Close } from '@element-plus/icons-vue'
 
 const route = useRoute()
 const reportId = Number(route.params.id)
+
+// ---------- 阶段5 参数统一：报表级筛选角色与元素绑定 ----------
+const filterDialogVisible = ref(false)
+const filterRoles = ref<ReportFilterRole[]>([])
+const roleOptions = [
+  { label: '自定义', value: 'custom' },
+  { label: '时间', value: 'time' },
+  { label: '机构', value: 'org' },
+  { label: '科室', value: 'dept' },
+  { label: '医生', value: 'doctor' }
+]
+const defaultSourceOptions = [
+  { label: '不设默认值', value: '' },
+  { label: '固定值', value: 'fixed' },
+  { label: '当前用户组织', value: 'currentUserOrg' },
+  { label: '本月', value: 'currentMonth' }
+]
+
+function filterDefaultApplies(filter: ReportFilterRole, source: string): boolean {
+  if (!source) return true
+  if (source === 'currentMonth') return filter.type === 'date' || filter.type === 'daterange'
+  if (source === 'currentUserOrg' || source === 'currentUserDept') return filter.role === 'org' || filter.role === 'dept'
+  return true
+}
+
+function addFilterRole() {
+  filterRoles.value.push({ id: `fr_${Date.now()}`, label: '新筛选器', role: 'custom', type: 'input', options: [] })
+}
+
+/** 元素的筛选绑定（configJson.bindings） */
+function bindingsOf(item: ReportItem): Record<string, string> {
+  try {
+    return JSON.parse(item.configJson || '{}')?.bindings || {}
+  } catch { return {} }
+}
+
+function setBinding(item: ReportItem, roleId: string, field: string) {
+  const config = bindingsOf(item)
+  if (field) config[roleId] = field
+  else delete config[roleId]
+  item.configJson = JSON.stringify({ bindings: config })
+  loadChartFields(item)
+}
+
+/** 图表的数据集字段（绑定下拉用，按图表缓存） */
+const chartFieldsCache = ref<Map<number, DatasetField[]>>(new Map())
+const bindingsLoading = ref(false)
+
+function chartFieldsOf(item: ReportItem): DatasetField[] {
+  if (!item.chartId) return []
+  return chartFieldsCache.value.get(item.chartId) || []
+}
+
+async function loadChartFields(item: ReportItem) {
+  if (!item.chartId || chartFieldsCache.value.has(item.chartId)) return
+  bindingsLoading.value = true
+  try {
+    const chartRes = await getChartDetail(item.chartId)
+    const datasetId = chartRes.data?.datasetId
+    if (datasetId) {
+      const dsRes = await getDatasetDetail(datasetId)
+      chartFieldsCache.value.set(item.chartId, dsRes.data?.fields || [])
+    }
+  } catch (e) {
+    console.warn('加载图表字段失败', e)
+  } finally {
+    bindingsLoading.value = false
+  }
+}
+
+// 选中图表元素时预取字段（绑定下拉用）
+watch(() => selectedItem.value?.chartId, (chartId) => {
+  if (chartId && selectedItem.value?.itemType === 'chart') loadChartFields(selectedItem.value)
+})
 
 const loading = ref(false)
 const saving = ref(false)
@@ -178,6 +320,7 @@ async function loadReport() {
       if (res.data.pages.length === 0) {
         report.value.pages = [{ id: 0, title: '第1页', sortOrder: 1, configJson: '{}', items: [] }]
       }
+      filterRoles.value = parseReportConfig(report.value.configJson || '{}').filterRoles
     }
   } catch (e) {
     console.error(e)
@@ -239,6 +382,7 @@ function handleSelectChart(row: Chart) {
   currentPage.value.items.push(newItem)
   selectedItemIndex.value = currentPage.value.items.length - 1
   showChartPicker.value = false
+  loadChartFields(newItem)
   ElMessage.success(`已添加图表: ${row.name}`)
 }
 
@@ -268,11 +412,15 @@ function getItemStyle(item: ReportItem) {
 async function handleSave() {
   saving.value = true
   try {
-    // 保存报表基本信息
+    // 保存报表基本信息（ConfigJson 并入筛选角色，保留其他键）
+    let reportConfig: Record<string, any> = {}
+    try { reportConfig = JSON.parse(report.value.configJson || '{}') } catch { /* 保持空 */ }
+    reportConfig.version = 2
+    reportConfig.filterRoles = filterRoles.value
     await updateReport(reportId, {
       name: report.value.name,
       reportType: report.value.reportType,
-      configJson: report.value.configJson,
+      configJson: JSON.stringify(reportConfig),
       remark: report.value.remark
     })
     // 保存各页面和元素
@@ -294,6 +442,7 @@ async function handleSave() {
           imageUrl: item.imageUrl,
           layoutJson: item.layoutJson,
           styleJson: item.styleJson,
+          configJson: item.configJson,
           sortOrder: item.sortOrder
         })
         item.id = itemRes.data.id
@@ -334,5 +483,12 @@ async function handleSave() {
 .property-panel { width: 260px; background: #fff; border-left: 1px solid #e0e0e0; padding: 16px; overflow-y: auto; }
 .property-panel h4 { margin: 0 0 16px 0; font-size: 14px; color: #333; }
 .no-selection { color: #999; text-align: center; padding-top: 40px; }
+.binding-hint { font-size: 12px; color: #909399; line-height: 1.5; margin: 4px 0 0; }
+.report-filter-config { background: #f5f7fa; border: 1px solid #e4e7ed; border-radius: 6px; padding: 10px; margin-bottom: 10px; }
+.report-filter-config .filter-row { display: flex; align-items: center; gap: 8px; }
+.report-filter-config .filter-row .remove-btn { cursor: pointer; color: #909399; }
+.report-filter-config .filter-row .remove-btn:hover { color: #f56c6c; }
+.report-filter-config .filter-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; margin-top: 4px; }
+.report-filter-config .filter-flags { display: flex; gap: 12px; margin-top: 4px; }
 </style>
 

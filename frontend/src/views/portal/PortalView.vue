@@ -90,12 +90,31 @@
 import { ref, computed, watch, onMounted } from 'vue'
 import { useRoute } from 'vue-router'
 import { viewByToken, queryByToken } from '@/api/menu'
-import type { ChartQueryResult } from '@/api/chart'
+import type { ChartParam, ChartQueryResult } from '@/api/chart'
 import ChartRenderer from '@/components/chart/ChartRenderer.vue'
 
 const route = useRoute()
 // 取计算值：应用内从一个分享直接切到另一个分享时路由记录不变、只有 token 变化，组件会被复用
 const token = computed(() => String(route.params.token || ''))
+
+// ---------- 阶段5 参数统一：URL 语义参数（?f.time=…&f.org=<节点ID>&f.dept=<节点ID>…） ----------
+const urlParamKeys = ['time', 'org', 'dept', 'doctor', 'patient'] as const
+
+function collectUrlParams(): ChartParam[] {
+  const result: ChartParam[] = []
+  for (const key of urlParamKeys) {
+    const raw = route.query[`f.${key}`]
+    if (typeof raw === 'string' && raw) {
+      result.push({
+        key: `f_${key}`,
+        role: key,
+        value: key === 'time' ? raw.split(',') : (raw.includes(',') ? raw.split(',').filter(Boolean) : raw),
+        label: key
+      })
+    }
+  }
+  return result
+}
 
 const loading = ref(false)
 const needPassword = ref(false)
@@ -110,8 +129,9 @@ const chartTypeById = ref<Map<number, string>>(new Map())
 async function fetchChartData(chartId: number, chartType?: string) {
   if (chartData.value.has(chartId)) return
   try {
-    const res = await queryByToken(token.value, chartId, undefined, password.value || undefined)
+    const res = await queryByToken(token.value, chartId, undefined, password.value || undefined, collectUrlParams())
     if (res.code === 0 && res.data) {
+      if (res.data.pendingParams?.length) return // 门户的 URL 参数不带必填，防御性处理
       chartData.value.set(chartId, res.data)
       if (res.data.specJson) chartSpec.value.set(chartId, JSON.parse(res.data.specJson))
       if (chartType) chartTypeById.value.set(chartId, chartType)

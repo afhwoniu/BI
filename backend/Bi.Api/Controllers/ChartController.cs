@@ -26,15 +26,18 @@ public class ChartController : ControllerBase
     private readonly IChartCacheService _cacheService;
     private readonly IBusinessSqlGateway _sqlGateway;
     private readonly Bi.Application.Permissions.IDataPermissionService _dataPermission;
+    private readonly ChartParamResolver _chartParamResolver;
     private readonly ILogger<ChartController> _logger;
 
     public ChartController(BiDbContext db, IChartCacheService cacheService, IBusinessSqlGateway sqlGateway,
-        Bi.Application.Permissions.IDataPermissionService dataPermission, ILogger<ChartController> logger)
+        Bi.Application.Permissions.IDataPermissionService dataPermission, ChartParamResolver chartParamResolver,
+        ILogger<ChartController> logger)
     {
         _db = db;
         _cacheService = cacheService;
         _sqlGateway = sqlGateway;
         _dataPermission = dataPermission;
+        _chartParamResolver = chartParamResolver;
         _logger = logger;
     }
 
@@ -223,9 +226,20 @@ public class ChartController : ControllerBase
                 .ToList() ?? new List<ChartFilterSpec>();
 
             // ★ 数据权限：当前账号受数据范围限制时，约束作为强制筛选追加；落不到数据集的输出列上就拒绝（不会跳过这一条）
-            var rowDecision = await ChartRowPermission.ApplyAsync(_dataPermission, ds, userId, external, HttpContext.RequestAborted);
+            var userFilters = await _dataPermission.GetUserFiltersAsync(userId, HttpContext.RequestAborted);
+            var rowDecision = ChartRowPermission.Apply(userFilters, ds, external);
             if (rowDecision.Denied)
                 return Ok(ApiResponse<ChartQueryResult>.Fail(rowDecision.Reason!));
+
+            // ★ 参数（阶段5 参数统一）：服务端解析成字段筛选。机构/科室传组织节点ID并核对数据范围（越出即拒绝）；
+            //   必填参数缺失时返回"待选择"，不查询全量
+            var paramOutcome = await _chartParamResolver.ResolveAsync(
+                dto?.Params?.Select(p => p.ToInput()).ToList(), ds, userFilters, userId, HttpContext.RequestAborted);
+            if (paramOutcome.Error != null)
+                return Ok(ApiResponse<ChartQueryResult>.Fail(paramOutcome.Error));
+            external.AddRange(paramOutcome.Filters);
+            if (paramOutcome.HasPending)
+                return Ok(ApiResponse<ChartQueryResult>.Success(new ChartQueryResult { PendingParams = paramOutcome.Pending }));
 
             var plan = ChartQueryEngine.BuildPlan(spec, ds.SqlText, datasource.Type, external, allowedFields,
                 userId: userId, chartId: id, datasourceId: datasource.Id);
@@ -361,9 +375,19 @@ public class ChartController : ControllerBase
                 .ToList() ?? new List<ChartFilterSpec>();
 
             // ★ 数据权限：草稿预览与正式查询同一套行级约束（之前这里没有任何过滤）
-            var rowDecision = await ChartRowPermission.ApplyAsync(_dataPermission, dataset, userId, external, HttpContext.RequestAborted);
+            var userFilters = await _dataPermission.GetUserFiltersAsync(userId, HttpContext.RequestAborted);
+            var rowDecision = ChartRowPermission.Apply(userFilters, dataset, external);
             if (rowDecision.Denied)
                 return Ok(ApiResponse<ChartQueryResult>.Fail(rowDecision.Reason!));
+
+            // ★ 参数：与正式查询同一套解析（必填缺失 → "待选择"）
+            var paramOutcome = await _chartParamResolver.ResolveAsync(
+                dto.Params?.Select(p => p.ToInput()).ToList(), dataset, userFilters, userId, HttpContext.RequestAborted);
+            if (paramOutcome.Error != null)
+                return Ok(ApiResponse<ChartQueryResult>.Fail(paramOutcome.Error));
+            external.AddRange(paramOutcome.Filters);
+            if (paramOutcome.HasPending)
+                return Ok(ApiResponse<ChartQueryResult>.Success(new ChartQueryResult { PendingParams = paramOutcome.Pending }));
 
             var plan = ChartQueryEngine.BuildPlan(spec, dataset.SqlText, dataset.Datasource.Type, external, allowedFields,
                 userId: userId, datasourceId: dataset.Id);
@@ -496,6 +520,9 @@ public class ChartPreviewDto
 
     /// <summary>外部筛选条件</summary>
     public List<FilterCondition>? Filters { get; set; }
+
+    /// <summary>参数（阶段5 参数统一），与 /chart/{id}/query 同一套解析</summary>
+    public List<ChartParamDto>? Params { get; set; }
 }
 
 /// <summary>图表引用位置</summary>

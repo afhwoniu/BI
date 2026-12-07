@@ -5,7 +5,7 @@ import { ElMessage } from 'element-plus'
 import { PieChart, Close, Plus, Rank, FullScreen, RefreshRight, Lock, Unlock, DataAnalysis } from '@element-plus/icons-vue'
 import * as echarts from 'echarts'
 import { getChartList, getChartDetail, queryChart, type Chart } from '@/api/chart'
-import type { DatasetField } from '@/api/dataset'
+import { getDatasetList, getDatasetDetail, type DatasetField } from '@/api/dataset'
 import { getPanelDetail, createPanel, updatePanel, parsePanelConfig, parseItemBindings, type PanelItem, type PanelItemUpdate, type FilterRole } from '@/api/panel'
 
 // 使用 grid-layout-plus (Vue 3 兼容版)
@@ -27,6 +27,47 @@ const form = ref({
 // 筛选器角色（面板级逻辑筛选；字段在子项上绑定）
 const filterRoles = ref<FilterRole[]>([])
 const linkageEnabled = ref(true)
+
+// ---------- 阶段5 参数统一：筛选角色的高级属性 ----------
+const datasetOptions = ref<Array<{ id: number; name: string }>>([])
+const datasetFieldCache = ref<Map<number, DatasetField[]>>(new Map())
+const optionsFieldLoading = ref(false)
+
+const defaultSourceOptions = [
+  { label: '不设默认值', value: '' },
+  { label: '固定值', value: 'fixed' },
+  { label: '当前用户组织', value: 'currentUserOrg' },
+  { label: '本月', value: 'currentMonth' }
+]
+
+async function loadDatasetOptionsForFilter() {
+  if (datasetOptions.value.length > 0) return
+  try {
+    const res = await getDatasetList()
+    if (res.code === 0) datasetOptions.value = (res.data || []).map(d => ({ id: d.id, name: d.name }))
+  } catch (e) {
+    console.warn('加载数据集失败', e)
+  }
+}
+
+async function onOptionsDatasetChange(filter: FilterRole, datasetId: number | undefined) {
+  filter.optionsDatasetId = datasetId
+  filter.optionsField = ''
+  if (!datasetId) return
+  if (!datasetFieldCache.value.has(datasetId)) {
+    optionsFieldLoading.value = true
+    try {
+      const res = await getDatasetDetail(datasetId)
+      if (res.code === 0) datasetFieldCache.value.set(datasetId, res.data?.fields || [])
+    } finally {
+      optionsFieldLoading.value = false
+    }
+  }
+}
+
+function datasetFieldsOf(filter: FilterRole): DatasetField[] {
+  return filter.optionsDatasetId ? (datasetFieldCache.value.get(filter.optionsDatasetId) || []) : []
+}
 
 const roleOptions = [
   { label: '自定义', value: 'custom' },
@@ -248,8 +289,17 @@ function addGlobalFilter() {
     label: '新筛选器',
     role: 'custom',
     type: 'input',
-    options: []
+    options: [],
+    optionsSource: 'static'
   })
+}
+
+/** 某个默认值来源是否适用于该筛选器（时间类才能默认本月，机构/科室才能默认当前用户组织） */
+function filterDefaultApplies(filter: FilterRole, source: string): boolean {
+  if (!source) return true
+  if (source === 'currentMonth') return filter.type === 'date' || filter.type === 'daterange'
+  if (source === 'currentUserOrg' || source === 'currentUserDept') return filter.role === 'org' || filter.role === 'dept'
+  return true
 }
 
 function removeGlobalFilter(index: number) {
@@ -526,9 +576,15 @@ function goBack() {
             </el-form-item>
           </el-form>
 
-          <el-divider content-position="left">筛选器角色（子项上绑定字段）</el-divider>
+          <el-divider content-position="left">筛选器角色</el-divider>
+          <el-alert type="info" :closable="false" style="margin-bottom: 8px">
+            <template #title>
+              机构/科室取值是组织节点，服务端会翻译成业务取值并核对数据范围；时间/机构/科室/医生按数据集的参数字段映射自动匹配，
+              名字对不上时才需要在图表的"筛选绑定"里手动指定。
+            </template>
+          </el-alert>
           <div class="global-filters">
-            <div v-for="(filter, idx) in filterRoles" :key="filter.id" class="filter-config">
+            <div v-for="(filter, idx) in filterRoles" :key="filter.id" class="filter-config" @mouseenter="loadDatasetOptionsForFilter()">
               <div class="filter-row">
                 <el-input v-model="filter.label" placeholder="显示标签" size="small" style="width: 100%" />
                 <el-icon class="remove-btn" @click="removeGlobalFilter(idx)"><Close /></el-icon>
@@ -542,11 +598,52 @@ function goBack() {
                 <el-option label="日期" value="date" />
                 <el-option label="日期范围" value="daterange" />
               </el-select>
+              <el-select v-model="filter.optionsSource" size="small" style="width: 100%; margin-top: 4px" placeholder="选项来源">
+                <el-option label="选项：固定列表" value="static" />
+                <el-option label="选项：组织树" value="orgTree" />
+                <el-option label="选项：数据集字段去重值" value="datasetField" />
+              </el-select>
+              <el-select
+                v-if="filter.optionsSource === 'datasetField'"
+                :model-value="filter.optionsDatasetId"
+                size="small"
+                filterable
+                placeholder="选择数据集"
+                style="width: 100%; margin-top: 4px"
+                @update:model-value="(v: number) => onOptionsDatasetChange(filter, v)"
+              >
+                <el-option v-for="d in datasetOptions" :key="d.id" :label="d.name" :value="d.id" />
+              </el-select>
+              <el-select
+                v-if="filter.optionsSource === 'datasetField' && filter.optionsDatasetId"
+                v-model="filter.optionsField"
+                size="small"
+                :loading="optionsFieldLoading"
+                filterable
+                placeholder="选择取值字段"
+                style="width: 100%; margin-top: 4px"
+              >
+                <el-option v-for="f in datasetFieldsOf(filter)" :key="f.id" :label="f.fieldAlias || f.fieldName" :value="f.fieldName" />
+              </el-select>
               <el-input
-                v-if="filter.type === 'select'"
+                v-if="filter.type === 'select' && (filter.optionsSource || 'static') === 'static'"
                 :model-value="Array.isArray(filter.options) ? filter.options.join(',') : (filter.options || '')"
                 @update:model-value="(v: string) => filter.options = v.split(',')"
                 placeholder="选项，逗号分隔"
+                size="small"
+                style="margin-top: 4px"
+              />
+              <div class="filter-flags">
+                <el-checkbox v-model="filter.required" size="small">必填</el-checkbox>
+                <el-checkbox v-if="filter.type === 'select' || filter.role === 'org' || filter.role === 'dept'" v-model="filter.multi" size="small">多选</el-checkbox>
+              </div>
+              <el-select v-model="filter.defaultSource" size="small" style="width: 100%; margin-top: 4px" placeholder="默认值">
+                <el-option v-for="o in defaultSourceOptions.filter(o => filterDefaultApplies(filter, o.value))" :key="o.value" :label="o.label" :value="o.value" />
+              </el-select>
+              <el-input
+                v-if="filter.defaultSource === 'fixed'"
+                v-model="filter.defaultValue"
+                placeholder="默认值（多值逗号分隔；机构/科室填组织节点ID）"
                 size="small"
                 style="margin-top: 4px"
               />
@@ -823,6 +920,14 @@ function goBack() {
       display: flex;
       align-items: center;
       gap: 8px;
+    }
+
+    .filter-flags {
+      display: flex;
+      gap: 12px;
+      margin-top: 4px;
+
+      :deep(.el-checkbox) { height: 20px; }
     }
     
     .remove-btn {

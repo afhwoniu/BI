@@ -1,5 +1,5 @@
 import request from './request'
-import type { ChartQueryResult, FilterCondition } from './chart'
+import type { ChartQueryResult, ChartParam, FilterCondition } from './chart'
 
 // 菜单项
 export interface MenuItem {
@@ -126,7 +126,7 @@ export function viewByToken(token: string, password?: string) {
 
 
 // 门户匿名取数（token 即授权，图表必须属于该发布对象）
-export function queryByToken(token: string, chartId: number, filters?: FilterCondition[], password?: string) {
+export function queryByToken(token: string, chartId: number, filters?: FilterCondition[], password?: string, params?: ChartParam[]) {
   // 发布内容设了访问密码时取数也要带上；失败由门户页面自行处理，不弹全局提示
-  return request.post<ChartQueryResult>(`/portal/query/${token}`, { chartId, filters, password }, { skipErrorToast: true })
+  return request.post<ChartQueryResult>(`/portal/query/${token}`, { chartId, filters, password, params }, { skipErrorToast: true })
 }

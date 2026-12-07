@@ -76,6 +76,7 @@ declare module 'vue' {
     ElTree: typeof import('element-plus/es')['ElTree']
     ElTreeSelect: typeof import('element-plus/es')['ElTreeSelect']
     ElUpload: typeof import('element-plus/es')['ElUpload']
+    ParamFilterBar: typeof import('./components/params/ParamFilterBar.vue')['default']
     PermissionFieldSelects: typeof import('./components/permission/PermissionFieldSelects.vue')['default']
     PptGenerator: typeof import('./components/PptGenerator.vue')['default']
     RouterLink: typeof import('vue-router')['RouterLink']

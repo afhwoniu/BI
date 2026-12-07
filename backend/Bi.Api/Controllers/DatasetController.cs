@@ -103,6 +103,10 @@ public partial class DatasetController : ControllerBase
         return null;
     }
 
+    /// <summary>校验参数字段映射（阶段5 参数统一）；原样落库（null = 不动/清空由调用方决定）</summary>
+    private static string? ValidateParamSchema(string? paramSchema)
+        => string.IsNullOrWhiteSpace(paramSchema) ? null : DatasetParamMap.Validate(paramSchema);
+
     /// <summary>字段实体 → DTO（含数值格式/说明/可筛选：详情接口要原样带回，否则编辑保存会冲掉）</summary>
     private static DatasetFieldDto ToFieldDto(DatasetField f) => new()
     {
@@ -131,6 +135,8 @@ public partial class DatasetController : ControllerBase
             return Ok(ApiResponse<long>.Fail($"SQL语句仅允许SELECT查询（{validation.Reason}）"));
         var fieldError = ValidatePermissionFields(dto.PermissionFields, out var permissionFields);
         if (fieldError != null) return Ok(ApiResponse<long>.Fail(fieldError));
+        var paramError = ValidateParamSchema(dto.ParamSchema);
+        if (paramError != null) return Ok(ApiResponse<long>.Fail(paramError));
 
         var entity = new Dataset
         {
@@ -180,6 +186,8 @@ public partial class DatasetController : ControllerBase
             return Ok(ApiResponse<bool>.Fail($"SQL语句仅允许SELECT查询（{validation.Reason}）"));
         var fieldError = ValidatePermissionFields(dto.PermissionFields, out var permissionFields);
         if (fieldError != null) return Ok(ApiResponse<bool>.Fail(fieldError));
+        var paramError = ValidateParamSchema(dto.ParamSchema);
+        if (paramError != null) return Ok(ApiResponse<bool>.Fail(paramError));
 
         var entity = await _db.Datasets.Include(d => d.Fields).FirstOrDefaultAsync(d => d.Id == id);
         if (entity == null)
@@ -496,6 +504,63 @@ public partial class DatasetController : ControllerBase
         catch (Exception ex)
         {
             return Ok(ApiResponse<DatasetPreviewResult>.Fail($"执行失败: {ex.Message}"));
+        }
+    }
+
+    /// <summary>
+    /// 数据集某输出列的去重取值（阶段5 参数统一：筛选器的"取值来源=数据集字段"用，面板/报表设计器拉选项）。
+    /// 受数据范围限制的账号按数据集声明的机构/科室列过滤后再取值，不会看到范围外的取值。
+    /// </summary>
+    [HttpGet("{id}/values/{field}")]
+    public async Task<ActionResult<ApiResponse<List<string>>>> GetFieldValues(long id, string field, [FromQuery] int max = 200)
+    {
+        field = (field ?? string.Empty).Trim();
+        if (!SqlIdentifier.IsValidName(field))
+            return Ok(ApiResponse<List<string>>.Fail("字段名不合法"));
+
+        var dataset = await _db.Datasets.Include(d => d.Fields).Include(d => d.Datasource)
+            .FirstOrDefaultAsync(d => d.Id == id);
+        if (dataset?.Datasource == null)
+            return Ok(ApiResponse<List<string>>.Fail("数据集或数据源不存在", 404));
+        if (!dataset.Fields.Any(f => string.Equals(f.FieldName?.Trim(), field, StringComparison.OrdinalIgnoreCase)))
+            return Ok(ApiResponse<List<string>>.Fail("字段不在数据集的输出列中，请先同步字段"));
+
+        var maxRows = Math.Clamp(max <= 0 ? 200 : max, 1, 500);
+        try
+        {
+            var parameters = new List<BusinessSqlParam>();
+            var innerSql = await ApplyRowScopeAsync(dataset.SqlText, dataset.PermissionFields, dataset.Datasource, parameters, HttpContext.RequestAborted);
+            var sql = $"SELECT DISTINCT {field} AS param_value FROM ({innerSql.Trim().TrimEnd(';')}) AS t WHERE {field} IS NOT NULL";
+            sql = BusinessSqlLimiter.Apply(sql, dataset.Datasource.Type, maxRows, BusinessRowLimitMode.Append);
+
+            var result = await _sqlGateway.ExecuteAsync(new BusinessQueryRequest
+            {
+                Sql = sql,
+                Parameters = parameters.Count > 0 ? parameters : null,
+                MaxRows = maxRows,
+                DatasourceType = dataset.Datasource.Type,
+                ConnString = dataset.Datasource.ConnString,
+                DatasourceId = dataset.Id,
+                Purpose = "DatasetParamOptions",
+                UserId = CurrentUser.Id(HttpContext)
+            }, HttpContext.RequestAborted);
+
+            var values = result.Rows
+                .Select(r => r.Values.FirstOrDefault())
+                .Where(v => v != null && !string.IsNullOrWhiteSpace(Convert.ToString(v)))
+                .Select(v => Convert.ToString(v)!.Trim())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Take(maxRows)
+                .ToList();
+            return Ok(ApiResponse<List<string>>.Success(values));
+        }
+        catch (BusinessSqlRejectException ex)
+        {
+            return Ok(ApiResponse<List<string>>.Fail(ex.Message));
+        }
+        catch (Exception ex)
+        {
+            return Ok(ApiResponse<List<string>>.Fail($"取值失败: {ex.Message}"));
         }
     }
 }

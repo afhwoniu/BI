@@ -40,8 +40,27 @@ export interface FilterCondition {
   value: any
 }
 
+/**
+ * 参数（阶段5 参数统一）：面板/报表/图表页/门户/大屏统一用 params 传条件，服务端解析成字段筛选。
+ * 机构、科室的 value 传组织节点ID（服务端展开下级并核对数据范围）；时间传 "开始,结束" 或 [开始,结束]。
+ */
+export interface ChartParam {
+  key: string
+  /** 语义角色：time/org/dept/doctor/patient/custom */
+  role: string
+  /** 手动绑定的物理字段（绑定矩阵）；不传按数据集的参数字段映射自动匹配 */
+  field?: string
+  value?: any
+  required?: boolean
+  /** 默认值来源：fixed/currentUserOrg/currentUserDept/currentMonth；"当前用户"只按登录令牌解析 */
+  defaultSource?: string
+  defaultValue?: string
+  label?: string
+}
+
 export interface ChartQueryDto {
   filters?: FilterCondition[]
+  params?: ChartParam[]
   skipCache?: boolean
 }
 
@@ -68,12 +87,15 @@ export interface ChartQueryResult {
   truncated?: boolean
   specJson?: string         // 图表定义 v2（渲染器读取样式/格式）
   skipped?: string[] | null // 构建时被跳过的配置项
+  /** 必填参数没有取到值：服务端没有执行查询，前端显示"请选择" */
+  pendingParams?: string[] | null
 }
 
 export interface ChartPreviewDto {
   datasetId: number
   specJson: string
   filters?: FilterCondition[]
+  params?: ChartParam[]
 }
 
 export interface ChartUsage {

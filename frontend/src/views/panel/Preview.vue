@@ -3,11 +3,15 @@ import { ref, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { RefreshRight, Connection } from '@element-plus/icons-vue'
-import { getPanelDetail, parsePanelConfig, parseItemBindings, type PanelItem } from '@/api/panel'
-import { queryChart, type ChartQueryResult, type FilterCondition } from '@/api/chart'
+import { getPanelDetail, parsePanelConfig, parseItemBindings, type PanelItem, type FilterRole } from '@/api/panel'
+import { queryChart, type ChartQueryResult, type ChartParam, type FilterCondition } from '@/api/chart'
 import ChartRenderer from '@/components/chart/ChartRenderer.vue'
+import ParamFilterBar from '@/components/params/ParamFilterBar.vue'
+import { parseParamUrlQuery, buildChartParams, applyParamDefaults, describeActiveParams } from '@/utils/chartParams'
+import { useUserStore } from '@/stores/user'
 
 const route = useRoute()
+const userStore = useUserStore()
 const panelId = Number(route.params.id)
 
 const loading = ref(false)
@@ -15,13 +19,6 @@ const panelName = ref('')
 const panelType = ref('pc_dashboard')
 
 /** 筛选器角色（面板级） */
-interface FilterRole {
-  id: string
-  label: string
-  role: string
-  type: 'input' | 'select' | 'date' | 'daterange'
-  options?: string[]
-}
 const filterRoles = ref<FilterRole[]>([])
 const linkageEnabled = ref(true)
 
@@ -38,12 +35,13 @@ interface CanvasItem {
   bindings: Record<string, string>
   /** 该图表 v2 定义（联动取行维度字段用） */
   spec?: any | null
-  /** 该图表数据集字段名（联动白名单提示用，可不填） */
 }
 
 const canvasItems = ref<CanvasItem[]>([])
 const results = ref<Map<string, ChartQueryResult>>(new Map())
 const skipHints = ref<Map<string, string[]>>(new Map())
+/** 必填参数没给值时服务端不执行查询（pendingParams），按图表提示"请选择" */
+const pendingHints = ref<Map<string, string[]>>(new Map())
 const chartEls = new Map<string, HTMLElement>()
 const containerRefs = ref<Map<string, HTMLElement>>(new Map())
 
@@ -55,77 +53,31 @@ const gridConfig = computed(() => {
   }
 })
 
-// ---------- 筛选值 ----------
+// ---------- 筛选值（阶段5 参数统一：服务端解析，页面只收集值） ----------
 
 const filterValues = ref<Record<string, any>>({})
 
-/** URL 参数：?f.<roleId>=value（daterange 用逗号分隔）；兼容旧 filter_<field>_<op> */
+/** URL 参数：?f.<roleId>=value（阶段5 参数）；兼容旧 filter_<field>_<op>（继续按字段筛选传给服务端） */
 const urlFilters = ref<FilterCondition[]>([])
 
 function parseUrlParams() {
-  const query = route.query
-  for (const [key, val] of Object.entries(query)) {
-    if (typeof val !== 'string' || !val) continue
-    if (key.startsWith('f.')) {
-      const roleId = key.slice(2)
-      const fr = filterRoles.value.find(x => x.id === roleId)
-      if (fr?.type === 'daterange') {
-        const parts = val.split(',')
-        if (parts.length === 2) filterValues.value[roleId] = parts
-      } else {
-        filterValues.value[roleId] = val
-      }
-    } else if (key.startsWith('filter_')) {
-      // 旧参数兼容：filter_<field>[_<op>]
-      const rest = key.substring(7)
-      const parts = rest.split('_')
-      let field = rest
-      let operator = '='
-      const opMap: Record<string, string> = { eq: '=', ne: '!=', gt: '>', lt: '<', gte: '>=', lte: '<=', like: 'like', in: 'in' }
-      const lastPart = parts[parts.length - 1]
-      if (opMap[lastPart]) {
-        operator = opMap[lastPart]
-        field = parts.slice(0, -1).join('_')
-      }
-      let value: any = val
-      if (operator === 'in' && typeof val === 'string') value = val.split(',')
-      if (field && value !== '') urlFilters.value.push({ field, operator, value })
-    }
-  }
+  const parsed = parseParamUrlQuery(route.query as Record<string, any>, filterRoles.value)
+  filterValues.value = { ...parsed.values }
+  urlFilters.value = parsed.legacyFilters
+  // 默认值预填（当前用户机构/本月/固定值），服务端会按同一套来源兜底
+  applyParamDefaults(filterRoles.value, filterValues.value, userStore.orgId || undefined)
 }
 
-/** 组装某图表的筛选条件：绑定字段的角色筛选 + URL 筛选 + 联动筛选 */
-function buildFilters(item: CanvasItem): { filters: FilterCondition[]; unbound: string[] } {
+/** 组装某图表的查询载荷：参数（按角色）+ 旧字段筛选 + 联动筛选 */
+function buildQueryPayload(item: CanvasItem): { params: ChartParam[]; filters: FilterCondition[]; unbound: string[] } {
   const filters: FilterCondition[] = [...urlFilters.value]
-  const unbound: string[] = []
+  const { params, unbound } = buildChartParams(filterRoles.value, filterValues.value, item.bindings)
 
-  for (const fr of filterRoles.value) {
-    const val = filterValues.value[fr.id]
-    const hasValue = Array.isArray(val) ? val.length === 2 : (val !== undefined && val !== '' && val !== null)
-    if (!hasValue) continue
-
-    const field = item.bindings[fr.id]
-    if (!field) {
-      unbound.push(fr.label)
-      continue
-    }
-    if (fr.type === 'daterange' && Array.isArray(val) && val.length === 2) {
-      filters.push({ field, operator: 'between', value: val })
-    } else if (fr.type === 'date') {
-      filters.push({ field, operator: '=', value: val })
-    } else if (fr.type === 'select' && Array.isArray(val)) {
-      filters.push({ field, operator: 'in', value: val })
-    } else {
-      filters.push({ field, operator: '=', value: val })
-    }
-  }
-
-  // 点击联动
+  // 点击联动（阶段5 仍按字段筛选传递；阶段6 改为按参数联动）
   if (linkageEnabled.value && linkage.value && linkage.value.sourceItem !== item.i) {
     filters.push({ field: linkage.value.field, operator: '=', value: linkage.value.value })
   }
-
-  return { filters, unbound }
+  return { params, filters, unbound }
 }
 
 // ---------- 联动 ----------
@@ -161,6 +113,9 @@ const linkageLabel = computed(() => {
   const item = canvasItems.value.find(i => i.i === linkage.value!.sourceItem)
   return `${item?.chartName || ''}：${linkage.value.field} = ${linkage.value.value}`
 })
+
+/** 当前生效的参数（筛选标签） */
+const activeParams = computed(() => describeActiveParams(filterRoles.value, filterValues.value))
 
 // ---------- 加载与渲染 ----------
 
@@ -217,12 +172,19 @@ async function renderItem(itemKey: string) {
   if (!item?.chartId) return
   await nextTick()
 
-  const { filters, unbound } = buildFilters(item)
-  skipHints.value.set(itemKey, unbound.length > 0 ? [`未绑定筛选器：${unbound.join('、')}`] : [])
+  const { params, filters, unbound } = buildQueryPayload(item)
+  skipHints.value.set(itemKey, unbound.length > 0 ? [`筛选器未绑定字段：${unbound.join('、')}，对该图表不生效`] : [])
+  pendingHints.value.delete(itemKey)
 
   try {
-    const res = await queryChart(item.chartId, { filters, skipCache: true })
+    const res = await queryChart(item.chartId, { params, filters, skipCache: true })
     if (res.code === 0 && res.data) {
+      if (res.data.pendingParams?.length) {
+        // 必填参数缺失：服务端没有执行查询，显示"请选择"而不是全量数据
+        pendingHints.value.set(itemKey, res.data.pendingParams)
+        results.value.delete(itemKey)
+        return
+      }
       results.value.set(itemKey, res.data)
       const specJson = res.data.specJson
       item.spec = specJson ? JSON.parse(specJson) : null
@@ -274,53 +236,18 @@ watch(() => route.query, () => {
 
 <template>
   <div class="panel-preview">
-    <!-- 顶部：标题 + 筛选器 + 联动状态 -->
+    <!-- 顶部：标题 + 参数筛选栏 + 联动状态 -->
     <div class="preview-header">
       <h2>{{ panelName }}</h2>
-      <div v-if="filterRoles.length > 0" class="filter-bar">
-        <template v-for="fr in filterRoles" :key="fr.id">
-          <div class="filter-item">
-            <span class="filter-label">{{ fr.label }}</span>
-            <el-input
-              v-if="fr.type === 'input'"
-              v-model="filterValues[fr.id]"
-              size="small"
-              clearable
-              :placeholder="'输入' + fr.label"
-              @keyup.enter="applyFilters"
-            />
-            <el-select
-              v-else-if="fr.type === 'select'"
-              v-model="filterValues[fr.id]"
-              size="small"
-              clearable
-              :placeholder="'选择' + fr.label"
-              style="width: 140px"
-            >
-              <el-option v-for="opt in fr.options || []" :key="opt" :label="opt" :value="opt" />
-            </el-select>
-            <el-date-picker
-              v-else-if="fr.type === 'date'"
-              v-model="filterValues[fr.id]"
-              size="small"
-              type="date"
-              value-format="YYYY-MM-DD"
-              placeholder="选择日期"
-              style="width: 140px"
-            />
-            <el-date-picker
-              v-else-if="fr.type === 'daterange'"
-              v-model="filterValues[fr.id]"
-              size="small"
-              type="daterange"
-              value-format="YYYY-MM-DD"
-              start-placeholder="开始"
-              end-placeholder="结束"
-              style="width: 240px"
-            />
-          </div>
-        </template>
-        <el-button type="primary" size="small" :icon="RefreshRight" @click="applyFilters">查询</el-button>
+      <div class="filter-bar">
+        <ParamFilterBar v-model="filterValues" :roles="filterRoles" @apply="applyFilters">
+          <el-button type="primary" size="small" :icon="RefreshRight" @click="applyFilters">查询</el-button>
+        </ParamFilterBar>
+      </div>
+      <div v-if="activeParams.length" class="active-params">
+        <el-tag v-for="p in activeParams" :key="p.id" size="small" type="info" effect="plain" class="param-tag">
+          {{ p.label }}：{{ p.text }}
+        </el-tag>
       </div>
       <div v-if="linkage" class="linkage-bar">
         <el-tag closable type="warning" @close="clearLinkage">
@@ -355,12 +282,19 @@ watch(() => route.query, () => {
           <template #header>
             <div class="item-head">
               <span class="item-title">{{ item.chartName }}</span>
-              <span v-if="skipHints.get(item.i)?.length" class="item-hint">
+              <span v-if="pendingHints.get(item.i)?.length" class="item-pending">
+                请选择：{{ pendingHints.get(item.i)!.join('、') }}
+              </span>
+              <span v-else-if="skipHints.get(item.i)?.length" class="item-hint">
                 {{ skipHints.get(item.i)![0] }}
               </span>
             </div>
           </template>
+          <div v-if="pendingHints.get(item.i)?.length" class="pending-box">
+            <el-empty :image-size="60" :description="`请选择${pendingHints.get(item.i)!.join('、')}后再查看`" />
+          </div>
           <ChartRenderer
+            v-else
             :type="item.chartType"
             :result="results.get(item.i) || null"
             :spec="item.spec"
@@ -381,8 +315,8 @@ watch(() => route.query, () => {
 }
 .preview-header h2 { margin: 0 0 10px 0; font-size: 18px; }
 .filter-bar { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
-.filter-item { display: flex; align-items: center; gap: 6px; }
-.filter-label { font-size: 13px; color: #606266; white-space: nowrap; }
+.active-params { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px; }
+.param-tag { max-width: 320px; overflow: hidden; text-overflow: ellipsis; }
 .linkage-bar { margin-top: 8px; }
 .preview-grid { padding: 0 12px 12px; }
 .grid {
@@ -394,8 +328,10 @@ watch(() => route.query, () => {
 .grid-item { overflow: hidden; }
 .grid-item :deep(.el-card__body) { padding: 10px; height: calc(100% - 0px); display: flex; flex-direction: column; }
 .grid-item :deep(.el-card__header) { padding: 8px 12px; }
-.item-head { display: flex; justify-content: space-between; align-items: center; }
+.item-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .item-title { font-size: 14px; font-weight: 600; color: #303133; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .item-hint { font-size: 11px; color: #e6a23c; }
+.item-pending { font-size: 12px; color: #e6a23c; font-weight: 600; }
+.pending-box { flex: 1; display: flex; align-items: center; justify-content: center; }
 .grid-item :deep(.chart-renderer) { flex: 1; }
 </style>

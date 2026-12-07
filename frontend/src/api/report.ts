@@ -1,4 +1,5 @@
 import request from './request'
+import type { FilterRole } from './panel'
 
 // 报表列表项
 export interface ReportListItem {
@@ -48,6 +49,9 @@ export interface ReportItem {
   imageUrl?: string
   layoutJson: string
   styleJson: string
+
+  /** 元素配置JSON：筛选角色绑定 {"bindings":{"角色ID":"物理字段名"}}（阶段5 参数统一） */
+  configJson?: string
   sortOrder: number
 }
 
@@ -81,6 +85,9 @@ export interface ReportItemSave {
   imageUrl?: string
   layoutJson: string
   styleJson?: string
+
+  /** 元素配置JSON：筛选角色绑定（阶段5 参数统一） */
+  configJson?: string
   sortOrder: number
 }
 
@@ -134,3 +141,28 @@ export function getReportRenderData(id: number) {
   return request.get<any>(`/reports/${id}/render`)
 }
 
+
+// ---------- 阶段5 参数统一 ----------
+
+/** 报表级筛选角色（存报表 ConfigJson，形状与面板一致） */
+export type ReportFilterRole = FilterRole
+
+/** 解析报表 ConfigJson 的筛选角色；旧报表没有就返回空列表 */
+export function parseReportConfig(configJson: string): { version: number; filterRoles: ReportFilterRole[] } {
+  try {
+    const obj = JSON.parse(configJson || '{}')
+    return { version: obj?.version >= 2 ? 2 : 1, filterRoles: Array.isArray(obj?.filterRoles) ? obj.filterRoles : [] }
+  } catch {
+    return { version: 1, filterRoles: [] }
+  }
+}
+
+/** 解析元素 ConfigJson 的筛选角色绑定（形状与面板一致） */
+export function parseReportItemBindings(configJson: string | undefined | null): Record<string, string> {
+  try {
+    const obj = JSON.parse(configJson || '{}')
+    return obj?.bindings || {}
+  } catch {
+    return {}
+  }
+}

@@ -134,7 +134,12 @@ public class BiReportItem : BaseEntity
     /// 样式配置JSON（字体、颜色、边框等）
     /// </summary>
     public string StyleJson { get; set; } = "{}";
-    
+
+    /// <summary>
+    /// 元素配置JSON：筛选角色绑定 {"bindings":{"角色ID":"物理字段名"}}（阶段5 参数统一）
+    /// </summary>
+    public string? ConfigJson { get; set; }
+
     /// <summary>
     /// 排序顺序
     /// </summary>

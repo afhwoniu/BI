@@ -144,3 +144,11 @@ export async function updateDatasetField(datasetId: number, fieldId: number, pat
   }
 }
 
+
+/**
+ * 数据集某输出列的去重取值（阶段5 参数统一：筛选器"取值来源=数据集字段"用）。
+ * 受数据范围限制的账号按数据集声明的机构/科室列过滤后再取值。
+ */
+export function getDatasetValues(id: number, field: string, max = 200) {
+  return request.get<string[]>(`/dataset/${id}/values/${encodeURIComponent(field)}`, { params: { max } })
+}

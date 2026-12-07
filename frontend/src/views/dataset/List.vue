@@ -54,6 +54,37 @@ const form = ref({
   permissionFields: { org: '', dept: '' } as PermissionFields
 })
 
+/** 参数字段映射（阶段5 参数统一）：存 param_schema，角色 → 字段；机构/科室/时间不填时服务端有默认 */
+const paramSchemaRows = ref<Array<{ key: string; label: string; field?: string }>>([
+  { key: 'time', label: '时间（time）' },
+  { key: 'org', label: '机构（org）' },
+  { key: 'dept', label: '科室（dept）' },
+  { key: 'doctor', label: '医生（doctor）' },
+  { key: 'patient', label: '患者（patient）' }
+])
+
+function loadParamSchema(json: string | undefined | null) {
+  const map: Record<string, string> = {}
+  try {
+    const roles = JSON.parse(json || '{}')?.roles || []
+    for (const r of roles) if (r?.key && r?.field) map[r.key] = r.field
+  } catch { /* 坏格式当空 */ }
+  for (const row of paramSchemaRows.value) row.field = map[row.key] || ''
+}
+
+function setParamField(key: string, field: string) {
+  const row = paramSchemaRows.value.find(r => r.key === key)
+  if (row) row.field = field || ''
+  form.value.paramSchema = buildParamSchema()
+}
+
+function buildParamSchema(): string {
+  const roles = paramSchemaRows.value
+    .filter(r => r.field)
+    .map(r => ({ key: r.key, field: r.field }))
+  return roles.length > 0 ? JSON.stringify({ roles }) : ''
+}
+
 onMounted(async () => {
   await loadDatasources()
   await loadList()
@@ -110,6 +141,7 @@ async function handleEdit(row: Dataset) {
         fields,
         permissionFields: { org: res.data.permissionFields?.org || '', dept: res.data.permissionFields?.dept || '' }
       }
+      loadParamSchema(res.data.paramSchema)
       previewColumns.value = []
       previewRows.value = []
       dialogVisible.value = true
@@ -298,6 +330,28 @@ async function handleSave() {
         <el-form-item label="数据权限">
           <PermissionFieldSelects v-model="form.permissionFields" :fields="form.fields" />
         </el-form-item>
+        <el-form-item label="参数字段">
+          <div class="param-schema-box">
+            <p class="field-hint" style="margin-top:0">
+              面板/报表筛选器的参数按这里的映射落到字段上；不填也有默认：机构/科室用上面的权限列，时间用第一个"日期"角色字段。
+              适合给医生、患者这类自定义参数指定字段。
+            </p>
+            <div v-for="entry in paramSchemaRows" :key="entry.key" class="param-schema-row">
+              <span class="param-key">{{ entry.label }}</span>
+              <el-select
+                :model-value="entry.field"
+                size="small"
+                clearable
+                filterable
+                placeholder="自动"
+                style="width: 220px"
+                @update:model-value="(v: string) => setParamField(entry.key, v)"
+              >
+                <el-option v-for="f in form.fields" :key="f.id || f.fieldName" :label="f.fieldAlias || f.fieldName" :value="f.fieldName" />
+              </el-select>
+            </div>
+          </div>
+        </el-form-item>
       </el-form>
 
       <!-- 字段列表 - 可编辑：别名/角色/聚合/格式/说明 -->
@@ -371,6 +425,9 @@ async function handleSave() {
 .card-header { display: flex; justify-content: space-between; align-items: center; }
 h4 { margin: 0 0 8px 0; font-size: 14px; color: #606266; }
 .field-head { display: flex; justify-content: space-between; align-items: center; }
+.param-schema-box { width: 100%; }
+.param-schema-row { display: flex; align-items: center; gap: 10px; margin-bottom: 4px; }
+.param-key { font-size: 12px; color: #606266; width: 110px; white-space: nowrap; }
 .field-hint { font-size: 12px; color: #909399; margin: 0 0 8px 0; }
 </style>
 

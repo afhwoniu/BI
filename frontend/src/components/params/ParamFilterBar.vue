@@ -1,0 +1,183 @@
+<template>
+  <div v-if="roles.length > 0" class="param-filter-bar">
+    <template v-for="fr in roles" :key="fr.id">
+      <div class="filter-item">
+        <span class="filter-label">
+          <span v-if="fr.required" class="required-mark">*</span>{{ fr.label }}
+        </span>
+
+        <!-- 机构 / 科室（或选项来源=组织树）：选组织节点，取值是节点ID，服务端翻译成业务取值 -->
+        <el-tree-select
+          v-if="isOrgRole(fr) || fr.optionsSource === 'orgTree'"
+          :model-value="modelValue[fr.id]"
+          :data="orgTreeData"
+          :props="{ label: 'name', children: 'children' }"
+          node-key="id"
+          value-key="id"
+          check-strictly
+          clearable
+          :multiple="!!fr.multi"
+          :render-after-expand="false"
+          :placeholder="`选择${fr.label}`"
+          :style="{ width: fr.multi ? '220px' : '170px' }"
+          size="small"
+          @update:model-value="(v: any) => setValue(fr.id, v)"
+          @change="emitApply"
+        />
+
+        <!-- 下拉：选项来源 = 数据集字段去重值 -->
+        <el-select
+          v-else-if="fr.type === 'select' && fr.optionsSource === 'datasetField'"
+          :model-value="modelValue[fr.id]"
+          :loading="optionsLoadingKey === fr.id"
+          :multiple="!!fr.multi"
+          collapse-tags
+          collapse-tags-tooltip
+          clearable
+          filterable
+          :placeholder="`选择${fr.label}`"
+          style="width: 170px"
+          size="small"
+          @update:model-value="(v: any) => setValue(fr.id, v)"
+          @change="emitApply"
+          @visible-change="(visible: boolean) => visible && loadDatasetOptions(fr)"
+        >
+          <el-option v-for="opt in datasetOptions.get(fr.id) || []" :key="opt" :label="opt" :value="opt" />
+        </el-select>
+
+        <!-- 下拉：静态选项 -->
+        <el-select
+          v-else-if="fr.type === 'select'"
+          :model-value="modelValue[fr.id]"
+          :multiple="!!fr.multi"
+          collapse-tags
+          collapse-tags-tooltip
+          clearable
+          :placeholder="`选择${fr.label}`"
+          style="width: 160px"
+          size="small"
+          @update:model-value="(v: any) => setValue(fr.id, v)"
+          @change="emitApply"
+        >
+          <el-option v-for="opt in fr.options || []" :key="opt" :label="opt" :value="opt" />
+        </el-select>
+
+        <el-date-picker
+          v-else-if="fr.type === 'date'"
+          :model-value="modelValue[fr.id]"
+          type="date"
+          value-format="YYYY-MM-DD"
+          clearable
+          placeholder="选择日期"
+          style="width: 140px"
+          size="small"
+          @update:model-value="(v: any) => setValue(fr.id, v)"
+          @change="emitApply"
+        />
+        <el-date-picker
+          v-else-if="fr.type === 'daterange'"
+          :model-value="modelValue[fr.id]"
+          type="daterange"
+          value-format="YYYY-MM-DD"
+          clearable
+          start-placeholder="开始"
+          end-placeholder="结束"
+          style="width: 240px"
+          size="small"
+          @update:model-value="(v: any) => setValue(fr.id, v)"
+          @change="emitApply"
+        />
+        <el-input
+          v-else
+          :model-value="modelValue[fr.id]"
+          clearable
+          :placeholder="`输入${fr.label}`"
+          style="width: 150px"
+          size="small"
+          @update:model-value="(v: any) => setValue(fr.id, v)"
+          @keyup.enter="emitApply"
+        />
+      </div>
+    </template>
+    <slot />
+  </div>
+</template>
+
+<script setup lang="ts">
+import { ref, onMounted } from 'vue'
+import type { FilterRole } from '@/api/panel'
+import { getOrgTree, type OrgNode } from '@/api/system'
+import { getDatasetValues } from '@/api/dataset'
+
+/**
+ * 参数筛选栏（阶段5 参数统一）：面板、报表、大屏共用的筛选器编辑控件。
+ * 机构/科室选组织节点（取值是节点ID）；必填项带星号；多选按角色配置。
+ */
+const props = defineProps<{
+  roles: FilterRole[]
+  modelValue: Record<string, any>
+}>()
+
+const emit = defineEmits<{
+  (e: 'update:modelValue', value: Record<string, any>): void
+  (e: 'apply'): void
+}>()
+
+function isOrgRole(fr: FilterRole) {
+  return fr.role === 'org' || fr.role === 'dept'
+}
+
+function setValue(id: string, value: any) {
+  emit('update:modelValue', { ...props.modelValue, [id]: value })
+}
+
+function emitApply() {
+  // el-select/tree-select 的 change 与 update 事件同帧触发，稍等模型落定再通知刷新
+  setTimeout(() => emit('apply'), 0)
+}
+
+// ---------- 组织树（机构/科室选择） ----------
+interface OrgTreeItem { id: number; name: string; children: OrgTreeItem[] }
+const orgTreeData = ref<OrgTreeItem[]>([])
+
+function toTree(nodes: OrgNode[]): OrgTreeItem[] {
+  return (nodes || []).map(n => ({ id: n.id, name: n.orgName, children: toTree(n.children || []) }))
+}
+
+// ---------- 数据集字段选项（按需加载 + 缓存） ----------
+const datasetOptions = ref<Map<string, string[]>>(new Map())
+const optionsLoadingKey = ref('')
+
+async function loadDatasetOptions(fr: FilterRole) {
+  if (!fr.optionsDatasetId || !fr.optionsField) return
+  if (datasetOptions.value.has(fr.id)) return
+  optionsLoadingKey.value = fr.id
+  try {
+    const res = await getDatasetValues(fr.optionsDatasetId, fr.optionsField)
+    if (res.code === 0) datasetOptions.value.set(fr.id, res.data || [])
+  } finally {
+    optionsLoadingKey.value = ''
+  }
+}
+
+onMounted(async () => {
+  if (props.roles.some(fr => isOrgRole(fr) || fr.optionsSource === 'orgTree')) {
+    try {
+      const res = await getOrgTree()
+      if (res.code === 0) orgTreeData.value = toTree(res.data || [])
+    } catch (e) {
+      console.warn('加载组织树失败', e)
+    }
+  }
+  for (const fr of props.roles) {
+    if (fr.type === 'select' && fr.optionsSource === 'datasetField') loadDatasetOptions(fr)
+  }
+})
+</script>
+
+<style scoped>
+.param-filter-bar { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+.filter-item { display: flex; align-items: center; gap: 6px; }
+.filter-label { font-size: 13px; color: #606266; white-space: nowrap; }
+.required-mark { color: #f56c6c; margin-right: 2px; }
+</style>

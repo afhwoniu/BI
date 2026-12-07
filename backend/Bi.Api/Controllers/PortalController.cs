@@ -23,12 +23,15 @@ public class PortalController : ControllerBase
     private readonly BiDbContext _db;
     private readonly IBusinessSqlGateway _sqlGateway;
     private readonly IDataPermissionService _dataPermission;
+    private readonly Bi.Application.Charts.ChartParamResolver _chartParamResolver;
 
-    public PortalController(BiDbContext db, IBusinessSqlGateway sqlGateway, IDataPermissionService dataPermission)
+    public PortalController(BiDbContext db, IBusinessSqlGateway sqlGateway, IDataPermissionService dataPermission,
+        Bi.Application.Charts.ChartParamResolver chartParamResolver)
     {
         _db = db;
         _sqlGateway = sqlGateway;
         _dataPermission = dataPermission;
+        _chartParamResolver = chartParamResolver;
     }
 
     /// <summary>
@@ -288,13 +291,23 @@ public class PortalController : ControllerBase
             var portalUserId = CurrentUser.Id(HttpContext);
             var rowFiltered = (publish.AccessScope ?? "private") != "public";
             RowPermissionDecision? rowDecision = null;
+            List<Bi.Application.Permissions.DataPermissionFilter> portalUserFilters = new();
             if (rowFiltered)
             {
-                rowDecision = await ChartRowPermission.ApplyAsync(_dataPermission, chart.Dataset, portalUserId,
-                    external, HttpContext.RequestAborted);
+                portalUserFilters = await _dataPermission.GetUserFiltersAsync(portalUserId, HttpContext.RequestAborted);
+                rowDecision = ChartRowPermission.Apply(portalUserFilters, chart.Dataset, external);
                 if (rowDecision.Denied)
                     return Ok(new { code = -1, message = rowDecision.Reason, data = (object?)null });
             }
+
+            // 参数（阶段5 参数统一）：门户/大屏的 URL 参数与登录侧同一套解析；公开分享没有数据范围限制
+            var paramOutcome = await _chartParamResolver.ResolveAsync(
+                dto.Params?.Select(p => p.ToInput()).ToList(), chart.Dataset, portalUserFilters, portalUserId, HttpContext.RequestAborted);
+            if (paramOutcome.Error != null)
+                return Ok(new { code = -1, message = paramOutcome.Error, data = (object?)null });
+            external.AddRange(paramOutcome.Filters);
+            if (paramOutcome.HasPending)
+                return Ok(new { code = 0, message = "success", data = new ChartQueryResult { PendingParams = paramOutcome.Pending, SpecJson = ChartSpecV2Parser.Serialize(spec) } });
 
             var plan = ChartQueryEngine.BuildPlan(spec, chart.Dataset.SqlText, chart.Dataset.Datasource.Type,
                 external, allowedFields, userId: portalUserId, chartId: chartId, datasourceId: chart.Dataset.Datasource.Id);
@@ -413,6 +426,9 @@ public class PortalQueryDto
 
     /// <summary>筛选条件（参数化执行）</summary>
     public List<FilterCondition>? Filters { get; set; }
+
+    /// <summary>参数（阶段5 参数统一），与登录侧的图表查询同一套解析</summary>
+    public List<ChartParamDto>? Params { get; set; }
 
     /// <summary>访问密码（发布内容设了密码时必须带上）</summary>
     public string? Password { get; set; }

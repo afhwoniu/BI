@@ -59,10 +59,22 @@ export interface PanelUpdate {
 export interface FilterRole {
   id: string
   label: string
-  /** 角色语义：time/org/dept/doctor/custom（阶段4数据权限按 role 语义匹配） */
+  /** 角色语义：time/org/dept/doctor/custom。org/dept 的取值是组织节点ID，服务端翻译成业务取值并核对数据范围 */
   role: string
   type: 'input' | 'select' | 'date' | 'daterange'
   options?: string[]
+  /** 必填：没有值（含默认值）时服务端不查询，返回"待选择" */
+  required?: boolean
+  /** 多选（仅 select / 组织树） */
+  multi?: boolean
+  /** 默认值来源：fixed / currentUserOrg / currentUserDept / currentMonth */
+  defaultSource?: string
+  /** defaultSource=fixed 时的默认值（多值逗号分隔） */
+  defaultValue?: string
+  /** 选项来源：static（用 options）/ orgTree（组织树）/ datasetField（数据集字段去重值） */
+  optionsSource?: 'static' | 'orgTree' | 'datasetField'
+  optionsDatasetId?: number
+  optionsField?: string
 }
 
 /** 解析面板 configJson：自动迁移 v1 globalFilters → v2 filterRoles */

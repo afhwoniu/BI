@@ -80,6 +80,7 @@ public class ReportService : IReportService
                     ImageUrl = i.ImageUrl,
                     LayoutJson = i.LayoutJson,
                     StyleJson = i.StyleJson,
+                    ConfigJson = i.ConfigJson,
                     SortOrder = i.SortOrder
                 }).ToList()
             }).ToList()
@@ -195,6 +196,7 @@ public class ReportService : IReportService
             item.ImageUrl = dto.ImageUrl;
             item.LayoutJson = dto.LayoutJson;
             item.StyleJson = dto.StyleJson;
+            item.ConfigJson = dto.ConfigJson;
             item.SortOrder = dto.SortOrder;
             item.UpdatedAt = DateTime.UtcNow;
         }
@@ -210,6 +212,7 @@ public class ReportService : IReportService
                 ImageUrl = dto.ImageUrl,
                 LayoutJson = dto.LayoutJson,
                 StyleJson = dto.StyleJson,
+                ConfigJson = dto.ConfigJson,
                 SortOrder = dto.SortOrder,
                 CreatedAt = DateTime.UtcNow
             };
@@ -269,6 +272,7 @@ public class ReportService : IReportService
                     PanelId = item.PanelId,
                     LayoutJson = item.LayoutJson,
                     StyleJson = item.StyleJson,
+                    ConfigJson = item.ConfigJson,
                     TextContent = item.TextContent,
                     ImageUrl = item.ImageUrl
                 };

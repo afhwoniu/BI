@@ -616,6 +616,31 @@ function addFilter() {
 
 // ---------- 预览（防抖自动） ----------
 
+// ---------- 阶段5 参数统一：URL 语义参数（单独打开图表页时用） ----------
+// ?f.time=2026-02-01,2026-02-28 & ?f.org=<节点ID> & ?f.dept=<节点ID> & ?f.doctor=… & ?f.patient=…
+// 只认语义角色键；字段不传，按数据集的参数字段映射自动匹配（数据集详情页可配置）
+const urlParamKeys = ['time', 'org', 'dept', 'doctor', 'patient'] as const
+const urlParamLabels: Record<string, string> = { time: '时间', org: '机构', dept: '科室', doctor: '医生', patient: '患者' }
+const urlParams = ref<{ key: string; value: any }[]>([])
+
+function parseUrlParams() {
+  const found: { key: string; value: any }[] = []
+  for (const key of urlParamKeys) {
+    const raw = route.query[`f.${key}`]
+    if (typeof raw === 'string' && raw) {
+      found.push({ key, value: key === 'time' ? raw.split(',') : (raw.includes(',') ? raw.split(',').filter(Boolean) : raw) })
+    }
+  }
+  urlParams.value = found
+}
+parseUrlParams()
+
+function urlParamInputs() {
+  return urlParams.value.map(p => ({
+    key: `f_${p.key}`, role: p.key, value: p.value, label: urlParamLabels[p.key]
+  }))
+}
+
 let previewTimer: any = null
 let previewSeq = 0
 
@@ -635,10 +660,17 @@ async function doPreview() {
   try {
     const res = await previewChart({
       datasetId: form.value.datasetId,
-      specJson: JSON.stringify(spec.value)
+      specJson: JSON.stringify(spec.value),
+      params: urlParamInputs()
     })
     if (seq !== previewSeq) return // 过期响应丢弃
     if (res.code === 0 && res.data) {
+      if (res.data.pendingParams?.length) {
+        // URL 参数里有必填项（不会发生：URL 参数不带 required），防御性处理
+        result.value = null
+        skippedHints.value = res.data.pendingParams.map(x => `请选择：${x}`)
+        return
+      }
       result.value = res.data
       skippedHints.value = res.data.skipped || []
     } else {
@@ -765,6 +797,9 @@ const enableCompare = computed({
     <div class="designer-header">
       <el-button text @click="goBack">← 返回</el-button>
       <span class="title">{{ chartId ? '编辑图表' : '新建图表' }}{{ dirty ? ' *' : '' }}</span>
+      <el-tag v-for="p in urlParams" :key="p.key" size="small" type="info" effect="plain" class="url-param-tag">
+        URL参数 {{ urlParamLabels[p.key] }}：{{ Array.isArray(p.value) ? p.value.join(' ~ ') : p.value }}
+      </el-tag>
       <div class="actions">
         <el-button :disabled="!chartId" @click="doSave(true)">另存为</el-button>
         <el-button type="primary" :loading="saving" @click="doSave()">保存</el-button>

@@ -1,0 +1,544 @@
+using System.Text.Json;
+using Bi.Application.Permissions;
+using Bi.Application.Sql;
+using Bi.Domain.Entities;
+using Microsoft.EntityFrameworkCore;
+
+namespace Bi.Application.Charts;
+
+/// <summary>
+/// 阶段5 参数统一：图表查询入口直接收 params，由服务端解析成字段筛选。
+/// 一次解析覆盖面板、报表、单独图表页、门户、大屏——它们只负责收集"哪个角色填了什么值"。
+/// </summary>
+
+/// <summary>一个参数的取值（来源：URL/页面筛选器/API 调用方）。机构、科室传 sys_org 节点 id。</summary>
+public sealed record ChartParamInput
+{
+    /// <summary>参数标识（面板/报表的筛选角色 id），仅用于提示与默认取值</summary>
+    public string Key { get; init; } = string.Empty;
+
+    /// <summary>语义角色：time / org / dept / doctor / patient / custom</summary>
+    public string Role { get; init; } = "custom";
+
+    /// <summary>手动绑定的物理字段（面板/报表的绑定矩阵）；不传则按数据集的参数字段映射自动匹配</summary>
+    public string? Field { get; init; }
+
+    public JsonElement? Value { get; init; }
+
+    /// <summary>必填：取不到值（含默认值）时返回"待选择"，不查询全量</summary>
+    public bool Required { get; init; }
+
+    /// <summary>默认值来源：fixed / currentUserOrg / currentUserDept / currentMonth</summary>
+    public string? DefaultSource { get; init; }
+
+    /// <summary>DefaultSource=fixed 时的默认值（多值用逗号分隔）</summary>
+    public string? DefaultValue { get; init; }
+
+    public string? Label { get; init; }
+}
+
+/// <summary>解析结果：追加到外部筛选的条件 + 待选择提示 + 跳过说明；Error 非空时调用方必须拒绝查询</summary>
+public sealed record ChartParamOutcome
+{
+    public List<ChartFilterSpec> Filters { get; init; } = new();
+    public List<string> Pending { get; init; } = new();
+    public List<string> Hints { get; init; } = new();
+
+    /// <summary>解析失败原因（参数越权、节点不存在等）；可变：解析过程中逐个设置</summary>
+    public string? Error { get; set; }
+
+    public bool HasPending => Pending.Count > 0;
+}
+
+/// <summary>
+/// 数据集上的"参数字段映射"：角色 → 输出列。存 bi_dataset.param_schema（jsonb，原先只存未用）。
+/// 格式：{"roles":[{"key":"time","field":"charge_time"},{"key":"doctor","field":"doctor_name"}]}。
+/// 机构/科室不填时回落到数据权限的机构列/科室列，时间不填时回落到第一个日期角色字段——
+/// 所以常见数据集一个都不用填。
+/// </summary>
+public sealed record DatasetParamMap
+{
+    public const int MaxRoles = 20;
+    private static readonly HashSet<string> StandardRoles = new(StringComparer.OrdinalIgnoreCase)
+        { "time", "org", "dept", "doctor", "patient" };
+
+    private IReadOnlyDictionary<string, string> Fields { get; init; } = new Dictionary<string, string>();
+
+    public string? FieldFor(string roleKey)
+        => Fields.TryGetValue((roleKey ?? string.Empty).Trim().ToLowerInvariant(), out var field) ? field : null;
+
+    public static readonly DatasetParamMap Empty = new();
+
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+
+    public static DatasetParamMap Parse(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return Empty;
+        try
+        {
+            var raw = JsonSerializer.Deserialize<ParamMapDto>(json, JsonOptions);
+            if (raw?.Roles == null) return Empty;
+            var fields = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var entry in raw.Roles)
+            {
+                var key = (entry.Key ?? string.Empty).Trim().ToLowerInvariant();
+                var field = (entry.Field ?? string.Empty).Trim();
+                if (key.Length > 0 && field.Length > 0 && !fields.ContainsKey(key)) fields[key] = field;
+            }
+            return new DatasetParamMap { Fields = fields };
+        }
+        catch
+        {
+            return Empty;
+        }
+    }
+
+    /// <summary>保存前的校验：JSON 形状、取值合法性。返回 null 表示通过。</summary>
+    public static string? Validate(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        ParamMapDto? raw;
+        try
+        {
+            raw = JsonSerializer.Deserialize<ParamMapDto>(json, JsonOptions);
+        }
+        catch
+        {
+            return "参数字段映射不是合法的 JSON";
+        }
+        if (raw?.Roles == null) return null;
+        if (raw.Roles.Count > MaxRoles) return $"参数字段映射最多 {MaxRoles} 条";
+
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in raw.Roles)
+        {
+            var key = (entry.Key ?? string.Empty).Trim();
+            var field = (entry.Field ?? string.Empty).Trim();
+            if (key.Length == 0) return "参数字段映射里存在空的参数角色";
+            if (key.Length > 64) return $"参数角色 \"{key}\" 过长（最多 64 个字符）";
+            if (!seen.Add(key)) return $"参数角色 \"{key}\" 重复";
+            if (field.Length == 0) return $"参数角色 \"{key}\" 没有选择字段";
+            if (!SqlIdentifier.IsValidName(field)) return $"参数角色 \"{key}\" 的字段名 \"{field}\" 不合法";
+            if (field.Length > 128) return $"参数角色 \"{key}\" 的字段名过长";
+        }
+        return null;
+    }
+
+    private sealed class ParamMapDto
+    {
+        public List<ParamEntryDto>? Roles { get; set; }
+    }
+
+    private sealed class ParamEntryDto
+    {
+        public string? Key { get; set; }
+        public string? Field { get; set; }
+    }
+}
+
+/// <summary>参数解析的纯函数核心（不碰数据库；组织行与用户数据范围由调用方取好传入）</summary>
+public static class ChartParamCore
+{
+    /// <summary>
+    /// 把参数取值解析成字段筛选。
+    /// org/dept 传节点 id：展开"本节点及下级"，翻译成业务取值（data_values 的并集），
+    /// 并核对不超出当前账号的数据范围——越出即拒绝，不做交集。
+    /// </summary>
+    public static ChartParamOutcome Resolve(
+        IReadOnlyList<ChartParamInput> inputs,
+        DatasetParamMap paramMap,
+        IReadOnlyCollection<string> datasetColumns,
+        PermissionFieldMap permissionMap,
+        string? defaultTimeField,
+        IReadOnlyList<DataPermissionService.OrgInput> orgs,
+        IReadOnlyList<DataPermissionFilter> userFilters,
+        long? userOrgId,
+        IReadOnlyList<DatasetField>? datasetFields = null)
+    {
+        var outcome = new ChartParamOutcome();
+        var columns = new HashSet<string>(
+            datasetColumns.Where(c => !string.IsNullOrWhiteSpace(c)).Select(c => c.Trim()),
+            StringComparer.OrdinalIgnoreCase);
+
+        foreach (var raw in inputs ?? Array.Empty<ChartParamInput>())
+        {
+            if (raw == null) continue;
+            var role = NormalizeRole(raw.Role);
+            var label = string.IsNullOrWhiteSpace(raw.Label) ? raw.Key : raw.Label!;
+
+            var field = ResolveField(raw, role, paramMap, columns, permissionMap, defaultTimeField, outcome, label);
+            if (field == null) continue;
+
+            // ---------- 取值：显式取值 > 默认值 ----------
+            var hasExplicit = HasValue(raw.Value);
+            List<string> values;
+            if (hasExplicit)
+            {
+                var (parsed, error) = ParseValues(raw.Value!.Value, role);
+                if (error != null)
+                {
+                    outcome.Error = $"{label}：{error}";
+                    return outcome;
+                }
+                values = parsed;
+            }
+            else
+            {
+                var (defaultValue, defaultError) = ResolveDefault(raw, role, userOrgId);
+                if (defaultError != null)
+                {
+                    outcome.Error = defaultError;
+                    return outcome;
+                }
+                values = defaultValue;
+                if (values.Count == 0)
+                {
+                    if (raw.Required)
+                    {
+                        outcome.Pending.Add(label);
+                        continue;
+                    }
+                    outcome.Hints.Add($"参数「{label}」未填写，未生效");
+                    continue;
+                }
+            }
+
+            if (values.Count == 0)
+            {
+                if (raw.Required) { outcome.Pending.Add(label); continue; }
+                outcome.Hints.Add($"参数「{label}」未填写，未生效");
+                continue;
+            }
+
+            // ---------- 按角色落成筛选 ----------
+            switch (role)
+            {
+                case "time":
+                {
+                    var start = values.Count > 0 ? values[0] : null;
+                    var end = values.Count > 1 ? values[1] : values[0];
+                    if (start == null || end == null || !DateTime.TryParse(start, out var s) || !DateTime.TryParse(end, out var e))
+                    {
+                        outcome.Hints.Add($"参数「{label}」的日期无法解析（期望 2026-02-01 或 2026-02-01,2026-02-28），已忽略");
+                        continue;
+                    }
+                    if (s > e) (s, e) = (e, s);
+                    outcome.Filters.Add(new ChartFilterSpec
+                    {
+                        Field = field,
+                        Operator = "between",
+                        Value = JsonSerializer.SerializeToElement(new[] { s.ToString("yyyy-MM-dd"), e.ToString("yyyy-MM-dd") })
+                    });
+                    break;
+                }
+                case "org":
+                case "dept":
+                {
+                    // 节点 id → 本节点及下级 → 业务取值并集
+                    var nodeIds = new List<long>();
+                    foreach (var v in values)
+                    {
+                        if (!long.TryParse(v, out var id) || id <= 0)
+                        {
+                            outcome.Error = $"{label}：请选择组织节点（收到了 \"{v}\"，不是节点ID）";
+                            return outcome;
+                        }
+                        nodeIds.Add(id);
+                    }
+
+                    var (translated, missing, noValues) = TranslateOrgValues(nodeIds, orgs);
+                    if (missing.Count > 0)
+                    {
+                        outcome.Error = $"{label}：组织节点不存在或已被删除";
+                        return outcome;
+                    }
+                    if (translated.Count == 0)
+                    {
+                        outcome.Error = $"{label}：所选组织（含下级）没有配置业务取值，无法过滤数据。请在\"组织机构\"里为相应节点填写业务取值";
+                        return outcome;
+                    }
+
+                    // 数据范围核对：越出即拒绝
+                    var scopeFilter = userFilters?.FirstOrDefault(f =>
+                        string.Equals(f.ScopeKind, role, StringComparison.OrdinalIgnoreCase));
+                    if (scopeFilter != null)
+                    {
+                        var allowed = new HashSet<string>(scopeFilter.AllowedValues, StringComparer.OrdinalIgnoreCase);
+                        if (scopeFilter.DenyAll || translated.Any(v => !allowed.Contains(v)))
+                        {
+                            outcome.Error = $"参数「{label}」超出了您可访问的数据范围，已拒绝查询";
+                            return outcome;
+                        }
+                    }
+
+                    outcome.Filters.Add(BuildValuesFilter(field, translated, IntegerColumn(field, translated, datasetFields)));
+                    break;
+                }
+                default:
+                {
+                    outcome.Filters.Add(BuildValuesFilter(field, values, IntegerColumn(field, values, datasetFields)));
+                    break;
+                }
+            }
+        }
+
+        return outcome;
+    }
+
+    // ---------- 字段解析 ----------
+
+    private static string? ResolveField(
+        ChartParamInput input, string role, DatasetParamMap paramMap, HashSet<string> columns,
+        PermissionFieldMap permissionMap, string? defaultTimeField, ChartParamOutcome outcome, string label)
+    {
+        string? field;
+        var explicitField = !string.IsNullOrWhiteSpace(input.Field);
+        if (explicitField)
+        {
+            field = input.Field!.Trim();
+            if (!SqlIdentifier.IsValidName(field) || !columns.Contains(field))
+            {
+                outcome.Error = $"参数「{label}」绑定的字段 \"{field}\" 不是数据集的输出列，请检查绑定设置";
+                return null;
+            }
+            return field;
+        }
+
+        field = role switch
+        {
+            "org" => paramMap.FieldFor("org") ?? permissionMap.Org,
+            "dept" => paramMap.FieldFor("dept") ?? permissionMap.Dept,
+            "time" => paramMap.FieldFor("time") ?? defaultTimeField,
+            "doctor" => paramMap.FieldFor("doctor"),
+            "patient" => paramMap.FieldFor("patient"),
+            _ => paramMap.FieldFor(input.Key)
+        };
+
+        if (string.IsNullOrWhiteSpace(field) || !SqlIdentifier.IsValidName(field) || !columns.Contains(field))
+        {
+            if (input.Required)
+                outcome.Pending.Add(label);
+            else
+                outcome.Hints.Add($"参数「{label}」没有可用的字段（数据集未声明，也未手动绑定），已忽略");
+            return null;
+        }
+        return field;
+    }
+
+    private static string NormalizeRole(string? role)
+    {
+        var value = (role ?? "custom").Trim().ToLowerInvariant();
+        return value is "time" or "org" or "dept" or "doctor" or "patient" ? value : "custom";
+    }
+
+    private static bool HasValue(JsonElement? value)
+    {
+        if (value == null) return false;
+        var el = value.Value;
+        return el.ValueKind switch
+        {
+            JsonValueKind.Undefined => false,
+            JsonValueKind.Null => false,
+            JsonValueKind.String => !string.IsNullOrWhiteSpace(el.GetString()),
+            JsonValueKind.Array => el.EnumerateArray().Any(x => x.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined)),
+            _ => true
+        };
+    }
+
+    /// <summary>取值统一成字符串列表：字符串按逗号拆分（时间区间、多选粘贴都靠它），数组逐个取</summary>
+    private static (List<string> Values, string? Error) ParseValues(JsonElement value, string role)
+    {
+        var result = new List<string>();
+        void addScalar(JsonElement el)
+        {
+            switch (el.ValueKind)
+            {
+                case JsonValueKind.String:
+                    var text = el.GetString();
+                    if (!string.IsNullOrWhiteSpace(text))
+                    {
+                        if (role == "time" || role == "org" || role == "dept")
+                            result.AddRange(text.Split(',').Select(x => x.Trim()).Where(x => x.Length > 0));
+                        else
+                            result.Add(text.Trim());
+                    }
+                    break;
+                case JsonValueKind.Number:
+                    result.Add(el.GetRawText());
+                    break;
+                case JsonValueKind.True or JsonValueKind.False:
+                    result.Add(el.GetBoolean() ? "true" : "false");
+                    break;
+            }
+        }
+
+        if (value.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in value.EnumerateArray()) addScalar(item);
+        }
+        else addScalar(value);
+
+        return (result, null);
+    }
+
+    private static (List<string> Values, string? Error) ResolveDefault(ChartParamInput input, string role, long? userOrgId)
+    {
+        switch ((input.DefaultSource ?? string.Empty).Trim().ToLowerInvariant())
+        {
+            case "fixed":
+                var fixedValue = input.DefaultValue ?? string.Empty;
+                var values = fixedValue.Split(',').Select(x => x.Trim()).Where(x => x.Length > 0).ToList();
+                return (values, null);
+            case "currentuserorg" or "currentuserdept":
+                if (role is not ("org" or "dept"))
+                    return (new List<string>(), $"参数「{input.Label ?? input.Key}」的默认值来源是当前用户组织，但参数角色不是机构/科室");
+                if (userOrgId is null or <= 0)
+                    return (new List<string>(), "当前账号没有所属组织，无法应用\"当前用户组织\"默认值");
+                return (new List<string> { userOrgId.Value.ToString() }, null);
+            case "currentmonth":
+                if (role != "time")
+                    return (new List<string>(), $"参数「{input.Label ?? input.Key}」的默认值来源是本月，但参数角色不是时间");
+                var today = DateTime.Today;
+                return (new List<string> { new DateTime(today.Year, today.Month, 1).ToString("yyyy-MM-dd"), today.ToString("yyyy-MM-dd") }, null);
+            default:
+                return (new List<string>(), null);
+        }
+    }
+
+    /// <summary>节点 id → 本节点及下级（环安全）→ 各节点业务取值的并集。missing=节点不存在；noValues=没有任何业务取值的选中节点（仅用于提示，父节点靠下级取值是常态）</summary>
+    public static (List<string> Values, HashSet<long> Missing, HashSet<long> NoValues) TranslateOrgValues(
+        IReadOnlyList<long> nodeIds, IReadOnlyList<DataPermissionService.OrgInput> orgs)
+    {
+        var byId = orgs.ToDictionary(o => o.Id, o => o);
+        var children = new Dictionary<long, List<long>>();
+        foreach (var org in orgs)
+        {
+            if (org.ParentId > 0)
+            {
+                if (!children.TryGetValue(org.ParentId, out var list)) children[org.ParentId] = list = new();
+                list.Add(org.Id);
+            }
+        }
+
+        var visited = new HashSet<long>();
+        var missing = new HashSet<long>();
+        foreach (var id in nodeIds)
+        {
+            if (!byId.ContainsKey(id)) { missing.Add(id); continue; }
+            // 本节点及下级（BFS，环安全）
+            var queue = new Queue<long>();
+            queue.Enqueue(id);
+            visited.Add(id);
+            while (queue.Count > 0)
+            {
+                var current = queue.Dequeue();
+                if (!children.TryGetValue(current, out var kids)) continue;
+                foreach (var kid in kids)
+                {
+                    if (visited.Add(kid)) queue.Enqueue(kid);
+                }
+            }
+        }
+
+        var values = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var id in visited)
+        {
+            foreach (var v in ParseOrgValues(byId[id].DataValuesJson))
+            {
+                if (seen.Add(v)) values.Add(v);
+            }
+        }
+
+        var noValues = new HashSet<long>(nodeIds.Where(id => byId.ContainsKey(id)
+            && ParseOrgValues(byId[id].DataValuesJson).Count == 0));
+        return (values, missing, noValues);
+    }
+
+    /// <summary>组织业务取值解析：容忍字符串数组与数字数组（整数编码的组织列）；坏格式按没有取值处理</summary>
+    private static List<string> ParseOrgValues(string? json)
+    {
+        var result = new List<string>();
+        if (string.IsNullOrWhiteSpace(json)) return result;
+        try
+        {
+            var el = JsonSerializer.Deserialize<JsonElement>(json);
+            if (el.ValueKind != JsonValueKind.Array) return result;
+            foreach (var item in el.EnumerateArray())
+            {
+                var text = item.ValueKind switch
+                {
+                    JsonValueKind.String => item.GetString(),
+                    JsonValueKind.Number => item.GetRawText(),
+                    _ => null
+                };
+                if (!string.IsNullOrWhiteSpace(text)) result.Add(text.Trim());
+            }
+        }
+        catch
+        {
+            // 取值格式不对：按没有取值处理
+        }
+        return result;
+    }
+
+    /// <summary>组装取值筛选：单值 =（值用标量，引擎的 = 分支不认数组），多值 in；整数列传数字参数（PG 的整数列不接受文本参数）</summary>
+    private static ChartFilterSpec BuildValuesFilter(string field, List<string> values, bool asInteger)
+    {
+        IEnumerable<object> typed = values;
+        if (asInteger)
+        {
+            var numbers = values.Select(v => long.TryParse(v, out var n) ? (object?)n : null).ToList();
+            if (numbers.All(n => n != null)) typed = numbers.Select(n => n!).ToList();
+        }
+        var list = typed.ToList();
+        return new ChartFilterSpec
+        {
+            Field = field,
+            Operator = list.Count == 1 ? "=" : "in",
+            Value = JsonSerializer.SerializeToElement(list.Count == 1 ? list[0] : list)
+        };
+    }
+
+    /// <summary>解析出的字段在数据集里是不是整数类型的列，且这批取值全是整数（整数列传数字参数，PG 的整数列不接受文本参数）</summary>
+    private static bool IntegerColumn(string field, List<string> values, IReadOnlyList<DatasetField>? datasetFields)
+    {
+        var dataType = datasetFields?
+            .FirstOrDefault(f => string.Equals(f.FieldName?.Trim(), field, StringComparison.OrdinalIgnoreCase))?.DataType;
+        return DataPermissionService.IsIntegerType(dataType) && DataPermissionService.IsAllInteger(values);
+    }
+}
+
+/// <summary>
+/// 参数解析服务：负责取组织行等数据库数据，解析本身在 <see cref="ChartParamCore"/>（纯函数，可单测）。
+/// </summary>
+public sealed class ChartParamResolver(Bi.Infrastructure.Data.BiDbContext db)
+{
+    /// <param name="userFilters">当前账号的数据范围（图表路径已经取过，直接传入复用）</param>
+    public async Task<ChartParamOutcome> ResolveAsync(
+        IReadOnlyList<ChartParamInput>? inputs, Dataset dataset,
+        IReadOnlyList<DataPermissionFilter> userFilters, long? userOrgId, CancellationToken ct = default)
+    {
+        if (inputs == null || inputs.Count == 0) return new ChartParamOutcome();
+
+        var needsOrgs = inputs.Any(i =>
+            string.Equals((i.Role ?? string.Empty).Trim(), "org", StringComparison.OrdinalIgnoreCase)
+            || string.Equals((i.Role ?? string.Empty).Trim(), "dept", StringComparison.OrdinalIgnoreCase)
+            || string.Equals((i.DefaultSource ?? string.Empty).Trim(), "currentUserOrg", StringComparison.OrdinalIgnoreCase)
+            || string.Equals((i.DefaultSource ?? string.Empty).Trim(), "currentUserDept", StringComparison.OrdinalIgnoreCase));
+        var orgs = needsOrgs
+            ? await db.Orgs.AsNoTracking()
+                .Select(o => new DataPermissionService.OrgInput(o.Id, o.ParentId, o.DataValues))
+                .ToListAsync(ct)
+            : new List<DataPermissionService.OrgInput>();
+
+        var map = DatasetParamMap.Parse(dataset.ParamSchema);
+        var columns = dataset.Fields.Select(f => f.FieldName).ToList();
+        var permissionMap = PermissionFieldMap.Parse(dataset.PermissionFields);
+        var defaultTimeField = dataset.Fields
+            .FirstOrDefault(f => string.Equals(f.Role, "date", StringComparison.OrdinalIgnoreCase))?.FieldName;
+
+        return ChartParamCore.Resolve(inputs, map, columns, permissionMap, defaultTimeField, orgs, userFilters, userOrgId,
+            dataset.Fields.ToList());
+    }
+}

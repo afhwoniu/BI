@@ -15,6 +15,8 @@ export const useUserStore = defineStore('user', () => {
   const email = ref<string>('')
   const phone = ref<string>('')
   const roles = ref<string[]>([])
+  /** 所属组织节点（登录响应带回），机构/科室类筛选的默认值用它 */
+  const orgId = ref<number | null>(null)
 
   /**
    * 生效的功能权限码。
@@ -37,6 +39,7 @@ export const useUserStore = defineStore('user', () => {
     email.value = (data as UserInfo).email || ''
     phone.value = (data as UserInfo).phone || ''
     roles.value = data.roles || []
+    orgId.value = (data as any).orgId ?? null
     // 注意：空数组表示"有角色但没有任何权限"，与"字段不存在"（旧后端）不同
     permissions.value = Array.isArray(data.permissions) ? data.permissions : null
     dataRestricted.value = data.dataRestricted === true
@@ -82,6 +85,7 @@ export const useUserStore = defineStore('user', () => {
     email.value = ''
     phone.value = ''
     roles.value = []
+    orgId.value = null
     permissions.value = null
     profileLoaded.value = false
     dataRestricted.value = false
@@ -89,7 +93,7 @@ export const useUserStore = defineStore('user', () => {
   }
 
   return {
-    token, userId, username, realName, avatar, email, phone, roles, permissions, profileLoaded, dataRestricted,
+    token, userId, username, realName, avatar, email, phone, roles, orgId, permissions, profileLoaded, dataRestricted,
     isLoggedIn, can, login, logout, fetchUserInfo
   }
 })

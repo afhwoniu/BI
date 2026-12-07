@@ -33,10 +33,13 @@ import { useRoute } from 'vue-router'
 import { getPanelDetail, parsePanelConfig, parseItemBindings, type PanelItem, type FilterRole } from '@/api/panel'
 import { queryChart, type ChartQueryResult } from '@/api/chart'
 import ChartRenderer from '@/components/chart/ChartRenderer.vue'
+import { parseParamUrlQuery, buildChartParams, applyParamDefaults } from '@/utils/chartParams'
+import { useUserStore } from '@/stores/user'
 
-/** 大屏渲染：深色主题 + 统一 ChartRenderer + 筛选器角色(URL ?f.<roleId>=value) + 自动刷新 */
+/** 大屏渲染：深色主题 + 统一 ChartRenderer + 参数化筛选(URL ?f.<roleId>=value) + 自动刷新 */
 
 const route = useRoute()
+const userStore = useUserStore()
 const panelId = Number(route.params.id)
 const screenRef = ref<HTMLDivElement>()
 
@@ -74,19 +77,10 @@ async function loadPanel() {
       panelName.value = res.data.name
       const cfg = parsePanelConfig(res.data.configJson || '{}')
       filterRoles.value = cfg.filterRoles
-
-      for (const [key, val] of Object.entries(route.query)) {
-        if (key.startsWith('f.') && typeof val === 'string' && val) {
-          const fr: FilterRole | undefined = filterRoles.value.find(x => x.id === key.slice(2))
-          if (!fr) continue
-          if (fr.type === 'daterange') {
-            const parts = val.split(',')
-            if (parts.length === 2) filterValues.value[fr.id] = parts
-          } else {
-            filterValues.value[fr.id] = val
-          }
-        }
-      }
+      // URL 参数 + 默认值（当前用户机构/本月/固定值）；机构/科室传组织节点ID，服务端翻译并核对数据范围
+      const parsed = parseParamUrlQuery(route.query as Record<string, any>, filterRoles.value)
+      filterValues.value = parsed.values
+      applyParamDefaults(filterRoles.value, filterValues.value, userStore.orgId || undefined)
 
       canvasItems.value = res.data.items.map((item: PanelItem, index: number) => {
         const layout = JSON.parse(item.layoutJson || '{}')
@@ -122,18 +116,10 @@ async function renderItem(itemKey: string) {
   const item = canvasItems.value.find(i => i.i === itemKey)
   if (!item?.chartId) return
   try {
-    const filters: any[] = []
-    for (const fr of filterRoles.value) {
-      const val = filterValues.value[fr.id]
-      const hasVal = Array.isArray(val) ? val.length === 2 : (val !== undefined && val !== '' && val !== null)
-      const field = item.bindings[fr.id]
-      if (hasVal && field) {
-        if (fr.type === 'daterange' && Array.isArray(val)) filters.push({ field, operator: 'between', value: val })
-        else filters.push({ field, operator: '=', value: val })
-      }
-    }
-    const res = await queryChart(item.chartId, { filters, skipCache: true })
-    if (res.code === 0 && res.data) {
+    // 参数（阶段5）：服务端解析；必填缺失时服务端不执行查询，大屏按空图处理
+    const { params } = buildChartParams(filterRoles.value, filterValues.value, item.bindings)
+    const res = await queryChart(item.chartId, { params, skipCache: true })
+    if (res.code === 0 && res.data && !res.data.pendingParams?.length) {
       results.value.set(itemKey, res.data)
       if (res.data.specJson) specs.value.set(itemKey, JSON.parse(res.data.specJson))
     }

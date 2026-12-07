@@ -12,16 +12,25 @@ namespace Bi.Application.Permissions;
 public static class ChartRowPermission
 {
     /// <summary>
-    /// 把行级约束追加到外部筛选上。返回的裁决为"拒绝"时调用方不得执行查询；
-    /// 否则必须把追加后的 external 交给查询引擎。
+    /// 把行级约束追加到外部筛选上（异步入口：内部取当前账号的数据范围）。
+    /// 返回的裁决为"拒绝"时调用方不得执行查询；否则必须把追加后的 external 交给查询引擎。
     /// </summary>
     public static async Task<RowPermissionDecision> ApplyAsync(
         IDataPermissionService dataPermission, Dataset dataset, long? userId,
         List<ChartFilterSpec> external, CancellationToken ct = default)
     {
-        ArgumentNullException.ThrowIfNull(external);
         var filters = await dataPermission.GetUserFiltersAsync(userId, ct);
-        var decision = RowPermissionResolver.ResolveForDataset(dataset.PermissionFields, filters, dataset.Fields.Select(f => f.FieldName));
+        return Apply(filters, dataset, external);
+    }
+
+    /// <summary>
+    /// 同步核心：调用方已取好数据范围时使用（参数解析要复用同一份 userFilters，避免查两次库）。
+    /// </summary>
+    public static RowPermissionDecision Apply(
+        IReadOnlyList<DataPermissionFilter> userFilters, Dataset dataset, List<ChartFilterSpec> external)
+    {
+        ArgumentNullException.ThrowIfNull(external);
+        var decision = RowPermissionResolver.ResolveForDataset(dataset.PermissionFields, userFilters, dataset.Fields.Select(f => f.FieldName));
         if (decision.Denied) return decision;
 
         foreach (var constraint in decision.Constraints)

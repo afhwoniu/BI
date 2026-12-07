@@ -108,6 +108,7 @@ public class ReportItemDetailDto
     public string? ImageUrl { get; set; }
     public string LayoutJson { get; set; } = "{}";
     public string StyleJson { get; set; } = "{}";
+    public string? ConfigJson { get; set; }
     public int SortOrder { get; set; }
 }
 
@@ -147,6 +148,10 @@ public class ReportItemDto
     public string? ImageUrl { get; set; }
     public string LayoutJson { get; set; } = "{}";
     public string StyleJson { get; set; } = "{}";
+
+    /// <summary>元素配置JSON：筛选角色绑定 {"bindings":{"角色ID":"物理字段名"}}（阶段5 参数统一）</summary>
+    public string? ConfigJson { get; set; }
+
     public int SortOrder { get; set; }
 }
 
@@ -174,6 +179,9 @@ public class ReportItemRenderDto
     public long? PanelId { get; set; }
     public string LayoutJson { get; set; } = "{}";
     public string StyleJson { get; set; } = "{}";
+
+    /// <summary>元素配置JSON：筛选角色绑定（渲染端据此把报表级参数落到该图表）</summary>
+    public string? ConfigJson { get; set; }
     public object? ChartData { get; set; }
     public string? ChartType { get; set; }
     public string? ChartConfig { get; set; }

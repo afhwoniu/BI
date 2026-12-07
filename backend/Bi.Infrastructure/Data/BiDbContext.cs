@@ -395,6 +395,7 @@ public class BiDbContext : DbContext
             entity.Property(e => e.ImageUrl).HasColumnName("image_url").HasMaxLength(500);
             entity.Property(e => e.LayoutJson).HasColumnName("layout_json").HasColumnType("jsonb");
             entity.Property(e => e.StyleJson).HasColumnName("style_json").HasColumnType("jsonb");
+            entity.Property(e => e.ConfigJson).HasColumnName("config_json").HasColumnType("jsonb");
             entity.Property(e => e.SortOrder).HasColumnName("sort_order").HasDefaultValue(0);
             entity.Property(e => e.CreatedAt).HasColumnName("created_at");
             entity.Property(e => e.UpdatedAt).HasColumnName("updated_at");
