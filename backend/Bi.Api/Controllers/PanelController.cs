@@ -4,6 +4,8 @@ using Bi.Infrastructure.Data;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Bi.Api.Auth;
+using Bi.Application.Permissions;
 
 namespace Bi.Api.Controllers;
 
@@ -13,6 +15,7 @@ namespace Bi.Api.Controllers;
 [ApiController]
 [Route("api/v1/[controller]")]
 [Authorize]
+[HasPermission(PermissionCodes.PanelView)]
 public class PanelController : ControllerBase
 {
     private readonly BiDbContext _db;
@@ -85,6 +88,7 @@ public class PanelController : ControllerBase
     /// <summary>
     /// 新增面板
     /// </summary>
+    [HasPermission(PermissionCodes.PanelDesign)]
     [HttpPost]
     public async Task<ActionResult<ApiResponse<long>>> Create([FromBody] PanelCreateDto dto)
     {
@@ -105,6 +109,7 @@ public class PanelController : ControllerBase
     /// <summary>
     /// 更新面板（含子项）
     /// </summary>
+    [HasPermission(PermissionCodes.PanelDesign)]
     [HttpPut("{id}")]
     public async Task<ActionResult<ApiResponse<bool>>> Update(long id, [FromBody] PanelUpdateDto dto)
     {
@@ -142,6 +147,7 @@ public class PanelController : ControllerBase
     /// <summary>
     /// 删除面板
     /// </summary>
+    [HasPermission(PermissionCodes.PanelDesign)]
     [HttpDelete("{id}")]
     public async Task<ActionResult<ApiResponse<bool>>> Delete(long id)
     {

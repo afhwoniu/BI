@@ -375,7 +375,7 @@
                  :class="{ 'kpi-error': kpi.error, 'kpi-clickable': !!currentResult?.detailSql }">
               <!-- 保存按钮（右上角） -->
                <div class="kpi-save-btns">
-                 <el-icon class="kpi-save-btn" @click.stop="saveChartToManage(-1 - idx, kpi)" title="保存到图表管理"><FolderAdd /></el-icon>
+                 <el-icon v-if="canSaveChart" class="kpi-save-btn" @click.stop="saveChartToManage(-1 - idx, kpi)" title="保存到图表管理"><FolderAdd /></el-icon>
                  <el-icon class="kpi-save-btn" @click.stop="saveKpiAsImage(idx, kpi.title)" title="保存为图片"><Picture /></el-icon>
                </div>
               <div class="kpi-content" @click="handleKpiClick(kpi, idx)">
@@ -427,7 +427,7 @@
                   <el-button size="small" type="success" @click="saveChartAsImage(idx, chart.title)" title="保存为图片">
                     <el-icon><Picture /></el-icon>
                   </el-button>
-                  <el-button size="small" type="primary" :loading="savingChartIdx === idx" @click="saveChartToManage(idx, chart)" title="保存到图表管理">
+                  <el-button v-if="canSaveChart" size="small" type="primary" :loading="savingChartIdx === idx" @click="saveChartToManage(idx, chart)" title="保存到图表管理">
                     <el-icon><FolderAdd /></el-icon>
                   </el-button>
                 </div>
@@ -724,9 +724,8 @@ import { ElMessage } from 'element-plus'
 import { Promotion, FullScreen, Download, DataLine, Grid, RefreshLeft, Refresh, Search, User, Filter, CircleClose, Document, Delete, Edit, Picture, FolderAdd } from '@element-plus/icons-vue'
 import * as echarts from 'echarts'
 import html2canvas from 'html2canvas'
-import { getDatasourceList } from '@/api/datasource'
-import { getConfig } from '@/api/config'
-import { aiChat, aiDetail, aiDrill, aiRefresh, getAiTables, getAiSessions, aiReplay, uploadChartImages, deleteAiSession, updateAiSessionTitle, getSessionImages, deleteSessionImage, saveAsChart as saveAsChartApi, type AiChatResponse, type TableInfo, type DrillFilter, type DetailRequest, type DetailResponse, type DrillRequest, type MeasureField, type RefreshRequest, type SessionListItem, type QueryItem } from '@/api/ai'
+import { useUserStore } from '@/stores/user'
+import { aiChat, aiDetail, aiDrill, aiRefresh, getAiTables, getAiSessions, aiReplay, uploadChartImages, deleteAiSession, updateAiSessionTitle, getSessionImages, deleteSessionImage, saveAsChart as saveAsChartApi, getAiOptions, type AiChatResponse, type TableInfo, type DrillFilter, type DetailRequest, type DetailResponse, type DrillRequest, type MeasureField, type RefreshRequest, type SessionListItem, type QueryItem } from '@/api/ai'
 import VoiceInput from '@/components/VoiceInput.vue'
 import VoiceWakeup from '@/components/VoiceWakeup.vue'
 import PptGenerator from '@/components/PptGenerator.vue'
@@ -734,6 +733,10 @@ import WordGenerator from '@/components/WordGenerator.vue'
 
 // 语音组件引用
 const voiceInputRef = ref<InstanceType<typeof VoiceInput> | null>(null)
+
+// "保存到图表管理"会新建数据集和图表，后端要求图表设计权限；没有权限的账号不显示入口
+const userStore = useUserStore()
+const canSaveChart = computed(() => userStore.can('chart.design'))
 const voiceWakeupRef = ref<InstanceType<typeof VoiceWakeup> | null>(null)
 void voiceWakeupRef // 防止未使用警告（模板中使用）
 
@@ -2179,29 +2182,20 @@ function formatKpiValue(value: number): string {
   }
 }
 
-// 加载数据源列表和默认数据源配置
+// 加载数据源列表和默认数据源配置。
+// 走 AI 自己的接口：数据源列表、系统配置接口要求更高的权限，只有查看权限的账号调会 403，页面就没有数据源可选
 const loadDatasources = async () => {
   try {
-    // 1. 加载数据源列表
-    const res = await getDatasourceList()
-    if (res.code === 0) {
-      datasources.value = res.data || []
-    }
-
-    // 2. 从系统配置获取默认AI数据源
-    try {
-      const configRes = await getConfig('ai.default.datasource')
-      if (configRes.code === 0 && configRes.data) {
-        const defaultDsId = Number(configRes.data)
-        if (defaultDsId && datasources.value.some(ds => ds.id === defaultDsId)) {
-          selectedDatasourceId.value = defaultDsId
-        }
+    const res = await getAiOptions()
+    if (res.code === 0 && res.data) {
+      datasources.value = res.data.datasources || []
+      const defaultDsId = res.data.defaultDatasourceId
+      if (defaultDsId && datasources.value.some(ds => ds.id === defaultDsId)) {
+        selectedDatasourceId.value = defaultDsId
       }
-    } catch (configErr) {
-      console.warn('获取默认数据源配置失败，将使用第一个数据源', configErr)
     }
 
-    // 3. 如果没有配置默认数据源，使用第一个数据源
+    // 没有配置默认数据源时使用第一个数据源
     if (!selectedDatasourceId.value && datasources.value.length > 0) {
       selectedDatasourceId.value = datasources.value[0].id
     }

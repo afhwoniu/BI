@@ -2,7 +2,7 @@
   <div class="report-list">
     <div class="page-header">
       <h2>报表管理</h2>
-      <el-button type="primary" @click="handleCreate">
+      <el-button v-if="canDesign" type="primary" @click="handleCreate">
         <el-icon><Plus /></el-icon>新建报表
       </el-button>
     </div>
@@ -30,9 +30,9 @@
       </el-table-column>
       <el-table-column label="操作" width="200" fixed="right">
         <template #default="{ row }">
-          <el-button type="primary" link @click="handleEdit(row)">编辑</el-button>
+          <el-button v-if="canDesign" type="primary" link @click="handleEdit(row)">编辑</el-button>
           <el-button type="success" link @click="handlePreview(row)">预览</el-button>
-          <el-button type="danger" link @click="handleDelete(row)">删除</el-button>
+          <el-button v-if="canDesign" type="danger" link @click="handleDelete(row)">删除</el-button>
         </template>
       </el-table-column>
     </el-table>
@@ -62,7 +62,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus } from '@element-plus/icons-vue'
@@ -73,8 +73,12 @@ import {
   deleteReport,
   type ReportListItem 
 } from '@/api/report'
+import { useUserStore } from '@/stores/user'
 
 const router = useRouter()
+// 新建/编辑/删除是设计动作，没有报表设计权限的账号（查看者）不显示入口
+const userStore = useUserStore()
+const canDesign = computed(() => userStore.can('report.design'))
 const loading = ref(false)
 const saving = ref(false)
 const list = ref<ReportListItem[]>([])

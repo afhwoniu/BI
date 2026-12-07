@@ -5,6 +5,8 @@ using Bi.Infrastructure.Data;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Bi.Api.Auth;
+using Bi.Application.Permissions;
 
 namespace Bi.Api.Controllers;
 
@@ -14,6 +16,7 @@ namespace Bi.Api.Controllers;
 [ApiController]
 [Route("api/v1/kpi")]
 [Authorize]
+[HasPermission(PermissionCodes.KpiView)]
 public class KpiController : ControllerBase
 {
     private readonly BiDbContext _db;
@@ -47,6 +50,7 @@ public class KpiController : ControllerBase
     /// <summary>
     /// 创建分类
     /// </summary>
+    [HasPermission(PermissionCodes.KpiManage)]
     [HttpPost("categories")]
     public async Task<ActionResult<ApiResponse<KpiCategory>>> CreateCategory([FromBody] KpiCategoryCreateDto dto)
     {
@@ -67,6 +71,7 @@ public class KpiController : ControllerBase
     /// <summary>
     /// 更新分类
     /// </summary>
+    [HasPermission(PermissionCodes.KpiManage)]
     [HttpPut("categories/{id}")]
     public async Task<ActionResult<ApiResponse<KpiCategory>>> UpdateCategory(long id, [FromBody] KpiCategoryCreateDto dto)
     {
@@ -87,6 +92,7 @@ public class KpiController : ControllerBase
     /// <summary>
     /// 删除分类
     /// </summary>
+    [HasPermission(PermissionCodes.KpiManage)]
     [HttpDelete("categories/{id}")]
     public async Task<ActionResult<ApiResponse<bool>>> DeleteCategory(long id)
     {
@@ -181,6 +187,7 @@ public class KpiController : ControllerBase
     /// <summary>
     /// 创建指标
     /// </summary>
+    [HasPermission(PermissionCodes.KpiManage)]
     [HttpPost("definitions")]
     public async Task<ActionResult<ApiResponse<KpiDefinition>>> CreateDefinition([FromBody] KpiDefinitionCreateDto dto)
     {
@@ -212,6 +219,7 @@ public class KpiController : ControllerBase
     /// <summary>
     /// 更新指标
     /// </summary>
+    [HasPermission(PermissionCodes.KpiManage)]
     [HttpPut("definitions/{id}")]
     public async Task<ActionResult<ApiResponse<KpiDefinition>>> UpdateDefinition(long id, [FromBody] KpiDefinitionCreateDto dto)
     {
@@ -246,6 +254,7 @@ public class KpiController : ControllerBase
     /// <summary>
     /// 删除指标
     /// </summary>
+    [HasPermission(PermissionCodes.KpiManage)]
     [HttpDelete("definitions/{id}")]
     public async Task<ActionResult<ApiResponse<bool>>> DeleteDefinition(long id)
     {
@@ -289,6 +298,7 @@ public class KpiController : ControllerBase
     /// <summary>
     /// 为指标生成向量
     /// </summary>
+    [HasPermission(PermissionCodes.KpiManage)]
     [HttpPost("definitions/{id}/embedding")]
     public async Task<ActionResult<ApiResponse<bool>>> GenerateEmbedding(long id)
     {
@@ -307,6 +317,7 @@ public class KpiController : ControllerBase
     /// <summary>
     /// 批量生成向量
     /// </summary>
+    [HasPermission(PermissionCodes.KpiManage)]
     [HttpPost("definitions/embeddings")]
     public async Task<ActionResult<ApiResponse<bool>>> GenerateEmbeddings([FromBody] List<long>? ids)
     {

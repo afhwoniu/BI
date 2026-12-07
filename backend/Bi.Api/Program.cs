@@ -1,4 +1,6 @@
 using System.Text;
+using Bi.Api.Auth;
+using Bi.Api.Controllers;
 using Bi.Api.Middlewares;
 using Bi.Api.Services;
 using Bi.Api.Swagger;
@@ -6,6 +8,7 @@ using Bi.Application.Services;
 using Bi.Application.Sql;
 using Bi.Infrastructure.Data;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Authorization;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
 using Serilog;
@@ -70,7 +73,10 @@ builder.Services.AddSingleton<ITextChunkerService, TextChunkerService>();
 builder.Services.AddScoped<IKnowledgeService, KnowledgeService>();
 
 // 文档处理后台服务（异步处理分块和向量化）
-builder.Services.AddHostedService<DocumentProcessingService>();
+// BackgroundServices:Enabled=false 时不启动后台任务（同机再起一个调试实例时用它，避免定时任务被重复执行）
+var backgroundServicesEnabled = builder.Configuration.GetValue("BackgroundServices:Enabled", true);
+if (backgroundServicesEnabled)
+    builder.Services.AddHostedService<DocumentProcessingService>();
 
 // 统一检索服务（RAG）
 builder.Services.AddScoped<IUnifiedSearchService, UnifiedSearchService>();
@@ -83,8 +89,14 @@ builder.Services.AddHttpClient<IAsrService, ZhipuAsrService>();
 
 // 预警模块服务（建表已迁移至 EF 迁移 SyncAlertTablesAndSnapshot，不再需要 SchemaInitializer）
 builder.Services.AddScoped<IAlertEngineService, AlertEngineService>();
-builder.Services.AddHostedService<AlertSchedulerService>();
-builder.Services.AddHostedService<AlertNotificationDispatcherService>();
+if (backgroundServicesEnabled)
+{
+    builder.Services.AddHostedService<AlertSchedulerService>();
+    builder.Services.AddHostedService<AlertNotificationDispatcherService>();
+}
+
+// 功能权限：每次请求从库里取当前用户的角色权限
+builder.Services.AddScoped<Bi.Application.Permissions.IPermissionService, Bi.Application.Permissions.PermissionService>();
 
 // 添加JWT认证
 var jwtSection = builder.Configuration.GetSection("Jwt");
@@ -101,6 +113,19 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
             ValidIssuer = jwtSection["Issuer"],
             ValidAudience = jwtSection["Audience"],
             IssuerSigningKey = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(secretKey))
+        };
+        // 令牌有效期内被禁用或删除的用户立即失效
+        options.Events = new JwtBearerEvents
+        {
+            OnTokenValidated = async context =>
+            {
+                if (!long.TryParse(context.Principal?.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value, out var userId) || userId <= 0) return;
+                var permissionService = context.HttpContext.RequestServices.GetService<Bi.Application.Permissions.IPermissionService>();
+                if (permissionService == null) return;
+                var snapshot = await permissionService.GetAsync(userId, context.HttpContext.RequestAborted);
+                if (!snapshot.Exists || !snapshot.IsEnabled)
+                    context.Fail("用户不存在或已被禁用");
+            }
         };
     });
 
@@ -121,6 +146,11 @@ builder.Services.AddControllers()
     {
         options.JsonSerializerOptions.PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase;
     });
+
+// 功能权限校验：[HasPermission("xxx")] 按需生成策略；授权失败返回统一 JSON
+builder.Services.AddSingleton<IAuthorizationPolicyProvider, PermissionPolicyProvider>();
+builder.Services.AddScoped<IAuthorizationHandler, PermissionAuthorizationHandler>();
+builder.Services.AddSingleton<IAuthorizationMiddlewareResultHandler, JsonAuthorizationResultHandler>();
 
 // 添加Swagger
 builder.Services.AddEndpointsApiExplorer();
@@ -154,31 +184,25 @@ if (app.Environment.IsDevelopment())
     var db = scope.ServiceProvider.GetRequiredService<BiDbContext>();
     db.Database.Migrate();
 
-    // 初始化默认管理员账号（PBKDF2 哈希）+ 预置三角色
-    if (!db.SysUsers.Any())
-    {
-        var adminRole = new Bi.Domain.Entities.SysRole { RoleCode = "admin", RoleName = "系统管理员", Permissions = "[\"*\"]" };
-        var designerRole = new Bi.Domain.Entities.SysRole { RoleCode = "designer", RoleName = "数据设计者", Permissions = "[\"chart.design\",\"dataset.design\",\"panel.design\",\"report.design\",\"datasource.manage\",\"kpi.manage\",\"knowledge.manage\",\"ai.use\",\"alert.manage\",\"publish.manage\"]" };
-        var viewerRole = new Bi.Domain.Entities.SysRole { RoleCode = "viewer", RoleName = "数据查看者", Permissions = "[\"portal.view\"]" };
-        db.Roles.AddRange(adminRole, designerRole, viewerRole);
-
-        var admin = new Bi.Domain.Entities.SysUser
-        {
-            Username = "admin",
-            PasswordHash = Bi.Api.Controllers.PasswordHasher.Hash("admin123"),
-            RealName = "系统管理员",
-            IsEnabled = true
-        };
-        db.SysUsers.Add(admin);
-        db.SaveChanges();
-        db.UserRoles.Add(new Bi.Domain.Entities.SysUserRole { UserId = admin.Id, RoleId = adminRole.Id });
-        db.SaveChanges();
-        Log.Information("已创建默认管理员账号(admin/admin123, PBKDF2)和三个预置角色: admin/designer/viewer");
-    }
-
     // 初始化默认系统配置
     var configService = scope.ServiceProvider.GetRequiredService<IConfigService>();
     configService.InitializeDefaultsAsync().GetAwaiter().GetResult();
+}
+
+// 权限数据预置（幂等，任何环境都执行）：预置三个角色；已有用户的库里给 admin 账号补上管理员角色；全新库创建初始管理员。
+// 初始管理员密码取 Security:InitialAdminPassword；未配置时开发环境沿用 admin123，其他环境随机生成并只在日志里出现一次。
+using (var scope = app.Services.CreateScope())
+{
+    var db = scope.ServiceProvider.GetRequiredService<BiDbContext>();
+    var initialPassword = builder.Configuration["Security:InitialAdminPassword"];
+    if (string.IsNullOrWhiteSpace(initialPassword))
+    {
+        initialPassword = app.Environment.IsDevelopment()
+            ? "admin123"
+            : Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(8));
+    }
+    var seedNotes = await Bi.Application.Permissions.RoleSeeder.SeedAsync(db, PasswordHasher.Hash, initialPassword);
+    foreach (var note in seedNotes) Log.Information("权限预置: {Note}", note);
 }
 
 Log.Information("智能BI可视化平台启动成功，监听端口: 11510");

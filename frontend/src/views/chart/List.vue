@@ -5,9 +5,13 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { Search, Edit, Delete } from '@element-plus/icons-vue'
 import { getChartList, deleteChart, getChartUsages, queryChart, type Chart, type ChartQueryResult, type ChartUsage } from '@/api/chart'
 import { formatDateTime } from '@/utils/format'
+import { useUserStore } from '@/stores/user'
 import ChartRenderer from '@/components/chart/ChartRenderer.vue'
 
 const router = useRouter()
+// 新建/设计/删除是设计动作，没有图表设计权限的账号（查看者）不显示入口
+const userStore = useUserStore()
+const canDesign = computed(() => userStore.can('chart.design'))
 const loading = ref(false)
 const list = ref<Chart[]>([])
 const keyword = ref('')
@@ -124,7 +128,7 @@ async function handleDelete(row: Chart) {
           <span>图表管理</span>
           <div class="header-actions">
             <el-input v-model="keyword" placeholder="搜索名称/数据集/备注" clearable style="width: 240px" :prefix-icon="Search" />
-            <el-button type="primary" @click="goDesign()">新建图表</el-button>
+            <el-button v-if="canDesign" type="primary" @click="goDesign()">新建图表</el-button>
           </div>
         </div>
       </template>
@@ -140,10 +144,10 @@ async function handleDelete(row: Chart) {
             </div>
             <div class="chart-time">更新于 {{ formatDateTime(row.updatedAt) }}</div>
             <div class="chart-actions">
-              <el-button size="small" type="primary" plain :icon="Edit" @click="goDesign(row.id)">设计</el-button>
+              <el-button v-if="canDesign" size="small" type="primary" plain :icon="Edit" @click="goDesign(row.id)">设计</el-button>
               <el-button size="small" @click="openPreview(row)">预览</el-button>
               <el-button size="small" @click="openUsages(row)">引用</el-button>
-              <el-button size="small" type="danger" plain :icon="Delete" @click="handleDelete(row)">删除</el-button>
+              <el-button v-if="canDesign" size="small" type="danger" plain :icon="Delete" @click="handleDelete(row)">删除</el-button>
             </div>
           </el-card>
         </div>

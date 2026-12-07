@@ -37,6 +37,9 @@ public class ChartQueryPlan
     /// <summary>被跳过的配置项说明（字段不在白名单等）</summary>
     public List<string> Skipped { get; set; } = new();
 
+    /// <summary>真正进了 WHERE 的行级数据权限约束条数（供 ChartRowPermission.IsEnforced 兜底核对）</summary>
+    public int RowPermissionFilters { get; set; }
+
     /// <summary>排序输出列序号（1 起，0=未排序）</summary>
     public int SortOrdinal { get; set; }
 
@@ -144,14 +147,6 @@ public static class ChartQueryEngine
             measureParts.Add(BuildAggSql(m, alias));
         }
 
-        if (dim == null && measureParts.Count == 0)
-        {
-            // 没有可用维度与度量：与旧行为一致，对基础 SQL 限行返回
-            plan.MainSql = BusinessSqlLimiter.Apply(baseSql, dbType, 1000, BusinessRowLimitMode.Append);
-            plan.Skipped.Add("无可用维度/度量，已退化为基础数据预览");
-            return plan;
-        }
-
         if (dim != null && measureParts.Count == 0)
         {
             // 维度可用但度量全部被跳过（如字段已从数据集中删除）：退化为按维度计数。
@@ -206,6 +201,7 @@ public static class ChartQueryEngine
             if (ChartSqlBuilder.TryBuildCondition(f, allowedFields, parameters, ref paramIndex, out var cond, out var skip))
             {
                 whereParts.Add(cond!);
+                if (f.IsRowPermission) plan.RowPermissionFilters++;
 
                 if (isDateRangeFilter && dim != null)
                 {
@@ -248,6 +244,18 @@ public static class ChartQueryEngine
         var inner = $"SELECT * FROM ({baseSql.Trim().TrimEnd(';')}) AS t";
         if (whereParts.Count > 0)
             inner += $" WHERE {string.Join(" AND ", whereParts)}";
+
+        if (dim == null && measureParts.Count == 0)
+        {
+            // 没有可用维度与度量：对基础 SQL 限行返回。
+            // 有筛选时（包括数据权限的行级约束）必须先套上条件再限行，不能因为图表退化就绕过过滤；没有筛选时与旧行为一致
+            plan.MainSql = whereParts.Count > 0
+                ? BusinessSqlLimiter.Apply(inner, dbType, 1000, BusinessRowLimitMode.Append)
+                : BusinessSqlLimiter.Apply(baseSql, dbType, 1000, BusinessRowLimitMode.Append);
+            plan.Parameters = parameters;
+            plan.Skipped.Add("无可用维度/度量，已退化为基础数据预览");
+            return plan;
+        }
 
         if (dim == null)
         {

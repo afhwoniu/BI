@@ -2,6 +2,8 @@ using Bi.Application.Services;
 using Bi.Domain.Entities;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Bi.Api.Auth;
+using Bi.Application.Permissions;
 
 namespace Bi.Api.Controllers;
 
@@ -12,6 +14,7 @@ namespace Bi.Api.Controllers;
 [ApiController]
 [Route("api/v1/knowledge-test")]
 [Authorize]
+[HasPermission(PermissionCodes.KnowledgeView)]
 public class KnowledgeTestController : ControllerBase
 {
     private readonly IKnowledgeTestService _testService;
@@ -52,6 +55,7 @@ public class KnowledgeTestController : ControllerBase
     /// <summary>
     /// 创建测试用例
     /// </summary>
+    [HasPermission(PermissionCodes.KnowledgeManage)]
     [HttpPost("cases")]
     public async Task<IActionResult> CreateTestCase([FromBody] CreateTestCaseRequest req)
     {
@@ -73,6 +77,7 @@ public class KnowledgeTestController : ControllerBase
     /// <summary>
     /// 更新测试用例
     /// </summary>
+    [HasPermission(PermissionCodes.KnowledgeManage)]
     [HttpPut("cases/{id}")]
     public async Task<IActionResult> UpdateTestCase(long id, [FromBody] CreateTestCaseRequest req)
     {
@@ -95,6 +100,7 @@ public class KnowledgeTestController : ControllerBase
     /// <summary>
     /// 删除测试用例
     /// </summary>
+    [HasPermission(PermissionCodes.KnowledgeManage)]
     [HttpDelete("cases/{id}")]
     public async Task<IActionResult> DeleteTestCase(long id)
     {
@@ -136,6 +142,7 @@ public class KnowledgeTestController : ControllerBase
     /// <summary>
     /// 启动新的测试运行
     /// </summary>
+    [HasPermission(PermissionCodes.KnowledgeManage)]
     [HttpPost("runs")]
     public async Task<IActionResult> StartTestRun([FromBody] StartTestRunRequest req)
     {
@@ -153,6 +160,7 @@ public class KnowledgeTestController : ControllerBase
     /// <summary>
     /// 删除测试运行记录
     /// </summary>
+    [HasPermission(PermissionCodes.KnowledgeManage)]
     [HttpDelete("runs/{id}")]
     public async Task<IActionResult> DeleteTestRun(long id)
     {

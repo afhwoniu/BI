@@ -1,6 +1,12 @@
 import { createRouter, createWebHistory, RouteRecordRaw } from 'vue-router'
+import { ElMessage } from 'element-plus'
 import { useUserStore } from '@/stores/user'
+import { PERMISSIONS } from '@/utils/permission'
 
+/**
+ * meta.permission：进入这个页面需要的功能权限码（不写 = 登录即可）。
+ * 后端对每个接口都有同样的校验，这里只负责菜单显示和进入页面时的提示。
+ */
 const routes: RouteRecordRaw[] = [
   {
     path: '/login',
@@ -24,109 +30,127 @@ const routes: RouteRecordRaw[] = [
         path: 'datasource',
         name: 'Datasource',
         component: () => import('@/views/datasource/List.vue'),
-        meta: { title: '数据源管理' }
+        meta: { title: '数据源管理', permission: PERMISSIONS.DatasourceView }
       },
       {
         path: 'dataset',
         name: 'Dataset',
         component: () => import('@/views/dataset/List.vue'),
-        meta: { title: '数据集管理' }
+        meta: { title: '数据集管理', permission: PERMISSIONS.DatasetView }
       },
       {
         path: 'chart',
         name: 'Chart',
         component: () => import('@/views/chart/List.vue'),
-        meta: { title: '图表管理' }
+        meta: { title: '图表管理', permission: PERMISSIONS.ChartView }
       },
       {
         path: 'chart/design/:id?',
         name: 'ChartDesign',
         component: () => import('@/views/chart/designer/index.vue'),
-        meta: { title: '图表设计' }
+        meta: { title: '图表设计', permission: PERMISSIONS.ChartDesign }
       },
       {
         path: 'panel',
         name: 'Panel',
         component: () => import('@/views/panel/List.vue'),
-        meta: { title: '分析面板' }
+        meta: { title: '分析面板', permission: PERMISSIONS.PanelView }
       },
       {
         path: 'panel/design/:id?',
         name: 'PanelDesign',
         component: () => import('@/views/panel/Design.vue'),
-        meta: { title: '面板设计' }
+        meta: { title: '面板设计', permission: PERMISSIONS.PanelDesign }
       },
       {
         path: 'panel/preview/:id',
         name: 'PanelPreview',
         component: () => import('@/views/panel/Preview.vue'),
-        meta: { title: '面板预览' }
+        meta: { title: '面板预览', permission: PERMISSIONS.PanelView }
       },
       {
         path: 'ai-analysis',
         name: 'AiAnalysis',
         component: () => import('@/views/admin/AiAnalysis.vue'),
-        meta: { title: '智能分析' }
+        meta: { title: '智能分析', permission: PERMISSIONS.AiUse }
       },
       {
         path: 'kpi',
         name: 'KpiManage',
         component: () => import('@/views/admin/KpiManage.vue'),
-        meta: { title: '指标知识库' }
+        meta: { title: '指标知识库', permission: PERMISSIONS.KpiView }
       },
       {
         path: 'alert/rules',
         name: 'AlertRuleManage',
         component: () => import('@/views/admin/AlertRuleManage.vue'),
-        meta: { title: '预警规则管理' }
+        meta: { title: '预警规则管理', permission: PERMISSIONS.AlertManage }
       },
       {
         path: 'alert/events',
         name: 'AlertEventCenter',
         component: () => import('@/views/admin/AlertEventCenter.vue'),
-        meta: { title: '预警事件中心' }
+        meta: { title: '预警事件中心', permission: PERMISSIONS.AlertView }
       },
       {
         path: 'knowledge',
         name: 'KnowledgeManage',
         component: () => import('@/views/admin/KnowledgeManage.vue'),
-        meta: { title: '文档知识库' }
+        meta: { title: '文档知识库', permission: PERMISSIONS.KnowledgeView }
       },
       {
         path: 'system-config',
         name: 'SystemConfig',
         component: () => import('@/views/admin/SystemConfig.vue'),
-        meta: { title: '系统配置' }
+        meta: { title: '系统配置', permission: PERMISSIONS.SystemManage }
       },
       {
         path: 'report',
         name: 'Report',
         component: () => import('@/views/report/List.vue'),
-        meta: { title: '报表管理' }
+        meta: { title: '报表管理', permission: PERMISSIONS.ReportView }
       },
       {
         path: 'report/design/:id',
         name: 'ReportDesign',
         component: () => import('@/views/report/Design.vue'),
-        meta: { title: '报表设计' }
+        meta: { title: '报表设计', permission: PERMISSIONS.ReportDesign }
       },
       {
         path: 'admin/menu',
         name: 'MenuManage',
         component: () => import('@/views/admin/MenuManage.vue'),
-        meta: { title: '菜单管理' }
+        meta: { title: '菜单管理', permission: PERMISSIONS.MenuManage }
       },
       {
         path: 'admin/publish',
         name: 'PublishManage',
         component: () => import('@/views/admin/PublishManage.vue'),
-        meta: { title: '发布管理' }
+        meta: { title: '发布管理', permission: PERMISSIONS.PublishView }
       },
       {
         path: 'admin/knowledge-test',
         name: 'KnowledgeTest',
         component: () => import('@/views/admin/KnowledgeTest.vue'),
-        meta: { title: '知识库检索' }
+        meta: { title: '知识库检索', permission: PERMISSIONS.KnowledgeView }
+      },
+      {
+        path: 'admin/users',
+        name: 'UserManage',
+        component: () => import('@/views/admin/UserManage.vue'),
+        meta: { title: '用户管理', permission: PERMISSIONS.UserManage }
+      },
+      {
+        path: 'admin/roles',
+        name: 'RoleManage',
+        component: () => import('@/views/admin/RoleManage.vue'),
+        meta: { title: '角色管理', permission: PERMISSIONS.UserManage }
+      },
+      {
+        path: 'admin/orgs',
+        name: 'OrgManage',
+        component: () => import('@/views/admin/OrgManage.vue'),
+        meta: { title: '组织机构', permission: PERMISSIONS.OrgManage }
       }
     ]
   },
@@ -194,7 +218,7 @@ const routes: RouteRecordRaw[] = [
     path: '/desktop/ai',
     name: 'DesktopAi',
     component: () => import('@/views/desktop/DesktopAi.vue'),
-    meta: { title: '智能分析助手', requiresAuth: true, isDesktopMode: true }
+    meta: { title: '智能分析助手', requiresAuth: true, isDesktopMode: true, permission: PERMISSIONS.AiUse }
   }
 ]
 
@@ -203,15 +227,23 @@ const router = createRouter({
   routes
 })
 
+function routePermission(route: { meta: Record<string, unknown> }): string | undefined {
+  const permission = route.meta.permission
+  return typeof permission === 'string' && permission ? permission : undefined
+}
+
 // 路由守卫
-router.beforeEach((to, from, next) => {
+router.beforeEach(async (to, from, next) => {
   const userStore = useUserStore()
   const requiresAuth = to.meta.requiresAuth !== false
 
   if (requiresAuth && !userStore.isLoggedIn) {
     // 未登录，跳转到登录页，并记录原目标地址
     next({ name: 'Login', query: { redirect: to.fullPath } })
-  } else if (to.name === 'Login' && userStore.isLoggedIn) {
+    return
+  }
+
+  if (to.name === 'Login' && userStore.isLoggedIn) {
     // 已登录访问登录页，根据来源决定跳转目标
     const redirect = to.query.redirect as string
     if (redirect) {
@@ -222,9 +254,29 @@ router.beforeEach((to, from, next) => {
     } else {
       next({ name: 'Dashboard' })
     }
-  } else {
-    next()
+    return
   }
+
+  // 登录后首次进入或刷新页面：先取一次生效权限（角色权限在后台改过后，刷新页面即生效）
+  if (userStore.isLoggedIn && !userStore.profileLoaded) {
+    await userStore.fetchUserInfo()
+    if (!userStore.isLoggedIn) {
+      // 取用户信息时发现登录已过期：请求拦截器已经登出
+      next({ name: 'Login', query: { redirect: to.fullPath } })
+      return
+    }
+  }
+
+  const permission = routePermission(to)
+  if (permission && !userStore.can(permission)) {
+    ElMessage.warning(`没有访问「${(to.meta.title as string) || '该页面'}」的权限`)
+    // 从别的页面点过来的就留在原处；直接输入地址进来的回到工作台
+    const canStay = from.name && from.name !== 'Login' && from.fullPath !== to.fullPath && !from.meta.isDesktopMode
+    next(canStay ? from.fullPath : '/dashboard')
+    return
+  }
+
+  next()
 })
 
 export default router

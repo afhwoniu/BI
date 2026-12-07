@@ -87,14 +87,15 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref, computed, watch, onMounted } from 'vue'
 import { useRoute } from 'vue-router'
 import { viewByToken, queryByToken } from '@/api/menu'
 import type { ChartQueryResult } from '@/api/chart'
 import ChartRenderer from '@/components/chart/ChartRenderer.vue'
 
 const route = useRoute()
-const token = route.params.token as string
+// 取计算值：应用内从一个分享直接切到另一个分享时路由记录不变、只有 token 变化，组件会被复用
+const token = computed(() => String(route.params.token || ''))
 
 const loading = ref(false)
 const needPassword = ref(false)
@@ -109,14 +110,17 @@ const chartTypeById = ref<Map<number, string>>(new Map())
 async function fetchChartData(chartId: number, chartType?: string) {
   if (chartData.value.has(chartId)) return
   try {
-    const res = await queryByToken(token, chartId)
+    const res = await queryByToken(token.value, chartId, undefined, password.value || undefined)
     if (res.code === 0 && res.data) {
       chartData.value.set(chartId, res.data)
       if (res.data.specJson) chartSpec.value.set(chartId, JSON.parse(res.data.specJson))
       if (chartType) chartTypeById.value.set(chartId, chartType)
+    } else if ((res as any).needPassword) {
+      needPassword.value = true
     }
-  } catch (e) {
-    console.warn('门户图表取数失败:', chartId, e)
+  } catch (e: any) {
+    if (e.response?.data?.needPassword) needPassword.value = true
+    else console.warn('门户图表取数失败:', chartId, e)
   }
 }
 
@@ -140,11 +144,19 @@ function prefetchCharts(data: any) {
 
 onMounted(() => loadContent())
 
+// token 变化（切到另一个分享）时清掉上一个分享的密码与内容，重新加载
+watch(() => route.params.token, () => {
+  password.value = ''
+  needPassword.value = false
+  content.value = null
+  loadContent()
+})
+
 async function loadContent() {
   loading.value = true
   errorMsg.value = ''
   try {
-    const res = await viewByToken(token, password.value || undefined)
+    const res = await viewByToken(token.value, password.value || undefined)
     content.value = res.data
     needPassword.value = false
     prefetchCharts(res.data)

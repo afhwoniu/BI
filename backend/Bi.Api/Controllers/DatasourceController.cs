@@ -8,6 +8,9 @@ using System.Data.Common;
 using Npgsql;
 using Microsoft.Data.SqlClient;
 using MySqlConnector;
+using Bi.Api.Auth;
+using Bi.Application.Permissions;
+using Bi.Application.Sql;
 
 namespace Bi.Api.Controllers;
 
@@ -17,6 +20,7 @@ namespace Bi.Api.Controllers;
 [ApiController]
 [Route("api/v1/[controller]")]
 [Authorize]
+[HasPermission(PermissionCodes.DatasourceView)]
 public class DatasourceController : ControllerBase
 {
     private readonly BiDbContext _db;
@@ -51,6 +55,7 @@ public class DatasourceController : ControllerBase
     /// <summary>
     /// 获取数据源详情
     /// </summary>
+    [HasPermission(PermissionCodes.DatasourceManage)]
     [HttpGet("{id}")]
     public async Task<ActionResult<ApiResponse<DatasourceDetailDto>>> GetById(long id)
     {
@@ -63,24 +68,30 @@ public class DatasourceController : ControllerBase
             Id = ds.Id,
             Name = ds.Name,
             Type = ds.Type,
-            ConnString = ds.ConnString, // 返回连接字符串供编辑
+            ConnString = ds.ConnString, // 连接串只对有数据源管理权限的账号返回（本接口需要 datasource.manage）
             IsEnabled = ds.IsEnabled,
             Remark = ds.Remark,
-            CreatedAt = ds.CreatedAt
+            CreatedAt = ds.CreatedAt,
+            PermissionFields = ToPermissionDto(ds.PermissionFields)
         }));
     }
 
     /// <summary>
     /// 新增数据源
     /// </summary>
+    [HasPermission(PermissionCodes.DatasourceManage)]
     [HttpPost]
     public async Task<ActionResult<ApiResponse<long>>> Create([FromBody] DatasourceCreateDto dto)
     {
+        var error = Validate(dto.Name, dto.Type, dto.ConnString, dto.PermissionFields, out var permissionFields);
+        if (error != null) return Ok(ApiResponse<long>.Fail(error));
+
         var entity = new Datasource
         {
-            Name = dto.Name,
+            Name = dto.Name.Trim(),
             Type = dto.Type,
             ConnString = dto.ConnString,
+            PermissionFields = permissionFields,
             Remark = dto.Remark,
             IsEnabled = true,
             CreatedAt = DateTime.UtcNow,
@@ -94,6 +105,7 @@ public class DatasourceController : ControllerBase
     /// <summary>
     /// 更新数据源
     /// </summary>
+    [HasPermission(PermissionCodes.DatasourceManage)]
     [HttpPut("{id}")]
     public async Task<ActionResult<ApiResponse<bool>>> Update(long id, [FromBody] DatasourceUpdateDto dto)
     {
@@ -101,10 +113,15 @@ public class DatasourceController : ControllerBase
         if (entity == null)
             return Ok(ApiResponse<bool>.Fail("数据源不存在", 404));
 
-        entity.Name = dto.Name;
-        entity.Type = dto.Type;
+        var connString = string.IsNullOrEmpty(dto.ConnString) ? entity.ConnString : dto.ConnString;
+        var error = Validate(dto.Name, dto.Type, connString, dto.PermissionFields, out var permissionFields);
+        if (error != null) return Ok(ApiResponse<bool>.Fail(error));
+
+        entity.Name = dto.Name!.Trim();
+        entity.Type = dto.Type!;
         if (!string.IsNullOrEmpty(dto.ConnString))
             entity.ConnString = dto.ConnString;
+        if (dto.PermissionFields != null) entity.PermissionFields = permissionFields;
         entity.Remark = dto.Remark;
         entity.IsEnabled = dto.IsEnabled;
         entity.UpdatedAt = DateTime.UtcNow;
@@ -116,6 +133,7 @@ public class DatasourceController : ControllerBase
     /// <summary>
     /// 删除数据源
     /// </summary>
+    [HasPermission(PermissionCodes.DatasourceManage)]
     [HttpDelete("{id}")]
     public async Task<ActionResult<ApiResponse<bool>>> Delete(long id)
     {
@@ -136,6 +154,7 @@ public class DatasourceController : ControllerBase
     /// <summary>
     /// 测试数据源连接
     /// </summary>
+    [HasPermission(PermissionCodes.DatasourceManage)]
     [HttpPost("test")]
     public async Task<ActionResult<ApiResponse<string>>> TestConnection([FromBody] DatasourceTestDto dto)
     {
@@ -150,6 +169,34 @@ public class DatasourceController : ControllerBase
         {
             return Ok(ApiResponse<string>.Fail($"连接失败: {ex.Message}"));
         }
+    }
+
+    /// <summary>名称 / 类型 / 连接串 / 权限字段声明的校验；通过时 permissionFields 是要落库的 JSON（没声明为 null）</summary>
+    private static string? Validate(string? name, string? type, string? connString, PermissionFieldDto? fields, out string? permissionFields)
+    {
+        permissionFields = null;
+        if (string.IsNullOrWhiteSpace(name)) return "请填写数据源名称";
+        if (string.IsNullOrWhiteSpace(connString)) return "连接字符串不能为空";
+        try
+        {
+            BusinessDbConnectionFactory.NormalizeType(type);
+        }
+        catch (ArgumentException)
+        {
+            return "不支持的数据源类型";
+        }
+
+        var map = new PermissionFieldMap { Org = fields?.Org, Dept = fields?.Dept, ExemptTables = fields?.ExemptTables ?? new List<string>() };
+        var error = PermissionFieldMap.Validate(map);
+        if (error != null) return error;
+        permissionFields = PermissionFieldMap.ToJson(map);
+        return null;
+    }
+
+    private static PermissionFieldDto ToPermissionDto(string? json)
+    {
+        var map = PermissionFieldMap.Parse(json);
+        return new PermissionFieldDto { Org = map.Org, Dept = map.Dept, ExemptTables = map.ExemptTables };
     }
 
     private static DbConnection CreateConnection(string type, string connString)

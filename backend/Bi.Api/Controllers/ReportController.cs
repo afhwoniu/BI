@@ -1,6 +1,8 @@
 using Bi.Application.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Bi.Api.Auth;
+using Bi.Application.Permissions;
 
 namespace Bi.Api.Controllers;
 
@@ -10,6 +12,7 @@ namespace Bi.Api.Controllers;
 [ApiController]
 [Route("api/v1/reports")]
 [Authorize]
+[HasPermission(PermissionCodes.ReportView)]
 public class ReportController : ControllerBase
 {
     private readonly IReportService _reportService;
@@ -44,6 +47,7 @@ public class ReportController : ControllerBase
     /// <summary>
     /// 创建报表
     /// </summary>
+    [HasPermission(PermissionCodes.ReportDesign)]
     [HttpPost]
     public async Task<IActionResult> Create([FromBody] ReportCreateDto dto)
     {
@@ -54,6 +58,7 @@ public class ReportController : ControllerBase
     /// <summary>
     /// 更新报表
     /// </summary>
+    [HasPermission(PermissionCodes.ReportDesign)]
     [HttpPut("{id:long}")]
     public async Task<IActionResult> Update(long id, [FromBody] ReportUpdateDto dto)
     {
@@ -66,6 +71,7 @@ public class ReportController : ControllerBase
     /// <summary>
     /// 删除报表
     /// </summary>
+    [HasPermission(PermissionCodes.ReportDesign)]
     [HttpDelete("{id:long}")]
     public async Task<IActionResult> Delete(long id)
     {
@@ -78,6 +84,7 @@ public class ReportController : ControllerBase
     /// <summary>
     /// 保存页面
     /// </summary>
+    [HasPermission(PermissionCodes.ReportDesign)]
     [HttpPost("{reportId:long}/pages")]
     public async Task<IActionResult> SavePage(long reportId, [FromBody] ReportPageDto dto)
     {
@@ -88,6 +95,7 @@ public class ReportController : ControllerBase
     /// <summary>
     /// 删除页面
     /// </summary>
+    [HasPermission(PermissionCodes.ReportDesign)]
     [HttpDelete("pages/{pageId:long}")]
     public async Task<IActionResult> DeletePage(long pageId)
     {
@@ -100,6 +108,7 @@ public class ReportController : ControllerBase
     /// <summary>
     /// 保存元素
     /// </summary>
+    [HasPermission(PermissionCodes.ReportDesign)]
     [HttpPost("pages/{pageId:long}/items")]
     public async Task<IActionResult> SaveItem(long pageId, [FromBody] ReportItemDto dto)
     {
@@ -110,6 +119,7 @@ public class ReportController : ControllerBase
     /// <summary>
     /// 删除元素
     /// </summary>
+    [HasPermission(PermissionCodes.ReportDesign)]
     [HttpDelete("items/{itemId:long}")]
     public async Task<IActionResult> DeleteItem(long itemId)
     {

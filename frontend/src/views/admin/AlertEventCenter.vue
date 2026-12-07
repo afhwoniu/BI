@@ -23,6 +23,10 @@
         </div>
       </template>
 
+      <el-alert v-if="userStore.dataRestricted" type="info" show-icon :closable="false"
+                title="当前账号受数据范围限制，暂不提供预警事件查看"
+                description="预警事件是按全量数据计算出的汇总值，不按账号的数据范围过滤。" />
+
       <el-table :data="events" v-loading="loading">
         <el-table-column prop="eventNo" label="事件号" min-width="210" />
         <el-table-column prop="ruleName" label="规则名称" min-width="180" />
@@ -109,6 +113,10 @@ import { onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { AlertEventActionItem, AlertEventDetail, AlertEventListItem } from '@/api/alert'
 import * as alertApi from '@/api/alert'
+import { useUserStore } from '@/stores/user'
+
+// 受数据范围限制的账号看不到预警事件（按全量数据计算的汇总值）
+const userStore = useUserStore()
 
 const loading = ref(false)
 const events = ref<AlertEventListItem[]>([])

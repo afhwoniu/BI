@@ -41,6 +41,12 @@ export interface Dataset {
   updatedAt: string
 }
 
+/** 数据权限：哪个输出列是机构列、哪个是科室列（行级过滤用） */
+export interface PermissionFields {
+  org?: string | null
+  dept?: string | null
+}
+
 export interface DatasetDetail {
   id: number
   name: string
@@ -49,6 +55,8 @@ export interface DatasetDetail {
   paramSchema?: string
   remark?: string
   fields: DatasetField[]
+  /** 旧版本后端不返回 */
+  permissionFields?: PermissionFields | null
 }
 
 export interface DatasetCreate {
@@ -58,6 +66,7 @@ export interface DatasetCreate {
   paramSchema?: string
   remark?: string
   fields?: DatasetField[]
+  permissionFields?: PermissionFields | null
 }
 
 export interface DatasetUpdate extends DatasetCreate {}
@@ -66,6 +75,8 @@ export interface DatasetPreview {
   datasourceId: number
   sqlText: string
   maxRows?: number
+  /** 表单里当前选择的机构/科室列：受数据范围限制的账号预览时按它过滤行 */
+  permissionFields?: PermissionFields
 }
 
 export interface ColumnInfo {

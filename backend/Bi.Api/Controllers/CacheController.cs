@@ -1,6 +1,8 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Bi.Application.Services;
+using Bi.Api.Auth;
+using Bi.Application.Permissions;
 
 namespace Bi.Api.Controllers;
 
@@ -10,6 +12,7 @@ namespace Bi.Api.Controllers;
 [ApiController]
 [Route("api/v1/cache")]
 [Authorize]
+[HasPermission(PermissionCodes.SystemManage)]
 public class CacheController : ControllerBase
 {
     private readonly IChartCacheService _cacheService;

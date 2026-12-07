@@ -18,9 +18,13 @@
             </el-select>
             <el-button @click="loadRules">查询</el-button>
           </div>
-          <el-button type="primary" @click="openCreateDialog">新增规则</el-button>
+          <el-button v-if="canMaintain" type="primary" @click="openCreateDialog">新增规则</el-button>
         </div>
       </template>
+
+      <el-alert v-if="userStore.dataRestricted" type="info" show-icon :closable="false"
+                title="当前账号受数据范围限制，预警暂不提供"
+                description="预警规则由后台按全量数据定时计算，不按账号的数据范围过滤，所以受数据范围限制的账号不能新建、编辑、启用或执行规则。如需使用，请联系不受数据范围限制的账号维护。" />
 
       <el-table :data="rules" v-loading="loading">
         <el-table-column prop="ruleCode" label="规则编码" min-width="180" />
@@ -48,10 +52,12 @@
         </el-table-column>
         <el-table-column label="操作" width="340" fixed="right">
           <template #default="{ row }">
-            <el-button link type="primary" @click="handleRunNow(row)">执行</el-button>
-            <el-button v-if="row.ruleStatus === 'enabled'" link @click="handleDisable(row)">禁用</el-button>
-            <el-button v-else link type="success" @click="handleEnable(row)">启用</el-button>
-            <el-button link @click="openEditDialog(row)">编辑</el-button>
+            <template v-if="canMaintain">
+              <el-button link type="primary" @click="handleRunNow(row)">执行</el-button>
+              <el-button v-if="row.ruleStatus === 'enabled'" link @click="handleDisable(row)">禁用</el-button>
+              <el-button v-else link type="success" @click="handleEnable(row)">启用</el-button>
+              <el-button link @click="openEditDialog(row)">编辑</el-button>
+            </template>
             <el-button link type="danger" @click="handleDelete(row)">删除</el-button>
           </template>
         </el-table-column>
@@ -222,6 +228,11 @@ import type { AlertRuleDetail, AlertRuleListItem, AlertRuleUpsertPayload } from 
 import * as alertApi from '@/api/alert'
 import * as datasourceApi from '@/api/datasource'
 import * as chartApi from '@/api/chart'
+import { useUserStore } from '@/stores/user'
+
+// 能维护规则 = 有预警管理权限，且不受数据范围限制（预警按全量数据计算）；否则只保留删除
+const userStore = useUserStore()
+const canMaintain = computed(() => !userStore.dataRestricted && userStore.can('alert.manage'))
 
 const loading = ref(false)
 const saving = ref(false)
@@ -284,16 +295,22 @@ const isThresholdType = computed(() => !isChangeType.value && !isContinuousType.
 
 onMounted(() => {
   loadRules()
-  loadSelectOptions()
+  // 下拉选项只给能维护规则的账号加载：数据源列表需要数据源权限，只读账号调用会 403
+  if (canMaintain.value) loadSelectOptions()
 })
 
 async function loadSelectOptions() {
-  const [dsRes, chartRes] = await Promise.all([datasourceApi.getDatasourceList(), chartApi.getChartList()])
-  if (dsRes.code === 0 && dsRes.data) {
-    datasourceOptions.value = dsRes.data.filter(x => x.isEnabled).map(x => ({ id: x.id, name: x.name, type: x.type }))
-  }
-  if (chartRes.code === 0 && chartRes.data) {
-    chartOptions.value = chartRes.data.map(x => ({ id: x.id, name: x.name }))
+  try {
+    const [dsRes, chartRes] = await Promise.all([datasourceApi.getDatasourceList(), chartApi.getChartList()])
+    if (dsRes.code === 0 && dsRes.data) {
+      datasourceOptions.value = dsRes.data.filter(x => x.isEnabled).map(x => ({ id: x.id, name: x.name, type: x.type }))
+    }
+    if (chartRes.code === 0 && chartRes.data) {
+      chartOptions.value = chartRes.data.map(x => ({ id: x.id, name: x.name }))
+    }
+  } catch (e) {
+    // 当前账号没有数据源/图表的查看权限时下拉选项为空，不影响查看规则
+    console.warn('加载预警规则的下拉选项失败', e)
   }
 }
 

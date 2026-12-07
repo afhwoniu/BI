@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Bi.Application.Permissions;
 using Bi.Application.Sql;
 using Bi.Domain.Entities;
 using Bi.Infrastructure.Data;
@@ -41,13 +42,16 @@ public class AlertEngineService : IAlertEngineService
     private readonly BiDbContext _db;
     private readonly IConfigService _configService;
     private readonly IBusinessSqlGateway _sqlGateway;
+    private readonly IDataPermissionService _dataPermission;
     private readonly ILogger<AlertEngineService> _logger;
 
-    public AlertEngineService(BiDbContext db, IConfigService configService, IBusinessSqlGateway sqlGateway, ILogger<AlertEngineService> logger)
+    public AlertEngineService(BiDbContext db, IConfigService configService, IBusinessSqlGateway sqlGateway,
+        IDataPermissionService dataPermission, ILogger<AlertEngineService> logger)
     {
         _db = db;
         _configService = configService;
         _sqlGateway = sqlGateway;
+        _dataPermission = dataPermission;
         _logger = logger;
     }
 
@@ -97,6 +101,24 @@ public class AlertEngineService : IAlertEngineService
         if (rule.RuleStatus != AlertRuleStatuses.Enabled)
         {
             return new AlertRuleRunResult { Message = "规则已禁用，不执行" };
+        }
+
+        // 预警按全量数据定时计算，不按查看者过滤：所属账号受数据范围限制的规则不计算，
+        // 否则会算出并推送该账号数据范围之外的汇总值。没有记录所属账号的历史规则按不受限处理；
+        // 所属账号的限制解除（或规则改由不受限的账号保存接手）后，下次到期自动恢复。
+        if (rule.OwnerUserId is > 0 && (await _dataPermission.GetUserFiltersAsync(rule.OwnerUserId.Value, ct)).Count > 0)
+        {
+            rule.LastCheckAt = now;
+            rule.NextCheckAt = ComputeNextCheckAt(rule, now);
+            rule.UpdatedAt = now;
+            await _db.SaveChangesAsync(ct);
+
+            _logger.LogInformation("预警规则所属账号受数据范围限制，已跳过: RuleId={RuleId}, OwnerUserId={OwnerUserId}", rule.Id, rule.OwnerUserId);
+            return new AlertRuleRunResult
+            {
+                Triggered = false,
+                Message = AlertDataScopeMessages.RuleSkipped
+            };
         }
 
         var measure = await MeasureAsync(rule, ct);

@@ -3,6 +3,8 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Bi.Domain.Entities;
 using Bi.Infrastructure.Data;
+using Bi.Api.Auth;
+using Bi.Application.Permissions;
 
 namespace Bi.Api.Controllers;
 
@@ -65,6 +67,7 @@ public class MenuController : ControllerBase
     /// <summary>
     /// 创建菜单
     /// </summary>
+    [HasPermission(PermissionCodes.MenuManage)]
     [HttpPost]
     public async Task<IActionResult> CreateMenu([FromBody] MenuCreateDto dto)
     {
@@ -91,6 +94,7 @@ public class MenuController : ControllerBase
     /// <summary>
     /// 更新菜单
     /// </summary>
+    [HasPermission(PermissionCodes.MenuManage)]
     [HttpPut("{id}")]
     public async Task<IActionResult> UpdateMenu(long id, [FromBody] MenuCreateDto dto)
     {
@@ -116,6 +120,7 @@ public class MenuController : ControllerBase
     /// <summary>
     /// 删除菜单
     /// </summary>
+    [HasPermission(PermissionCodes.MenuManage)]
     [HttpDelete("{id}")]
     public async Task<IActionResult> DeleteMenu(long id)
     {

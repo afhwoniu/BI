@@ -26,6 +26,9 @@ public class DatasourceDetailDto
     public bool IsEnabled { get; set; }
     public string? Remark { get; set; }
     public DateTime CreatedAt { get; set; }
+
+    /// <summary>机构/科室字段（业务库物理列名）与豁免表；连接串只对有数据源管理权限的账号返回</summary>
+    public PermissionFieldDto? PermissionFields { get; set; }
 }
 
 /// <summary>
@@ -37,6 +40,9 @@ public class DatasourceCreateDto
     public string Type { get; set; } = "postgres";
     public string ConnString { get; set; } = string.Empty;
     public string? Remark { get; set; }
+
+    /// <summary>机构/科室字段（业务库物理列名）与豁免表</summary>
+    public PermissionFieldDto? PermissionFields { get; set; }
 }
 
 /// <summary>
@@ -49,6 +55,9 @@ public class DatasourceUpdateDto
     public string? ConnString { get; set; } // 为空则不更新
     public bool IsEnabled { get; set; } = true;
     public string? Remark { get; set; }
+
+    /// <summary>机构/科室字段（业务库物理列名）与豁免表；传 null 表示不改</summary>
+    public PermissionFieldDto? PermissionFields { get; set; }
 }
 
 /// <summary>

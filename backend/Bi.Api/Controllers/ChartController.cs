@@ -8,6 +8,8 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using System.Text.Json;
+using Bi.Api.Auth;
+using Bi.Application.Permissions;
 
 namespace Bi.Api.Controllers;
 
@@ -17,6 +19,7 @@ namespace Bi.Api.Controllers;
 [ApiController]
 [Route("api/v1/[controller]")]
 [Authorize]
+[HasPermission(PermissionCodes.ChartView)]
 public class ChartController : ControllerBase
 {
     private readonly BiDbContext _db;
@@ -33,18 +36,6 @@ public class ChartController : ControllerBase
         _sqlGateway = sqlGateway;
         _dataPermission = dataPermission;
         _logger = logger;
-    }
-
-    /// <summary>解析数据集的权限字段映射 JSON</summary>
-    private static PermissionFieldMapping? ParsePermissionFields(string? json)
-    {
-        if (string.IsNullOrWhiteSpace(json)) return null;
-        try
-        {
-            return System.Text.Json.JsonSerializer.Deserialize<PermissionFieldMapping>(json,
-                new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true });
-        }
-        catch { return null; }
     }
 
     /// <summary>
@@ -111,6 +102,7 @@ public class ChartController : ControllerBase
     /// <summary>
     /// 创建图表
     /// </summary>
+    [HasPermission(PermissionCodes.ChartDesign)]
     [HttpPost]
     public async Task<ActionResult<ApiResponse<long>>> Create([FromBody] ChartCreateDto dto)
     {
@@ -132,6 +124,7 @@ public class ChartController : ControllerBase
     /// <summary>
     /// 更新图表
     /// </summary>
+    [HasPermission(PermissionCodes.ChartDesign)]
     [HttpPut("{id}")]
     public async Task<ActionResult<ApiResponse<bool>>> Update(long id, [FromBody] ChartUpdateDto dto)
     {
@@ -154,6 +147,7 @@ public class ChartController : ControllerBase
     /// <summary>
     /// 删除图表（被面板/报表/预警规则引用时拒绝）
     /// </summary>
+    [HasPermission(PermissionCodes.ChartDesign)]
     [HttpDelete("{id}")]
     public async Task<ActionResult<ApiResponse<bool>>> Delete(long id)
     {
@@ -216,7 +210,6 @@ public class ChartController : ControllerBase
             return Ok(ApiResponse<ChartQueryResult>.Fail("图表或关联数据无效"));
 
         var skipCache = dto?.SkipCache ?? false;
-        var filterJson = dto?.Filters != null ? JsonSerializer.Serialize(dto.Filters) : null;
         var userId = CurrentUser.Id(HttpContext);
 
         try
@@ -227,42 +220,20 @@ public class ChartController : ControllerBase
             var allowedFields = BuildAllowedFields(ds.Fields);
             var external = dto?.Filters?
                 .Select(f => new ChartFilterSpec { Field = f.Field, Operator = f.Operator, Value = f.Value })
-                .ToList();
+                .ToList() ?? new List<ChartFilterSpec>();
 
-            // ★ 数据权限：取行级过滤条件并追加为强制筛选（有权限字段声明的数据集才生效）
-            var permFilters = await _dataPermission.GetUserFiltersAsync(userId);
-            if (permFilters.Count > 0)
-            {
-                var permissionFields = ParsePermissionFields(ds.PermissionFields);
-                if (permissionFields != null)
-                {
-                    foreach (var pf in permFilters)
-                    {
-                        var colName = pf.ScopeKind switch
-                        {
-                            "org" => permissionFields.Org,
-                            "dept" => permissionFields.Dept,
-                            _ => null
-                        };
-                        if (!string.IsNullOrEmpty(colName))
-                            external ??= new List<ChartFilterSpec>();
-                            external.Add(new ChartFilterSpec
-                            {
-                                Field = colName,
-                                Operator = "in",
-                                Value = System.Text.Json.JsonSerializer.SerializeToElement(pf.AllowedValues)
-                            });
-                    }
-                }
-                else
-                {
-                    // 数据集未声明权限字段，对受限用户默认拒绝
-                    return Ok(ApiResponse<ChartQueryResult>.Fail("该数据集未配置数据权限字段，无法执行查询。请联系管理员在数据集中声明机构/科室字段。"));
-                }
-            }
+            // ★ 数据权限：当前账号受数据范围限制时，约束作为强制筛选追加；落不到数据集的输出列上就拒绝（不会跳过这一条）
+            var rowDecision = await ChartRowPermission.ApplyAsync(_dataPermission, ds, userId, external, HttpContext.RequestAborted);
+            if (rowDecision.Denied)
+                return Ok(ApiResponse<ChartQueryResult>.Fail(rowDecision.Reason!));
 
             var plan = ChartQueryEngine.BuildPlan(spec, ds.SqlText, datasource.Type, external, allowedFields,
                 userId: userId, chartId: id, datasourceId: datasource.Id);
+            if (!ChartRowPermission.IsEnforced(plan, rowDecision))
+                return Ok(ApiResponse<ChartQueryResult>.Fail("行级数据权限未能生效，已拒绝查询。请联系管理员检查数据集的机构/科室字段设置。"));
+
+            // 缓存键 = 外部筛选 + 行级约束：不同数据范围的账号不能共用同一份结果
+            var filterJson = external.Count > 0 ? JsonSerializer.Serialize(external) : null;
 
             // 主查询（带缓存：缓存合并"其他"行后的最终行集，命中后直接整形）
             List<Dictionary<string, object?>> rows;
@@ -368,6 +339,7 @@ public class ChartController : ControllerBase
     /// <summary>
     /// 草稿预览：按提交的图表定义直接查询，不落库（新设计器自动预览用）
     /// </summary>
+    [HasPermission(PermissionCodes.ChartDesign)]
     [HttpPost("preview")]
     public async Task<ActionResult<ApiResponse<ChartQueryResult>>> Preview([FromBody] ChartPreviewDto dto)
     {
@@ -386,10 +358,17 @@ public class ChartController : ControllerBase
             var allowedFields = BuildAllowedFields(dataset.Fields);
             var external = dto.Filters?
                 .Select(f => new ChartFilterSpec { Field = f.Field, Operator = f.Operator, Value = f.Value })
-                .ToList();
+                .ToList() ?? new List<ChartFilterSpec>();
+
+            // ★ 数据权限：草稿预览与正式查询同一套行级约束（之前这里没有任何过滤）
+            var rowDecision = await ChartRowPermission.ApplyAsync(_dataPermission, dataset, userId, external, HttpContext.RequestAborted);
+            if (rowDecision.Denied)
+                return Ok(ApiResponse<ChartQueryResult>.Fail(rowDecision.Reason!));
 
             var plan = ChartQueryEngine.BuildPlan(spec, dataset.SqlText, dataset.Datasource.Type, external, allowedFields,
                 userId: userId, datasourceId: dataset.Id);
+            if (!ChartRowPermission.IsEnforced(plan, rowDecision))
+                return Ok(ApiResponse<ChartQueryResult>.Fail("行级数据权限未能生效，已拒绝预览。请联系管理员检查数据集的机构/科室字段设置。"));
 
             var main = await _sqlGateway.ExecuteAsync(new BusinessQueryRequest
             {
@@ -526,13 +505,4 @@ public class ChartUsageDto
     public string Type { get; set; } = string.Empty;
     public long Id { get; set; }
     public string Name { get; set; } = string.Empty;
-}
-
-/// <summary>数据集权限字段映射</summary>
-public class PermissionFieldMapping
-{
-    public string? Org { get; set; }
-    public string? Dept { get; set; }
-
-    public bool IsEmpty => string.IsNullOrEmpty(Org) && string.IsNullOrEmpty(Dept);
 }

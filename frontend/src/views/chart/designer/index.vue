@@ -8,11 +8,15 @@ import {
   type Dataset, type DatasetDetail, type DatasetField, type PreviewResult
 } from '@/api/dataset'
 import { getDatasourceList, type Datasource } from '@/api/datasource'
+import PermissionFieldSelects, { type PermissionFields } from '@/components/permission/PermissionFieldSelects.vue'
 import { getChartDetail, createChart, updateChart, previewChart, type ChartQueryResult } from '@/api/chart'
 import ChartRenderer, { type ChartTypeV2 } from '@/components/chart/ChartRenderer.vue'
+import { useUserStore } from '@/stores/user'
 
 const route = useRoute()
 const router = useRouter()
+// 设计器里预览/编辑/新建数据集走的是数据集设计接口，没有该权限的账号不显示入口
+const userStore = useUserStore()
 
 const chartId = ref<number | null>(null)
 const savedName = ref('')
@@ -442,6 +446,8 @@ const dsDialog = ref({
   sqlText: '',
   paramSchema: '',
   remark: '',
+  // 数据权限：哪个输出列是机构列 / 科室列
+  permissionFields: { org: '', dept: '' } as PermissionFields,
   running: false,
   saving: false,
   error: '',
@@ -466,7 +472,7 @@ async function openDatasetDialog(mode: 'preview' | 'edit' | 'create') {
     }
     dsDialog.value = {
       visible: true, mode, id: 0, name: '', datasourceId: 0, datasourceName: '', sqlText: '', paramSchema: '', remark: '',
-      running: false, saving: false, error: '', preview: null
+      permissionFields: { org: '', dept: '' }, running: false, saving: false, error: '', preview: null
     }
     return
   }
@@ -482,6 +488,7 @@ async function openDatasetDialog(mode: 'preview' | 'edit' | 'create') {
     visible: true, mode, id: d.id, name: d.name, datasourceId: d.datasourceId,
     datasourceName: datasetList.value.find(x => x.id === d.id)?.datasourceName || '',
     sqlText: d.sqlText, paramSchema: d.paramSchema || '', remark: d.remark || '',
+    permissionFields: { org: d.permissionFields?.org || '', dept: d.permissionFields?.dept || '' },
     running: false, saving: false, error: '', preview: null
   }
   if (mode === 'preview') runDatasetPreview()
@@ -497,7 +504,11 @@ async function runDatasetPreview() {
   d.running = true
   d.error = ''
   try {
-    const res = await previewDataset({ datasourceId: d.datasourceId, sqlText: d.sqlText, maxRows: 50 })
+    const res = await previewDataset({
+      datasourceId: d.datasourceId, sqlText: d.sqlText, maxRows: 50,
+      // 受数据范围限制的账号预览时按声明的机构/科室列过滤
+      permissionFields: { org: d.permissionFields.org || undefined, dept: d.permissionFields.dept || undefined }
+    })
     if (res.code === 0 && res.data) {
       d.preview = res.data
     } else {
@@ -563,7 +574,8 @@ async function saveDatasetFromDialog() {
       sqlText: d.sqlText,
       paramSchema: d.paramSchema || undefined,
       remark: d.remark,
-      fields: fields.value
+      fields: fields.value,
+      permissionFields: { org: d.permissionFields.org || null, dept: d.permissionFields.dept || null }
     })
     if (res.code !== 0) {
       ElMessage.error(res.message || '保存失败')
@@ -772,7 +784,7 @@ const enableCompare = computed({
           <el-select v-model="datasetIdModel" placeholder="选择数据集" filterable style="width:100%" @change="onDatasetChange">
             <el-option v-for="d in datasetList" :key="d.id" :label="d.name" :value="d.id" />
           </el-select>
-          <div class="ds-actions">
+          <div v-if="userStore.can('dataset.design')" class="ds-actions">
             <el-button link type="primary" size="small" :disabled="!form.datasetId" @click="openDatasetDialog('preview')">预览数据</el-button>
             <el-button link type="primary" size="small" :disabled="!form.datasetId" @click="openDatasetDialog('edit')">编辑数据集</el-button>
             <el-button link type="primary" size="small" @click="openDatasetDialog('create')">新建</el-button>
@@ -1060,6 +1072,9 @@ const enableCompare = computed({
         <el-form-item label="SQL">
           <el-input v-model="dsDialog.sqlText" type="textarea" :rows="9" :readonly="dsDialog.mode === 'preview'"
                     spellcheck="false" class="sql-input" placeholder="SELECT ... FROM ..." />
+        </el-form-item>
+        <el-form-item v-if="dsDialog.mode !== 'create'" label="数据权限">
+          <PermissionFieldSelects v-model="dsDialog.permissionFields" :fields="fields" :readonly="dsDialog.mode === 'preview'" />
         </el-form-item>
       </el-form>
 

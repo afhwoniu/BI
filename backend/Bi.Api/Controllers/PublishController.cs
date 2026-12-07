@@ -4,6 +4,8 @@ using Microsoft.EntityFrameworkCore;
 using Bi.Domain.Entities;
 using Bi.Infrastructure.Data;
 using System.Security.Claims;
+using Bi.Api.Auth;
+using Bi.Application.Permissions;
 
 namespace Bi.Api.Controllers;
 
@@ -13,6 +15,7 @@ namespace Bi.Api.Controllers;
 [ApiController]
 [Route("api/v1/publishes")]
 [Authorize]
+[HasPermission(PermissionCodes.PublishView)]
 public class PublishController : ControllerBase
 {
     private readonly BiDbContext _db;
@@ -61,6 +64,7 @@ public class PublishController : ControllerBase
     /// <summary>
     /// 创建发布
     /// </summary>
+    [HasPermission(PermissionCodes.PublishManage)]
     [HttpPost]
     public async Task<IActionResult> CreatePublish([FromBody] PublishCreateDto dto)
     {
@@ -91,6 +95,7 @@ public class PublishController : ControllerBase
     /// <summary>
     /// 更新发布
     /// </summary>
+    [HasPermission(PermissionCodes.PublishManage)]
     [HttpPut("{id}")]
     public async Task<IActionResult> UpdatePublish(long id, [FromBody] PublishCreateDto dto)
     {
@@ -113,6 +118,7 @@ public class PublishController : ControllerBase
     /// <summary>
     /// 删除发布（取消发布）
     /// </summary>
+    [HasPermission(PermissionCodes.PublishManage)]
     [HttpDelete("{id}")]
     public async Task<IActionResult> DeletePublish(long id)
     {
@@ -128,6 +134,7 @@ public class PublishController : ControllerBase
     /// <summary>
     /// 启用/禁用发布
     /// </summary>
+    [HasPermission(PermissionCodes.PublishManage)]
     [HttpPut("{id}/toggle")]
     public async Task<IActionResult> TogglePublish(long id)
     {
@@ -145,6 +152,7 @@ public class PublishController : ControllerBase
     /// <summary>
     /// 重新生成访问Token
     /// </summary>
+    [HasPermission(PermissionCodes.PublishManage)]
     [HttpPost("{id}/regenerate-token")]
     public async Task<IActionResult> RegenerateToken(long id)
     {

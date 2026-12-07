@@ -11,6 +11,8 @@ using Bi.Infrastructure.Data;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Bi.Api.Auth;
+using Bi.Application.Permissions;
 
 namespace Bi.Api.Controllers;
 
@@ -20,6 +22,7 @@ namespace Bi.Api.Controllers;
 [ApiController]
 [Route("api/v1/ai")]
 [Authorize]
+[HasPermission(PermissionCodes.AiUse)]
 public class AiController : ControllerBase
 {
     private readonly BiDbContext _db;
@@ -32,6 +35,7 @@ public class AiController : ControllerBase
     private readonly PptGeneratorService _pptGenerator;
     private readonly IBusinessSqlGateway _sqlGateway;
     private readonly ILogger<AiController> _logger;
+    private readonly IDataPermissionService _dataPermission;
 
     public AiController(
         BiDbContext db,
@@ -43,9 +47,11 @@ public class AiController : ControllerBase
         IAsrService asrService,
         PptGeneratorService pptGenerator,
         IBusinessSqlGateway sqlGateway,
-        ILogger<AiController> logger)
+        ILogger<AiController> logger,
+        IDataPermissionService dataPermission)
     {
         _db = db;
+        _dataPermission = dataPermission;
         _schemaService = schemaService;
         _llmService = llmService;
         _kpiRetriever = kpiRetriever;
@@ -199,6 +205,18 @@ public class AiController : ControllerBase
             var modeResult = await ClassifyModeAsync(request.Question);
             _logger.LogInformation("问题模式分类: {Mode}, 理由: {Reason}", modeResult.Mode, modeResult.Reason);
 
+            // 患者360 / 智能报表 / 指标统计都要查业务库：受数据范围限制的账号选了没有声明机构/科室字段的数据源时，
+            // 在分发之前就拒绝（通用问答不查业务库，不受影响；各模式里真正执行 SQL 时还有逐条的行级过滤兜底）
+            if (modeResult.Mode != "internetsearch")
+            {
+                var scopedDatasource = await _db.Datasources.AsNoTracking()
+                    .FirstOrDefaultAsync(d => d.Id == request.DatasourceId, HttpContext.RequestAborted);
+                if (scopedDatasource == null)
+                    return Ok(ApiResponse<AiChatResponse>.Fail("数据源不存在"));
+                var scopeDenied = await DatasourceScopeDenyAsync(scopedDatasource);
+                if (scopeDenied != null) return Ok(ApiResponse<AiChatResponse>.Fail(scopeDenied));
+            }
+
             // 根据模式分发处理
             if (modeResult.Mode == "hz360")
             {
@@ -224,6 +242,7 @@ public class AiController : ControllerBase
             var datasource = await _db.Datasources.FindAsync(request.DatasourceId);
             if (datasource == null)
                 return Ok(ApiResponse<AiChatResponse>.Fail("数据源不存在"));
+            // 数据范围校验已在模式分发之前做过（见上）；这里往后每条 SQL 执行前仍会按当前账号的数据范围过滤
 
             // ★ 第一步：先获取RAG上下文（在表选择之前，不限定数据源以获取通用业务知识）
             var ragContext = await BuildRagContextAsync(request.Question);
@@ -968,6 +987,8 @@ public class AiController : ControllerBase
             var datasource = await _db.Datasources.FindAsync(request.DatasourceId);
             if (datasource == null)
                 return Ok(ApiResponse<AiChatResponse>.Fail("数据源不存在"));
+            var scopeDenied = await DatasourceScopeDenyAsync(datasource);
+            if (scopeDenied != null) return Ok(ApiResponse<AiChatResponse>.Fail(scopeDenied));
 
             // 获取RAG上下文
             var ragContext = await BuildRagContextAsync(request.Question);
@@ -1636,8 +1657,38 @@ public class AiController : ControllerBase
     }
 
     /// <summary>
-    /// 将AI分析结果保存为正式图表
+    /// 智能分析页的初始化数据：可选数据源（只有 id/名称/类型，不含连接串）和默认数据源。
+    /// 只要有 AI 使用权限即可——数据源列表、系统配置两个接口分别要求更高的权限，
+    /// 查看者角色用不了它们，页面上会一个数据源都选不到。
     /// </summary>
+    [HttpGet("options")]
+    public async Task<ActionResult<ApiResponse<AiOptionsDto>>> GetOptions()
+    {
+        var datasources = await _db.Datasources.AsNoTracking()
+            .Where(d => d.IsEnabled)
+            .OrderBy(d => d.Name)
+            .Select(d => new AiOptionDatasource { Id = d.Id, Name = d.Name, Type = d.Type })
+            .ToListAsync(HttpContext.RequestAborted);
+
+        long? defaultId = null;
+        if (long.TryParse(await _configService.GetAsync(ConfigKeys.AiDefaultDatasource), out var configured)
+            && datasources.Any(d => d.Id == configured))
+        {
+            defaultId = configured;
+        }
+
+        return Ok(ApiResponse<AiOptionsDto>.Success(new AiOptionsDto
+        {
+            Datasources = datasources,
+            DefaultDatasourceId = defaultId
+        }));
+    }
+
+    /// <summary>
+    /// 将AI分析结果保存为正式图表（会新建数据集和图表，属于设计动作：除 AI 使用权限外还要有图表设计权限，
+    /// 否则只有查看权限的账号可以绕过数据集/图表模块的新建限制）
+    /// </summary>
+    [HasPermission(PermissionCodes.ChartDesign)]
     [HttpPost("save-as-chart")]
     public async Task<ActionResult<ApiResponse<long>>> SaveAsChart([FromBody] SaveAsChartRequest request)
     {
@@ -1652,7 +1703,18 @@ public class AiController : ControllerBase
             if (!sqlValidation.IsSafe)
                 return Ok(ApiResponse<long>.Fail($"SQL校验未通过：{sqlValidation.Reason}"));
 
-            // 创建数据集
+            // ★ 行级数据权限：受数据范围限制的账号，采样 SQL 先按数据范围改写；改写不了就直接拒绝，不落库
+            (string Sql, List<BusinessSqlParam>? Parameters, long DatasourceId) scopedSample;
+            try
+            {
+                scopedSample = await ApplyRowPermissionAsync(datasource.Type, datasource.ConnString, datasource.Id, request.Sql, null, HttpContext.RequestAborted);
+            }
+            catch (BusinessSqlRejectException ex)
+            {
+                return Ok(ApiResponse<long>.Fail(ex.Message));
+            }
+
+            // 创建数据集（保存的是未加过滤的原始 SQL：过滤在查询时按每个账号的数据范围追加）
             var dataset = new Domain.Entities.Dataset
             {
                 Name = $"AI生成-{request.Title}",
@@ -1671,7 +1733,8 @@ public class AiController : ControllerBase
             {
                 var sample = await _sqlGateway.ExecuteAsync(new BusinessQueryRequest
                 {
-                    Sql = request.Sql,
+                    Sql = scopedSample.Sql,
+                    Parameters = scopedSample.Parameters,
                     MaxRows = 50,
                     DatasourceType = datasource.Type,
                     ConnString = datasource.ConnString,
@@ -1679,6 +1742,14 @@ public class AiController : ControllerBase
                     Purpose = "AiSaveAsChart",
                     UserId = CurrentUser.Id(HttpContext)
                 }, HttpContext.RequestAborted);
+
+                // 输出里带了数据源声明的机构/科室列时，自动登记为数据集的数据权限列：之后按账号的数据范围过滤才有依据
+                var sourceMap = PermissionFieldMap.Parse(datasource.PermissionFields);
+                dataset.PermissionFields = PermissionFieldMap.ToJson(new PermissionFieldMap
+                {
+                    Org = sample.Columns.FirstOrDefault(c => sourceMap.Org != null && string.Equals(c, sourceMap.Org, StringComparison.OrdinalIgnoreCase)),
+                    Dept = sample.Columns.FirstOrDefault(c => sourceMap.Dept != null && string.Equals(c, sourceMap.Dept, StringComparison.OrdinalIgnoreCase))
+                });
 
                 var commentMap = await DatasetFieldInference.LoadCommentMapAsync(
                     _schemaService, datasource.Id, request.Sql, _logger);
@@ -2729,6 +2800,8 @@ public class AiController : ControllerBase
             {
                 return Ok(ApiResponse<AiChatResponse>.Fail("数据源不存在"));
             }
+            var scopeDenied = await DatasourceScopeDenyAsync(datasource);
+            if (scopeDenied != null) return Ok(ApiResponse<AiChatResponse>.Fail(scopeDenied));
 
             // 解析保存的配置
             var dimensions = string.IsNullOrEmpty(message.DimensionFields)
@@ -3141,6 +3214,8 @@ public class AiController : ControllerBase
             var datasource = await _db.Datasources.FindAsync(datasourceId);
             if (datasource == null)
                 return Ok(ApiResponse<AiChatResponse>.Fail("数据源不存在"));
+            var scopeDenied = await DatasourceScopeDenyAsync(datasource);
+            if (scopeDenied != null) return Ok(ApiResponse<AiChatResponse>.Fail(scopeDenied));
 
             var response = new AiChatResponse
             {
@@ -6720,12 +6795,15 @@ LIMIT 20";
     {
         try
         {
+            var scoped = await ApplyRowPermissionAsync(dbType, connString, 0, sql, null, HttpContext.RequestAborted);
             var request = new BusinessQueryRequest
             {
-                Sql = sql,
+                Sql = scoped.Sql,
+                Parameters = scoped.Parameters,
                 MaxRows = 1,
                 DatasourceType = dbType,
                 ConnString = connString,
+                DatasourceId = scoped.DatasourceId,
                 Purpose = "AiSyntaxCheck",
                 UserId = CurrentUser.Id(HttpContext)
             };
@@ -6825,25 +6903,78 @@ LIMIT 20";
     /// <summary>
     /// 执行SQL查询（经由统一业务SQL网关：安全校验/行数上限/超时/审计）
     /// 保留旧签名以覆盖既有调用点；datasourceId/userId/maxRows/purpose 用于审计与限行。
+    /// AI 路径的业务 SQL 全部从这里（以及语法预检查、另存为图表的采样）执行，行级数据权限在这三处统一生效。
     /// </summary>
     private async Task<List<Dictionary<string, object?>>> ExecuteSqlAsync(
         string dbType, string connString, string sql,
         long datasourceId = 0, long? userId = null, int? maxRows = null, string purpose = "AiQuery",
         List<BusinessSqlParam>? parameters = null)
     {
+        var scoped = await ApplyRowPermissionAsync(dbType, connString, datasourceId, sql, parameters, HttpContext.RequestAborted);
         var request = new BusinessQueryRequest
         {
-            Sql = sql,
-            Parameters = parameters,
+            Sql = scoped.Sql,
+            Parameters = scoped.Parameters,
             MaxRows = maxRows,
             DatasourceType = dbType,
             ConnString = connString,
-            DatasourceId = datasourceId,
+            DatasourceId = scoped.DatasourceId > 0 ? scoped.DatasourceId : datasourceId,
             Purpose = purpose,
             UserId = userId ?? CurrentUser.Id(HttpContext)
         };
         var result = await _sqlGateway.ExecuteAsync(request, HttpContext.RequestAborted);
         return result.Rows;
+    }
+
+    /// <summary>
+    /// 行级数据权限（AI 路径）：当前账号受数据范围限制时，把 SQL 里对基表的引用改写成只含其机构/科室范围内行的子查询；
+    /// 不受限的账号原样返回。数据源没有声明机构/科室字段、取值为空、或 SQL 无法安全分析时抛 RowPermissionDeniedException。
+    /// </summary>
+    private async Task<(string Sql, List<BusinessSqlParam>? Parameters, long DatasourceId)> ApplyRowPermissionAsync(
+        string dbType, string connString, long datasourceId, string sql, List<BusinessSqlParam>? parameters, CancellationToken ct)
+    {
+        // 一律按"当前登录账号"的数据范围过滤（不按会话或消息的原作者）
+        var userFilters = await _dataPermission.GetUserFiltersAsync(CurrentUser.Id(HttpContext), ct);
+        if (userFilters.Count == 0) return (sql, parameters, datasourceId);
+
+        // 很多调用点不带数据源 ID，按连接串对回去
+        var datasource = datasourceId > 0
+            ? await _db.Datasources.AsNoTracking().FirstOrDefaultAsync(d => d.Id == datasourceId, ct)
+            : await _db.Datasources.AsNoTracking().FirstOrDefaultAsync(d => d.ConnString == connString, ct);
+        if (datasource == null)
+            throw new RowPermissionDeniedException("当前账号受数据范围限制，且无法确认查询对应的数据源，出于数据安全已拒绝执行。");
+
+        var decision = RowPermissionResolver.ResolveForDatasource(datasource.PermissionFields, userFilters);
+        if (decision.Denied)
+            throw new RowPermissionDeniedException(decision.Reason!);
+
+        var map = PermissionFieldMap.Parse(datasource.PermissionFields);
+        var rewrite = await RowFilterSqlRewriter.RewriteAsync(sql, map, userFilters, dbType, async tableName =>
+        {
+            // 表结构走 SchemaService（带缓存）；取不到时改写器会拒绝执行
+            var columns = await _schemaService.GetColumnsAsync(datasource.Id, tableName);
+            var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var column in columns) result[column.Name] = column.DataType;
+            return result;
+        }, ct);
+
+        var merged = new List<BusinessSqlParam>(parameters ?? new List<BusinessSqlParam>());
+        merged.AddRange(rewrite.Parameters);
+        if (rewrite.DeniedTables > 0)
+        {
+            _logger.LogWarning("行级数据权限：{Denied} 张表不含所需的机构/科室字段，已按空结果处理，datasourceId={DatasourceId}, filtered={Filtered}",
+                rewrite.DeniedTables, datasource.Id, rewrite.FilteredTables);
+        }
+        return (rewrite.Sql, merged, datasource.Id);
+    }
+
+    /// <summary>受数据范围限制的账号访问没有声明机构/科室字段的数据源：在调用 AI 之前就拒绝，避免白等一轮生成</summary>
+    private async Task<string?> DatasourceScopeDenyAsync(Domain.Entities.Datasource datasource)
+    {
+        var userFilters = await _dataPermission.GetUserFiltersAsync(CurrentUser.Id(HttpContext), HttpContext.RequestAborted);
+        if (userFilters.Count == 0) return null;
+        var decision = RowPermissionResolver.ResolveForDatasource(datasource.PermissionFields, userFilters);
+        return decision.Denied ? decision.Reason : null;
     }
 
     #endregion

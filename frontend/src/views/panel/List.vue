@@ -1,11 +1,15 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { getPanelList, deletePanel, type Panel } from '@/api/panel'
 import { formatDateTime } from '@/utils/format'
+import { useUserStore } from '@/stores/user'
 
 const router = useRouter()
+// 新建/设计/删除是设计动作，没有面板设计权限的账号（查看者）不显示入口
+const userStore = useUserStore()
+const canDesign = computed(() => userStore.can('panel.design'))
 const loading = ref(false)
 const list = ref<Panel[]>([])
 
@@ -63,7 +67,7 @@ async function handleDelete(row: Panel) {
       <template #header>
         <div class="card-header">
           <span>分析面板</span>
-          <el-button type="primary" @click="goDesign()">新建面板</el-button>
+          <el-button v-if="canDesign" type="primary" @click="goDesign()">新建面板</el-button>
         </div>
       </template>
       <el-table :data="list" v-loading="loading" stripe>
@@ -77,9 +81,9 @@ async function handleDelete(row: Panel) {
         </el-table-column>
         <el-table-column label="操作" width="180" fixed="right">
           <template #default="{ row }">
-            <el-button link type="primary" @click="goDesign(row.id)">设计</el-button>
+            <el-button v-if="canDesign" link type="primary" @click="goDesign(row.id)">设计</el-button>
             <el-button link type="success" @click="goPreview(row.id)">预览</el-button>
-            <el-button link type="danger" @click="handleDelete(row)">删除</el-button>
+            <el-button v-if="canDesign" link type="danger" @click="handleDelete(row)">删除</el-button>
           </template>
         </el-table-column>
       </el-table>

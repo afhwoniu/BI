@@ -26,6 +26,9 @@ public class DatasetDetailDto
     public string? ParamSchema { get; set; }
     public string? Remark { get; set; }
     public List<DatasetFieldDto> Fields { get; set; } = new();
+
+    /// <summary>数据权限：哪个输出列是机构列、哪个是科室列</summary>
+    public PermissionFieldDto? PermissionFields { get; set; }
 }
 
 /// <summary>
@@ -62,6 +65,9 @@ public class DatasetCreateDto
     public string? ParamSchema { get; set; }
     public string? Remark { get; set; }
     public List<DatasetFieldDto>? Fields { get; set; }
+
+    /// <summary>数据权限：哪个输出列是机构列、哪个是科室列</summary>
+    public PermissionFieldDto? PermissionFields { get; set; }
 }
 
 /// <summary>
@@ -75,6 +81,9 @@ public class DatasetUpdateDto
     public string? ParamSchema { get; set; }
     public string? Remark { get; set; }
     public List<DatasetFieldDto>? Fields { get; set; }
+
+    /// <summary>数据权限：哪个输出列是机构列、哪个是科室列；传 null 表示不改</summary>
+    public PermissionFieldDto? PermissionFields { get; set; }
 }
 
 /// <summary>
@@ -85,6 +94,9 @@ public class DatasetPreviewDto
     public long DatasourceId { get; set; }
     public string SqlText { get; set; } = string.Empty;
     public int MaxRows { get; set; } = 100;
+
+    /// <summary>表单里当前选择的数据权限列：受数据范围限制的账号预览时按它过滤行</summary>
+    public PermissionFieldDto? PermissionFields { get; set; }
 }
 
 /// <summary>

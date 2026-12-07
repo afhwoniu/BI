@@ -7,7 +7,7 @@
           <template #header>
             <div class="card-header">
               <span>知识库分类</span>
-              <el-button type="primary" size="small" @click="showCategoryDialog()">新增</el-button>
+              <el-button v-if="canManage" type="primary" size="small" @click="showCategoryDialog()">新增</el-button>
             </div>
           </template>
           <el-tree
@@ -22,7 +22,7 @@
             <template #default="{ node, data }">
               <span class="tree-node">
                 <span>{{ node.label }}</span>
-                <span class="tree-actions">
+                <span v-if="canManage" class="tree-actions">
                   <el-button link size="small" @click.stop="showCategoryDialog(data)">编辑</el-button>
                   <el-button link size="small" type="danger" @click.stop="handleDeleteCategory(data)">删除</el-button>
                 </span>
@@ -46,7 +46,7 @@
                   <el-option label="失败" value="failed" />
                 </el-select>
               </div>
-              <div>
+              <div v-if="canManage">
                 <el-button type="primary" @click="showUploadDialog">
                   <el-icon><Upload /></el-icon> 上传文档
                 </el-button>
@@ -88,10 +88,12 @@
             <el-table-column label="操作" width="180" fixed="right">
               <template #default="{ row }">
                 <el-button link size="small" @click="showDocumentDetail(row)">详情</el-button>
-                <el-button link size="small" @click="handleReprocess(row)" :disabled="row.status === 'processing'">
-                  重新处理
-                </el-button>
-                <el-button link size="small" type="danger" @click="handleDeleteDocument(row)">删除</el-button>
+                <template v-if="canManage">
+                  <el-button link size="small" @click="handleReprocess(row)" :disabled="row.status === 'processing'">
+                    重新处理
+                  </el-button>
+                  <el-button link size="small" type="danger" @click="handleDeleteDocument(row)">删除</el-button>
+                </template>
               </template>
             </el-table-column>
           </el-table>
@@ -221,12 +223,17 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted, watch } from 'vue'
+import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Upload } from '@element-plus/icons-vue'
 import type { UploadFile } from 'element-plus'
 import * as knowledgeApi from '@/api/knowledge'
 import type { KnowledgeCategory, KnowledgeDocument, KnowledgeChunk } from '@/api/knowledge'
+import { useUserStore } from '@/stores/user'
+
+// 只有查看权限的账号（查看者）不显示新增/编辑/删除/上传入口，后端同样会拒绝
+const userStore = useUserStore()
+const canManage = computed(() => userStore.can('knowledge.manage'))
 
 // 状态轮询定时器
 let statusPollingTimer: ReturnType<typeof setInterval> | null = null

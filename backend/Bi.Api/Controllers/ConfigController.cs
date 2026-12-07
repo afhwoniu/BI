@@ -3,6 +3,8 @@ using Bi.Application.Services;
 using Bi.Domain.Entities;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Bi.Api.Auth;
+using Bi.Application.Permissions;
 
 namespace Bi.Api.Controllers;
 
@@ -28,6 +30,7 @@ public class ConfigController : ControllerBase
     /// <summary>
     /// 获取所有配置分组
     /// </summary>
+    [HasPermission(PermissionCodes.SystemManage)]
     [HttpGet("groups")]
     public ActionResult<ApiResponse<List<object>>> GetGroups()
     {
@@ -45,6 +48,7 @@ public class ConfigController : ControllerBase
     /// <summary>
     /// 获取指定分组的配置列表
     /// </summary>
+    [HasPermission(PermissionCodes.SystemManage)]
     [HttpGet("group/{group}")]
     public async Task<ActionResult<ApiResponse<List<ConfigDto>>>> GetByGroup(string group)
     {
@@ -78,6 +82,7 @@ public class ConfigController : ControllerBase
     /// <summary>
     /// 获取单个配置值
     /// </summary>
+    [HasPermission(PermissionCodes.SystemManage)]
     [HttpGet("{key}")]
     public async Task<ActionResult<ApiResponse<string>>> Get(string key)
     {
@@ -88,6 +93,7 @@ public class ConfigController : ControllerBase
     /// <summary>
     /// 批量保存配置
     /// </summary>
+    [HasPermission(PermissionCodes.SystemManage)]
     [HttpPut("batch")]
     public async Task<ActionResult<ApiResponse<bool>>> SaveBatch([FromBody] List<ConfigDto> configs)
     {
@@ -125,6 +131,7 @@ public class ConfigController : ControllerBase
     /// <summary>
     /// 刷新配置缓存
     /// </summary>
+    [HasPermission(PermissionCodes.SystemManage)]
     [HttpPost("refresh")]
     public async Task<ActionResult<ApiResponse<bool>>> RefreshCache()
     {
@@ -161,6 +168,7 @@ public class ConfigController : ControllerBase
     /// <summary>
     /// 保存开发说明
     /// </summary>
+    [HasPermission(PermissionCodes.SystemManage)]
     [HttpPut("dev-notes")]
     public async Task<ActionResult<ApiResponse<bool>>> SaveDevNotes([FromBody] DevNotesRequest request)
     {
@@ -180,6 +188,7 @@ public class ConfigController : ControllerBase
     /// <summary>
     /// 测试AI服务连接（旧接口，保留兼容）
     /// </summary>
+    [HasPermission(PermissionCodes.SystemManage)]
     [HttpPost("test-ai")]
     public async Task<ActionResult<ApiResponse<object>>> TestAiConnection()
     {
@@ -217,6 +226,7 @@ public class ConfigController : ControllerBase
     /// <summary>
     /// 测试LLM连接（新接口，支持自定义参数）
     /// </summary>
+    [HasPermission(PermissionCodes.SystemManage)]
     [HttpPost("test-llm")]
     public async Task<ActionResult<ApiResponse<LlmTestResult>>> TestLlm([FromBody] LlmTestRequest request)
     {
@@ -340,6 +350,7 @@ public class ConfigController : ControllerBase
     /// <summary>
     /// 测试Embedding连接
     /// </summary>
+    [HasPermission(PermissionCodes.SystemManage)]
     [HttpPost("test-embedding")]
     public async Task<ActionResult<ApiResponse<EmbeddingTestResult>>> TestEmbedding([FromBody] LlmTestRequest request)
     {
@@ -414,6 +425,7 @@ public class ConfigController : ControllerBase
     /// <summary>
     /// 测试ASR连接
     /// </summary>
+    [HasPermission(PermissionCodes.SystemManage)]
     [HttpPost("test-asr")]
     public async Task<ActionResult<ApiResponse<AsrTestResult>>> TestAsr([FromBody] AsrTestRequest request)
     {

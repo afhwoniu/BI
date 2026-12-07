@@ -6,6 +6,8 @@ using Bi.Infrastructure.Data;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Bi.Api.Auth;
+using Bi.Application.Permissions;
 
 namespace Bi.Api.Controllers;
 
@@ -15,14 +17,24 @@ namespace Bi.Api.Controllers;
 [ApiController]
 [Route("api/v1/alert-events")]
 [Authorize]
+[HasPermission(PermissionCodes.AlertView)]
 public class AlertEventController : ControllerBase
 {
     private readonly BiDbContext _db;
+    private readonly IDataPermissionService _dataPermission;
 
-    public AlertEventController(BiDbContext db)
+    public AlertEventController(BiDbContext db, IDataPermissionService dataPermission)
     {
         _db = db;
+        _dataPermission = dataPermission;
     }
+
+    /// <summary>
+    /// 预警事件是按全量数据算出的汇总值（当前值/基线/变化率），不按查看者过滤：
+    /// 受数据范围限制的账号不提供查看，否则会看到自己数据范围之外的指标。
+    /// </summary>
+    private async Task<bool> IsDataRestrictedAsync()
+        => (await _dataPermission.GetUserFiltersAsync(CurrentUser.Id(HttpContext), HttpContext.RequestAborted)).Count > 0;
 
     /// <summary>
     /// 获取预警事件列表
@@ -38,6 +50,17 @@ public class AlertEventController : ControllerBase
     {
         page = Math.Max(page, 1);
         pageSize = Math.Clamp(pageSize, 1, 200);
+
+        if (await IsDataRestrictedAsync())
+        {
+            return Ok(ApiResponse<PagedResult<AlertEventListDto>>.Success(new PagedResult<AlertEventListDto>
+            {
+                Items = new List<AlertEventListDto>(),
+                Total = 0,
+                Page = page,
+                PageSize = pageSize
+            }, AlertDataScopeMessages.EventHidden));
+        }
 
         var query = _db.AlertEvents
             .Include(e => e.Rule)
@@ -100,6 +123,9 @@ public class AlertEventController : ControllerBase
     [HttpGet("{id:long}")]
     public async Task<ActionResult<ApiResponse<AlertEventDetailDto>>> GetById(long id)
     {
+        if (await IsDataRestrictedAsync())
+            return Ok(ApiResponse<AlertEventDetailDto>.Fail(AlertDataScopeMessages.EventHidden, 403));
+
         var entity = await _db.AlertEvents
             .Include(e => e.Rule)
             .FirstOrDefaultAsync(e => e.Id == id);
@@ -142,6 +168,7 @@ public class AlertEventController : ControllerBase
     /// <summary>
     /// 确认事件
     /// </summary>
+    [HasPermission(PermissionCodes.AlertManage)]
     [HttpPost("{id:long}/ack")]
     public async Task<ActionResult<ApiResponse<bool>>> Ack(long id, [FromBody] AlertEventHandleDto? dto)
     {
@@ -165,6 +192,7 @@ public class AlertEventController : ControllerBase
     /// <summary>
     /// 解决事件
     /// </summary>
+    [HasPermission(PermissionCodes.AlertManage)]
     [HttpPost("{id:long}/resolve")]
     public async Task<ActionResult<ApiResponse<bool>>> Resolve(long id, [FromBody] AlertEventHandleDto? dto)
     {
@@ -189,6 +217,7 @@ public class AlertEventController : ControllerBase
     /// <summary>
     /// 忽略事件
     /// </summary>
+    [HasPermission(PermissionCodes.AlertManage)]
     [HttpPost("{id:long}/ignore")]
     public async Task<ActionResult<ApiResponse<bool>>> Ignore(long id, [FromBody] AlertEventHandleDto? dto)
     {
@@ -213,6 +242,7 @@ public class AlertEventController : ControllerBase
     /// <summary>
     /// 关闭事件
     /// </summary>
+    [HasPermission(PermissionCodes.AlertManage)]
     [HttpPost("{id:long}/close")]
     public async Task<ActionResult<ApiResponse<bool>>> Close(long id, [FromBody] AlertEventHandleDto? dto)
     {
@@ -234,6 +264,7 @@ public class AlertEventController : ControllerBase
     /// <summary>
     /// 追加事件动作
     /// </summary>
+    [HasPermission(PermissionCodes.AlertManage)]
     [HttpPost("{id:long}/actions")]
     public async Task<ActionResult<ApiResponse<bool>>> AddEventAction(long id, [FromBody] AlertEventActionCreateDto dto)
     {
@@ -253,6 +284,9 @@ public class AlertEventController : ControllerBase
     [HttpGet("{id:long}/actions")]
     public async Task<ActionResult<ApiResponse<List<AlertEventActionDto>>>> GetEventActions(long id)
     {
+        if (await IsDataRestrictedAsync())
+            return Ok(ApiResponse<List<AlertEventActionDto>>.Fail(AlertDataScopeMessages.EventHidden, 403));
+
         var exists = await _db.AlertEvents.AnyAsync(e => e.Id == id);
         if (!exists)
             return Ok(ApiResponse<List<AlertEventActionDto>>.Fail("事件不存在", 404));

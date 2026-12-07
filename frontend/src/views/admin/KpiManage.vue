@@ -7,7 +7,7 @@
           <template #header>
             <div class="card-header">
               <span>指标分类</span>
-              <el-button type="primary" size="small" @click="showCategoryDialog()">新增</el-button>
+              <el-button v-if="canManage" type="primary" size="small" @click="showCategoryDialog()">新增</el-button>
             </div>
           </template>
           <el-tree
@@ -21,7 +21,7 @@
             <template #default="{ node, data }">
               <span class="tree-node">
                 <span>{{ node.label }}</span>
-                <span class="tree-actions">
+                <span v-if="canManage" class="tree-actions">
                   <el-button link size="small" @click.stop="showCategoryDialog(data)">编辑</el-button>
                   <el-button link size="small" type="danger" @click.stop="handleDeleteCategory(data)">删除</el-button>
                 </span>
@@ -37,7 +37,7 @@
           <template #header>
             <div class="card-header">
               <el-input v-model="keyword" placeholder="搜索指标" style="width: 200px" @keyup.enter="loadDefinitions" clearable />
-              <div>
+              <div v-if="canManage">
                 <el-button type="primary" @click="showDefinitionDialog()">新增指标</el-button>
                 <el-button @click="handleBatchGenerateEmbedding" :disabled="!selectedIds.length">批量生成向量</el-button>
               </div>
@@ -45,7 +45,7 @@
           </template>
           
           <el-table :data="definitions" v-loading="loading" @selection-change="handleSelectionChange">
-            <el-table-column type="selection" width="50" />
+            <el-table-column v-if="canManage" type="selection" width="50" />
             <el-table-column prop="code" label="编码" width="120" />
             <el-table-column prop="name" label="名称" min-width="150" />
             <el-table-column prop="categoryName" label="分类" width="100" />
@@ -65,9 +65,11 @@
             </el-table-column>
             <el-table-column label="操作" width="200" fixed="right">
               <template #default="{ row }">
-                <el-button link size="small" @click="showDefinitionDialog(row)">编辑</el-button>
-                <el-button link size="small" @click="handleGenerateEmbedding(row)" :disabled="row.hasEmbedding">生成向量</el-button>
-                <el-button link size="small" type="danger" @click="handleDeleteDefinition(row)">删除</el-button>
+                <template v-if="canManage">
+                  <el-button link size="small" @click="showDefinitionDialog(row)">编辑</el-button>
+                  <el-button link size="small" @click="handleGenerateEmbedding(row)" :disabled="row.hasEmbedding">生成向量</el-button>
+                  <el-button link size="small" type="danger" @click="handleDeleteDefinition(row)">删除</el-button>
+                </template>
               </template>
             </el-table-column>
           </el-table>
@@ -188,10 +190,15 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref, computed, onMounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type { KpiCategory, KpiCategoryForm, KpiDefinition, KpiDefinitionForm } from '@/api/kpi'
 import * as kpiApi from '@/api/kpi'
+import { useUserStore } from '@/stores/user'
+
+// 只有查看权限的账号（查看者）不显示新增/编辑/删除入口，后端同样会拒绝
+const userStore = useUserStore()
+const canManage = computed(() => userStore.can('kpi.manage'))
 
 // 分类相关
 const categories = ref<KpiCategory[]>([])

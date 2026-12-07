@@ -29,6 +29,10 @@ function serializeAllFmt(fields: DatasetField[]) {
   }
 }
 import { getDatasourceList, type Datasource } from '@/api/datasource'
+import PermissionFieldSelects, { type PermissionFields } from '@/components/permission/PermissionFieldSelects.vue'
+import { useUserStore } from '@/stores/user'
+
+const userStore = useUserStore()
 const loading = ref(false)
 const list = ref<Dataset[]>([])
 const dialogVisible = ref(false)
@@ -45,7 +49,9 @@ const form = ref({
   sqlText: '',
   paramSchema: '',
   remark: '',
-  fields: [] as DatasetField[]
+  fields: [] as DatasetField[],
+  // 数据权限：哪个输出列是机构列 / 科室列
+  permissionFields: { org: '', dept: '' } as PermissionFields
 })
 
 onMounted(async () => {
@@ -79,7 +85,10 @@ async function loadList() {
 }
 
 function showAdd() {
-  form.value = { id: 0, name: '', datasourceId: 0, sqlText: '', paramSchema: '', remark: '', fields: [] }
+  form.value = {
+    id: 0, name: '', datasourceId: 0, sqlText: '', paramSchema: '', remark: '', fields: [],
+    permissionFields: { org: '', dept: '' }
+  }
   previewColumns.value = []
   previewRows.value = []
   dialogVisible.value = true
@@ -98,7 +107,8 @@ async function handleEdit(row: Dataset) {
         sqlText: res.data.sqlText,
         paramSchema: res.data.paramSchema || '',
         remark: res.data.remark || '',
-        fields
+        fields,
+        permissionFields: { org: res.data.permissionFields?.org || '', dept: res.data.permissionFields?.dept || '' }
       }
       previewColumns.value = []
       previewRows.value = []
@@ -134,7 +144,9 @@ async function handlePreview() {
     const res = await previewDataset({
       datasourceId: form.value.datasourceId,
       sqlText: form.value.sqlText,
-      maxRows: 50
+      maxRows: 50,
+      // 受数据范围限制的账号预览时按声明的机构/科室列过滤
+      permissionFields: { org: form.value.permissionFields.org || undefined, dept: form.value.permissionFields.dept || undefined }
     })
     if (res.code === 0 && res.data) {
       previewColumns.value = res.data.columns
@@ -200,7 +212,8 @@ async function handleSave() {
       sqlText: form.value.sqlText,
       paramSchema: form.value.paramSchema || undefined,
       remark: form.value.remark || undefined,
-      fields: form.value.fields
+      fields: form.value.fields,
+      permissionFields: { org: form.value.permissionFields.org || null, dept: form.value.permissionFields.dept || null }
     }
     if (form.value.id) {
       const res = await updateDataset(form.value.id, payload)
@@ -238,7 +251,7 @@ async function handleSave() {
       <template #header>
         <div class="card-header">
           <span>数据集管理</span>
-          <el-button type="primary" @click="showAdd">新建数据集</el-button>
+          <el-button v-if="userStore.can('dataset.design')" type="primary" @click="showAdd">新建数据集</el-button>
         </div>
       </template>
       <el-table :data="list" v-loading="loading" stripe>
@@ -248,7 +261,7 @@ async function handleSave() {
         <el-table-column prop="createdAt" label="创建时间" width="180">
           <template #default="{ row }">{{ formatDateTime(row.createdAt) }}</template>
         </el-table-column>
-        <el-table-column label="操作" width="150" fixed="right">
+        <el-table-column v-if="userStore.can('dataset.design')" label="操作" width="150" fixed="right">
           <template #default="{ row }">
             <el-button link type="primary" @click="handleEdit(row)">编辑</el-button>
             <el-button link type="danger" @click="handleDelete(row)">删除</el-button>
@@ -281,6 +294,9 @@ async function handleSave() {
         </el-form-item>
         <el-form-item label="备注">
           <el-input v-model="form.remark" placeholder="备注说明" />
+        </el-form-item>
+        <el-form-item label="数据权限">
+          <PermissionFieldSelects v-model="form.permissionFields" :fields="form.fields" />
         </el-form-item>
       </el-form>
 

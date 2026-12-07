@@ -54,7 +54,6 @@ async function handleLogin() {
           </el-button>
         </el-form-item>
       </el-form>
-      <p class="hint">默认账号: admin / admin123</p>
     </div>
   </div>
 </template>
@@ -67,7 +66,6 @@ async function handleLogin() {
 .login-box {
   width: 400px; padding: 40px; background: #fff; border-radius: 8px; box-shadow: 0 4px 20px rgba(0,0,0,0.15);
   h2 { text-align: center; margin-bottom: 30px; color: #333; }
-  .hint { text-align: center; color: #999; font-size: 12px; margin-top: 20px; }
 }
 </style>
 

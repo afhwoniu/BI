@@ -3,6 +3,8 @@ using Bi.Application.Services;
 using Bi.Domain.Entities;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Bi.Api.Auth;
+using Bi.Application.Permissions;
 
 namespace Bi.Api.Controllers;
 
@@ -13,6 +15,7 @@ namespace Bi.Api.Controllers;
 [ApiController]
 [Route("api/v1/[controller]")]
 [Authorize]
+[HasPermission(PermissionCodes.KnowledgeView)]
 public class KnowledgeController : ControllerBase
 {
     private readonly IKnowledgeService _knowledgeService;
@@ -38,6 +41,7 @@ public class KnowledgeController : ControllerBase
     /// <summary>
     /// 创建分类
     /// </summary>
+    [HasPermission(PermissionCodes.KnowledgeManage)]
     [HttpPost("categories")]
     public async Task<ActionResult<ApiResponse<KnowledgeCategory>>> CreateCategory([FromBody] CreateCategoryRequest request)
     {
@@ -48,6 +52,7 @@ public class KnowledgeController : ControllerBase
     /// <summary>
     /// 更新分类
     /// </summary>
+    [HasPermission(PermissionCodes.KnowledgeManage)]
     [HttpPut("categories/{id}")]
     public async Task<ActionResult<ApiResponse<KnowledgeCategory>>> UpdateCategory(long id, [FromBody] UpdateCategoryRequest request)
     {
@@ -65,6 +70,7 @@ public class KnowledgeController : ControllerBase
     /// <summary>
     /// 删除分类
     /// </summary>
+    [HasPermission(PermissionCodes.KnowledgeManage)]
     [HttpDelete("categories/{id}")]
     public async Task<ActionResult<ApiResponse>> DeleteCategory(long id)
     {
@@ -121,6 +127,7 @@ public class KnowledgeController : ControllerBase
     /// <summary>
     /// 上传文档
     /// </summary>
+    [HasPermission(PermissionCodes.KnowledgeManage)]
     [HttpPost("documents/upload")]
     public async Task<ActionResult<ApiResponse<KnowledgeDocument>>> UploadDocument(
         [FromForm] string title,
@@ -189,6 +196,7 @@ public class KnowledgeController : ControllerBase
     /// <summary>
     /// 删除文档
     /// </summary>
+    [HasPermission(PermissionCodes.KnowledgeManage)]
     [HttpDelete("documents/{id}")]
     public async Task<ActionResult<ApiResponse>> DeleteDocument(long id)
     {
@@ -253,6 +261,7 @@ public class KnowledgeController : ControllerBase
     /// <summary>
     /// 重新处理文档
     /// </summary>
+    [HasPermission(PermissionCodes.KnowledgeManage)]
     [HttpPost("documents/{id}/reprocess")]
     public async Task<ActionResult<ApiResponse>> ReprocessDocument(long id)
     {

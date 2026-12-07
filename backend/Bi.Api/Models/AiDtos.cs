@@ -454,6 +454,23 @@ public class SaveAsChartRequest
     public string? ChartConfig { get; set; }
 }
 
+/// <summary>智能分析页可选的数据源（只有 id/名称/类型，不含连接串）</summary>
+public class AiOptionDatasource
+{
+    public long Id { get; set; }
+    public string Name { get; set; } = string.Empty;
+    public string Type { get; set; } = string.Empty;
+}
+
+/// <summary>智能分析页的初始化数据</summary>
+public class AiOptionsDto
+{
+    public List<AiOptionDatasource> Datasources { get; set; } = new();
+
+    /// <summary>系统配置的默认数据源；没配置或配置的数据源不可用时为空，由前端取第一个</summary>
+    public long? DefaultDatasourceId { get; set; }
+}
+
 /// <summary>
 /// 下钻请求（基于明细SQL聚合）
 /// </summary>

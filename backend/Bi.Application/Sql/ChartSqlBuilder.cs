@@ -15,6 +15,13 @@ public class ChartFilterSpec
     public string Field { get; set; } = string.Empty;
     public string Operator { get; set; } = "=";
     public object? Value { get; set; }
+
+    /// <summary>
+    /// 由服务端的行级数据权限追加的条件（用户请求里带不上：外部筛选是逐个字段拷贝进来的，JSON 也不认这个属性）。
+    /// 查询引擎据此统计真正进了 WHERE 的行级约束条数，调用方用 ChartRowPermission.IsEnforced 兜底核对。
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool IsRowPermission { get; set; }
 }
 
 /// <summary>图表聚合SQL构建参数</summary>

@@ -10,8 +10,20 @@ export interface Datasource {
   updatedAt: string
 }
 
+/**
+ * 数据权限（智能分析用）：业务库里的机构字段、科室字段的物理列名，
+ * 以及不含这两列的字典表等豁免表（不做行过滤）。
+ */
+export interface DatasourcePermissionFields {
+  org?: string | null
+  dept?: string | null
+  exemptTables?: string[]
+}
+
 export interface DatasourceDetail extends Datasource {
   connString: string
+  /** 旧版本后端不返回 */
+  permissionFields?: DatasourcePermissionFields | null
 }
 
 export interface DatasourceCreate {
@@ -19,6 +31,7 @@ export interface DatasourceCreate {
   type: string
   connString: string
   remark?: string
+  permissionFields?: DatasourcePermissionFields | null
 }
 
 export interface DatasourceUpdate {
@@ -27,6 +40,8 @@ export interface DatasourceUpdate {
   connString?: string
   isEnabled: boolean
   remark?: string
+  /** 传 null / 不传表示不改 */
+  permissionFields?: DatasourcePermissionFields | null
 }
 
 export interface DatasourceTest {

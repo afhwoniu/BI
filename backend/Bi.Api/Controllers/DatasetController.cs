@@ -1,5 +1,7 @@
+using Bi.Api.Auth;
 using Bi.Api.Models;
 using Bi.Application.Charts;
+using Bi.Application.Permissions;
 using Bi.Application.Services;
 using Bi.Application.Sql;
 using Bi.Domain.Entities;
@@ -16,18 +18,22 @@ namespace Bi.Api.Controllers;
 [ApiController]
 [Route("api/v1/[controller]")]
 [Authorize]
+[HasPermission(PermissionCodes.DatasetView)]
 public partial class DatasetController : ControllerBase
 {
     private readonly BiDbContext _db;
     private readonly IBusinessSqlGateway _sqlGateway;
     private readonly ISchemaService _schemaService;
+    private readonly IDataPermissionService _dataPermission;
     private readonly ILogger<DatasetController> _logger;
 
-    public DatasetController(BiDbContext db, IBusinessSqlGateway sqlGateway, ISchemaService schemaService, ILogger<DatasetController> logger)
+    public DatasetController(BiDbContext db, IBusinessSqlGateway sqlGateway, ISchemaService schemaService,
+        IDataPermissionService dataPermission, ILogger<DatasetController> logger)
     {
         _db = db;
         _sqlGateway = sqlGateway;
         _schemaService = schemaService;
+        _dataPermission = dataPermission;
         _logger = logger;
     }
 
@@ -74,8 +80,27 @@ public partial class DatasetController : ControllerBase
             SqlText = ds.SqlText,
             ParamSchema = ds.ParamSchema,
             Remark = ds.Remark,
-            Fields = ds.Fields.OrderBy(f => f.SortOrder).Select(ToFieldDto).ToList()
+            Fields = ds.Fields.OrderBy(f => f.SortOrder).Select(ToFieldDto).ToList(),
+            PermissionFields = ToPermissionDto(ds.PermissionFields)
         }));
+    }
+
+    private static PermissionFieldDto ToPermissionDto(string? json)
+    {
+        var map = PermissionFieldMap.Parse(json);
+        return new PermissionFieldDto { Org = map.Org, Dept = map.Dept };
+    }
+
+    /// <summary>校验表单里的机构/科室列声明；通过时返回要落库的 JSON（没声明为 null）</summary>
+    private static string? ValidatePermissionFields(PermissionFieldDto? fields, out string? stored)
+    {
+        stored = null;
+        if (fields == null) return null;
+        var map = new PermissionFieldMap { Org = fields.Org, Dept = fields.Dept };
+        var error = PermissionFieldMap.Validate(map);
+        if (error != null) return error;
+        stored = PermissionFieldMap.ToJson(map);
+        return null;
     }
 
     /// <summary>字段实体 → DTO（含数值格式/说明/可筛选：详情接口要原样带回，否则编辑保存会冲掉）</summary>
@@ -96,6 +121,7 @@ public partial class DatasetController : ControllerBase
     /// <summary>
     /// 新增数据集
     /// </summary>
+    [HasPermission(PermissionCodes.DatasetDesign)]
     [HttpPost]
     public async Task<ActionResult<ApiResponse<long>>> Create([FromBody] DatasetCreateDto dto)
     {
@@ -103,6 +129,8 @@ public partial class DatasetController : ControllerBase
         var validation = SqlSafetyValidator.Validate(dto.SqlText);
         if (!validation.IsSafe)
             return Ok(ApiResponse<long>.Fail($"SQL语句仅允许SELECT查询（{validation.Reason}）"));
+        var fieldError = ValidatePermissionFields(dto.PermissionFields, out var permissionFields);
+        if (fieldError != null) return Ok(ApiResponse<long>.Fail(fieldError));
 
         var entity = new Dataset
         {
@@ -111,6 +139,7 @@ public partial class DatasetController : ControllerBase
             SqlText = dto.SqlText,
             ParamSchema = dto.ParamSchema,
             Remark = dto.Remark,
+            PermissionFields = permissionFields,
             CreatedAt = DateTime.UtcNow,
             UpdatedAt = DateTime.UtcNow
         };
@@ -142,17 +171,20 @@ public partial class DatasetController : ControllerBase
     /// <summary>
     /// 更新数据集
     /// </summary>
+    [HasPermission(PermissionCodes.DatasetDesign)]
     [HttpPut("{id}")]
     public async Task<ActionResult<ApiResponse<bool>>> Update(long id, [FromBody] DatasetUpdateDto dto)
     {
         var validation = SqlSafetyValidator.Validate(dto.SqlText);
         if (!validation.IsSafe)
             return Ok(ApiResponse<bool>.Fail($"SQL语句仅允许SELECT查询（{validation.Reason}）"));
+        var fieldError = ValidatePermissionFields(dto.PermissionFields, out var permissionFields);
+        if (fieldError != null) return Ok(ApiResponse<bool>.Fail(fieldError));
 
         var entity = await _db.Datasets.Include(d => d.Fields).FirstOrDefaultAsync(d => d.Id == id);
         if (entity == null)
             return Ok(ApiResponse<bool>.Fail("数据集不存在", 404));
-
+        if (dto.PermissionFields != null) entity.PermissionFields = permissionFields;
         entity.Name = dto.Name;
         entity.DatasourceId = dto.DatasourceId;
         entity.SqlText = dto.SqlText;
@@ -201,6 +233,7 @@ public partial class DatasetController : ControllerBase
     /// 修改单个字段的设置（角色/聚合/别名/格式/说明），不影响数据集的其他字段。
     /// 设计器里行内切换字段角色用；角色只接受 dim / measure / date。
     /// </summary>
+    [HasPermission(PermissionCodes.DatasetDesign)]
     [HttpPut("{id}/fields/{fieldId}")]
     public async Task<ActionResult<ApiResponse<DatasetFieldDto>>> UpdateField(long id, long fieldId, [FromBody] DatasetFieldPatchDto dto)
     {
@@ -243,6 +276,7 @@ public partial class DatasetController : ControllerBase
     /// <summary>
     /// 删除数据集
     /// </summary>
+    [HasPermission(PermissionCodes.DatasetDesign)]
     [HttpDelete("{id}")]
     public async Task<ActionResult<ApiResponse<bool>>> Delete(long id)
     {
@@ -268,6 +302,7 @@ public partial class DatasetController : ControllerBase
     /// 输出列能对应到底层表列时自动取列注释作为中文名与说明。
     /// reinfer=true（用户主动"重新识别"）：已有字段的角色与默认聚合也按当前规则重置，中文名/格式/说明仍保留。
     /// </summary>
+    [HasPermission(PermissionCodes.DatasetDesign)]
     [HttpPost("{id}/sync-fields")]
     public async Task<ActionResult<ApiResponse<List<DatasetFieldDto>>>> SyncFields(long id, [FromQuery] bool reinfer = false)
     {
@@ -281,10 +316,14 @@ public partial class DatasetController : ControllerBase
 
         try
         {
-            // 执行数据集 SQL 采样（50 行：列名/类型 + 值样本供编号列识别）
+            // 执行数据集 SQL 采样（50 行：列名/类型 + 值样本供编号列识别）。
+            // 受数据范围限制的账号先按该数据集声明的机构/科室列过滤再采样：字段角色由值样本推断，不能用到范围外的行
+            var sampleParameters = new List<BusinessSqlParam>();
+            var sampleSql = await ApplyRowScopeAsync(dataset.SqlText, dataset.PermissionFields, datasource, sampleParameters, HttpContext.RequestAborted);
             var result = await _sqlGateway.ExecuteAsync(new BusinessQueryRequest
             {
-                Sql = dataset.SqlText,
+                Sql = sampleSql,
+                Parameters = sampleParameters.Count > 0 ? sampleParameters : null,
                 MaxRows = 50,
                 DatasourceType = datasource.Type,
                 ConnString = datasource.ConnString,
@@ -381,11 +420,23 @@ public partial class DatasetController : ControllerBase
         }
     }
 
-    /// <summary>按底层列类型判断是否数值列（度量）</summary>
+    /// <summary>
+    /// 行级数据权限（数据集路径）：当前账号受数据范围限制时，把 SQL 包成只含其机构/科室范围内行的子查询；
+    /// 不受限的账号原样返回。声明的机构/科室列落不到输出列上、或没有声明时抛 RowPermissionDeniedException（不会退回全量）。
+    /// 预览与"同步字段"共用，保证采样和预览是同一套过滤口径。
+    /// </summary>
+    private async Task<string> ApplyRowScopeAsync(string sql, string? declaredFieldsJson, Domain.Entities.Datasource datasource,
+        List<BusinessSqlParam> parameters, CancellationToken ct)
+    {
+        var userFilters = await _dataPermission.GetUserFiltersAsync(CurrentUser.Id(HttpContext), ct);
+        if (userFilters.Count == 0) return sql;
+        return RowPermissionResolver.WrapDatasetSql(sql, declaredFieldsJson, userFilters, datasource.Type, parameters);
+    }
 
     /// <summary>
     /// 预览数据集
     /// </summary>
+    [HasPermission(PermissionCodes.DatasetDesign)]
     [HttpPost("preview")]
     public async Task<ActionResult<ApiResponse<DatasetPreviewResult>>> Preview([FromBody] DatasetPreviewDto dto)
     {
@@ -401,9 +452,18 @@ public partial class DatasetController : ControllerBase
         {
             // 行数上限钳制 1..10000
             var maxRows = Math.Clamp(dto.MaxRows <= 0 ? 100 : dto.MaxRows, 1, 10000);
+
+            // ★ 行级数据权限：受数据范围限制的账号，预览也要按表单里声明的机构/科室列过滤行（之前预览是整表原样返回）
+            var parameters = new List<BusinessSqlParam>();
+            var declared = dto.PermissionFields == null
+                ? null
+                : PermissionFieldMap.ToJson(new PermissionFieldMap { Org = dto.PermissionFields.Org, Dept = dto.PermissionFields.Dept });
+            var sqlText = await ApplyRowScopeAsync(dto.SqlText, declared, datasource, parameters, HttpContext.RequestAborted);
+
             var request = new BusinessQueryRequest
             {
-                Sql = dto.SqlText,
+                Sql = sqlText,
+                Parameters = parameters.Count > 0 ? parameters : null,
                 MaxRows = maxRows,
                 RowLimitMode = BusinessRowLimitMode.Append,
                 TimeoutSeconds = 30,

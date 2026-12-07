@@ -3,6 +3,7 @@ import { ref, onMounted, computed, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Connection } from '@element-plus/icons-vue'
 import { formatDateTime } from '@/utils/format'
+import { useUserStore } from '@/stores/user'
 import {
   getDatasourceList,
   getDatasourceDetail,
@@ -12,6 +13,10 @@ import {
   testDatasourceConnection,
   type Datasource
 } from '@/api/datasource'
+
+const userStore = useUserStore()
+// 连接串只对有"管理数据源"权限的账号返回，没有权限的账号只看列表
+const canManage = computed(() => userStore.can('datasource.manage'))
 
 const loading = ref(false)
 const list = ref<Datasource[]>([])
@@ -31,7 +36,11 @@ const form = ref({
   username: '',
   password: '',
   isEnabled: true,
-  remark: ''
+  remark: '',
+  // 数据权限（智能分析用）：业务库里的机构列、科室列，以及不做行过滤的豁免表
+  permissionOrg: '',
+  permissionDept: '',
+  exemptTables: [] as string[]
 })
 
 // 数据库类型配置
@@ -140,7 +149,10 @@ async function loadList() {
 }
 
 function showAdd() {
-  form.value = { id: 0, name: '', type: 'PostgreSQL', host: '', port: 5432, database: '', username: '', password: '', isEnabled: true, remark: '' }
+  form.value = {
+    id: 0, name: '', type: 'PostgreSQL', host: '', port: 5432, database: '', username: '', password: '', isEnabled: true, remark: '',
+    permissionOrg: '', permissionDept: '', exemptTables: []
+  }
   dialogVisible.value = true
 }
 
@@ -159,7 +171,10 @@ async function handleEdit(row: Datasource) {
         username: parsed.username,
         password: parsed.password,
         isEnabled: res.data.isEnabled,
-        remark: res.data.remark || ''
+        remark: res.data.remark || '',
+        permissionOrg: res.data.permissionFields?.org || '',
+        permissionDept: res.data.permissionFields?.dept || '',
+        exemptTables: res.data.permissionFields?.exemptTables || []
       }
       dialogVisible.value = true
     }
@@ -195,7 +210,12 @@ async function handleSave() {
       type: form.value.type,
       connString: connString.value,
       isEnabled: form.value.isEnabled,
-      remark: form.value.remark
+      remark: form.value.remark,
+      permissionFields: {
+        org: form.value.permissionOrg.trim() || null,
+        dept: form.value.permissionDept.trim() || null,
+        exemptTables: form.value.exemptTables
+      }
     }
     if (form.value.id) {
       const res = await updateDatasource(form.value.id, payload)
@@ -279,7 +299,7 @@ async function handleTestRow(row: Datasource) {
       <template #header>
         <div class="card-header">
           <span>数据源管理</span>
-          <el-button type="primary" @click="showAdd">新建数据源</el-button>
+          <el-button v-if="canManage" type="primary" @click="showAdd">新建数据源</el-button>
         </div>
       </template>
       <el-table :data="list" v-loading="loading" stripe>
@@ -294,7 +314,7 @@ async function handleTestRow(row: Datasource) {
         <el-table-column prop="createdAt" label="创建时间" width="180">
           <template #default="{ row }">{{ formatDateTime(row.createdAt) }}</template>
         </el-table-column>
-        <el-table-column label="操作" width="200" fixed="right">
+        <el-table-column v-if="canManage" label="操作" width="200" fixed="right">
           <template #default="{ row }">
             <el-button link type="success" :loading="testingRow === row.id" @click="handleTestRow(row)">测试</el-button>
             <el-button link type="primary" @click="handleEdit(row)">编辑</el-button>
@@ -374,6 +394,38 @@ async function handleTestRow(row: Datasource) {
         <el-form-item label="备注">
           <el-input v-model="form.remark" placeholder="备注说明（可选）" />
         </el-form-item>
+
+        <el-divider content-position="left">数据权限（智能分析用）</el-divider>
+
+        <el-row :gutter="16">
+          <el-col :span="12">
+            <el-form-item label="机构字段">
+              <el-input v-model="form.permissionOrg" placeholder="业务表里机构列的列名，如 org_code" />
+            </el-form-item>
+          </el-col>
+          <el-col :span="12">
+            <el-form-item label="科室字段">
+              <el-input v-model="form.permissionDept" placeholder="科室列的列名，如 dept_code；没有可不填" />
+            </el-form-item>
+          </el-col>
+        </el-row>
+        <el-form-item label="豁免表">
+          <el-select
+            v-model="form.exemptTables"
+            multiple
+            filterable
+            allow-create
+            default-first-option
+            :reserve-keyword="false"
+            no-data-text="输入表名后回车添加"
+            placeholder="不含机构/科室字段的字典表等"
+            style="width: 100%"
+          />
+          <div class="form-hint">
+            角色配了数据范围的账号使用智能分析时，SQL 里每张业务表都会按上面的字段过滤行；
+            没有这些字段、又没登记为豁免的表，按空结果处理。
+          </div>
+        </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="dialogVisible = false">取消</el-button>
@@ -385,5 +437,6 @@ async function handleTestRow(row: Datasource) {
 
 <style scoped>
 .card-header { display: flex; justify-content: space-between; align-items: center; }
+.form-hint { font-size: 12px; color: #909399; line-height: 18px; margin-top: 4px; }
 </style>
 

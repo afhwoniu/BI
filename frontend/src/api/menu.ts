@@ -119,14 +119,14 @@ export function getPortalMenus() {
   return request.get<MenuItem[]>('/portal/menus')
 }
 
-// 通过Token访问发布内容
+// 通过Token访问发布内容。访问密码放在请求头里：写进 URL 会留在浏览器历史和服务端访问日志中
 export function viewByToken(token: string, password?: string) {
-  const params = password ? `?password=${password}` : ''
-  return request.get<any>(`/portal/view/${token}${params}`)
+  return request.get<any>(`/portal/view/${token}`, password ? { headers: { 'X-Access-Password': password } } : undefined)
 }
 
 
 // 门户匿名取数（token 即授权，图表必须属于该发布对象）
-export function queryByToken(token: string, chartId: number, filters?: FilterCondition[]) {
-  return request.post<ChartQueryResult>(`/portal/query/${token}`, { chartId, filters })
+export function queryByToken(token: string, chartId: number, filters?: FilterCondition[], password?: string) {
+  // 发布内容设了访问密码时取数也要带上；失败由门户页面自行处理，不弹全局提示
+  return request.post<ChartQueryResult>(`/portal/query/${token}`, { chartId, filters, password }, { skipErrorToast: true })
 }

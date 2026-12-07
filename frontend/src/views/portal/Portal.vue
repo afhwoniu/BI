@@ -105,6 +105,8 @@ const currentTitle = ref('欢迎')
 const currentType = ref('')
 const currentContent = ref<any>(null)
 const loading = ref(false)
+/** 当前发布内容的访问密码（查看与取数都要带） */
+const accessPassword = ref('')
 
 /** 图表查询结果缓存（chartId → result/spec/type） */
 const chartData = ref<Map<number, ChartQueryResult>>(new Map())
@@ -115,7 +117,7 @@ const chartTypeById = ref<Map<number, string>>(new Map())
 async function fetchChartData(token: string, chartId: number, chartType?: string) {
   if (chartData.value.has(chartId)) return
   try {
-    const res = await queryByToken(token, chartId)
+    const res = await queryByToken(token, chartId, undefined, accessPassword.value || undefined)
     if (res.code === 0 && res.data) {
       chartData.value.set(chartId, res.data)
       if (res.data.specJson) chartSpec.value.set(chartId, JSON.parse(res.data.specJson))
@@ -175,16 +177,39 @@ async function handleMenuSelect(index: string) {
   if (menu.menuType === 'publish' && (menu as any).publishToken) {
     loading.value = true
     try {
-      const token = (menu as any).publishToken
-      const res = await viewByToken(token)
+      await openPublish((menu as any).publishToken)
+    } finally {
+      loading.value = false
+    }
+  }
+}
+
+/** 打开发布内容；设了访问密码的先提示输入再重试一次 */
+async function openPublish(token: string) {
+  accessPassword.value = ''
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await viewByToken(token, accessPassword.value || undefined)
       currentType.value = res.data.objectType
       currentContent.value = res.data.content
       prefetchCharts(token, res.data)
+      return
     } catch (e: any) {
-      if (e.response?.data?.message) ElMessage.warning(e.response.data.message)
-      else console.error(e)
-    } finally {
-      loading.value = false
+      if (!e.response?.data?.needPassword || attempt > 0) {
+        if (e.response?.data?.message) ElMessage.warning(e.response.data.message)
+        else console.error(e)
+        return
+      }
+      try {
+        const { value } = await ElMessageBox.prompt('该内容设置了访问密码，请输入', '访问密码', {
+          inputType: 'password',
+          inputPattern: /\S+/,
+          inputErrorMessage: '请输入访问密码'
+        })
+        accessPassword.value = value
+      } catch {
+        return // 取消输入
+      }
     }
   }
 }

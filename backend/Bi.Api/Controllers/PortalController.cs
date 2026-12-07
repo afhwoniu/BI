@@ -8,6 +8,8 @@ using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using System.Security.Claims;
 using System.Text.Json;
+using Bi.Api.Auth;
+using Bi.Application.Permissions;
 
 namespace Bi.Api.Controllers;
 
@@ -20,11 +22,13 @@ public class PortalController : ControllerBase
 {
     private readonly BiDbContext _db;
     private readonly IBusinessSqlGateway _sqlGateway;
+    private readonly IDataPermissionService _dataPermission;
 
-    public PortalController(BiDbContext db, IBusinessSqlGateway sqlGateway)
+    public PortalController(BiDbContext db, IBusinessSqlGateway sqlGateway, IDataPermissionService dataPermission)
     {
         _db = db;
         _sqlGateway = sqlGateway;
+        _dataPermission = dataPermission;
     }
 
     /// <summary>
@@ -52,6 +56,7 @@ public class PortalController : ControllerBase
     /// <summary>
     /// 获取当前用户可访问的菜单树（基于角色权限）
     /// </summary>
+    [HasPermission(PermissionCodes.PortalView)]
     [HttpGet("user-menus")]
     [Authorize]
     public async Task<IActionResult> GetUserMenus()
@@ -84,10 +89,13 @@ public class PortalController : ControllerBase
     /// <summary>
     /// 通过Token访问发布内容。
     /// 访问范围校验：public 匿名可访问；private 仅发布者本人（登录）；role 需登录且角色在 AllowedRoles 内。
+    /// 访问密码优先取请求头 X-Access-Password（不进 URL，避免留在访问日志和浏览器历史里），兼容旧的查询参数写法。
     /// </summary>
     [HttpGet("view/{token}")]
-    public async Task<IActionResult> ViewByToken(string token, [FromQuery] string? password = null)
+    public async Task<IActionResult> ViewByToken(string token, [FromQuery] string? password = null,
+        [FromHeader(Name = "X-Access-Password")] string? headerPassword = null)
     {
+        password ??= headerPassword;
         var publish = await _db.Publishes.FirstOrDefaultAsync(p => p.AccessToken == token);
         if (publish == null)
             return NotFound(new { code = 404, message = "内容不存在或链接已失效" });
@@ -98,38 +106,7 @@ public class PortalController : ControllerBase
         if (publish.ExpireAt.HasValue && publish.ExpireAt < DateTime.UtcNow)
             return BadRequest(new { code = 400, message = "该链接已过期" });
 
-        // ★ 访问范围校验（此前任何拿到链接的人都能匿名访问 private/role 发布）
-        var scope = publish.AccessScope ?? "private";
-        var isAuthenticated = User.Identity?.IsAuthenticated == true;
-        long? userId = null;
-        List<long> userRoleIds = new();
-        if (isAuthenticated)
-        {
-            userId = long.TryParse(User.FindFirst(ClaimTypes.NameIdentifier)?.Value, out var uid) ? uid : null;
-            if (userId.HasValue)
-                userRoleIds = await _db.UserRoles.Where(ur => ur.UserId == userId.Value).Select(ur => ur.RoleId).ToListAsync();
-        }
-
-        if (scope != "public")
-        {
-            if (!isAuthenticated)
-                return Unauthorized(new { code = 401, message = "该内容需要登录后访问" });
-
-            if (scope == "private")
-            {
-                if (publish.PublishedBy != userId)
-                    return StatusCode(403, new { code = 403, message = "该内容为私有，仅发布者可访问" });
-            }
-            else if (scope == "role")
-            {
-                var allowedRoles = ParseAllowedRoles(publish.AllowedRoles);
-                if (allowedRoles.Count == 0 || !allowedRoles.Any(id => userRoleIds.Contains(id)))
-                    return StatusCode(403, new { code = 403, message = "您没有权限访问该内容" });
-            }
-        }
-
-        if (!string.IsNullOrEmpty(publish.AccessPassword) && publish.AccessPassword != password)
-            return Unauthorized(new { code = 401, message = "访问密码错误", needPassword = true });
+        if (await CheckAccessAsync(publish, password) is { } viewDenied) return ToActionResult(viewDenied);
 
         // 更新访问统计
         publish.ViewCount++;
@@ -157,6 +134,52 @@ public class PortalController : ControllerBase
             Content = content
         }});
     }
+
+    /// <summary>访问被拒绝的原因</summary>
+    private sealed record AccessDenial(int Code, string Message, bool NeedPassword = false);
+
+    /// <summary>
+    /// 访问范围校验（查看与取数共用）：public 匿名可访问；private 仅发布者本人（登录）；role 需登录且角色在 AllowedRoles 内；
+    /// 设了访问密码的还要密码正确。通过返回 null。
+    /// </summary>
+    private async Task<AccessDenial?> CheckAccessAsync(Bi.Domain.Entities.BiPublish publish, string? password)
+    {
+        var scope = publish.AccessScope ?? "private";
+        if (scope != "public")
+        {
+            if (User.Identity?.IsAuthenticated != true)
+                return new AccessDenial(401, "该内容需要登录后访问");
+
+            var userId = CurrentUser.Id(HttpContext);
+            if (scope == "private")
+            {
+                if (publish.PublishedBy != userId)
+                    return new AccessDenial(403, "该内容为私有，仅发布者可访问");
+            }
+            else if (scope == "role")
+            {
+                var allowedRoles = ParseAllowedRoles(publish.AllowedRoles);
+                if (allowedRoles.Count == 0)
+                    return new AccessDenial(403, "您没有权限访问该内容");
+                var uid = userId ?? 0;
+                var userRoleIds = await _db.UserRoles.Where(ur => ur.UserId == uid).Select(ur => ur.RoleId).ToListAsync();
+                if (!allowedRoles.Any(id => userRoleIds.Contains(id)))
+                    return new AccessDenial(403, "您没有权限访问该内容");
+            }
+        }
+
+        if (!string.IsNullOrEmpty(publish.AccessPassword) && publish.AccessPassword != password)
+            return new AccessDenial(401, "访问密码错误", NeedPassword: true);
+        return null;
+    }
+
+    /// <summary>查看接口：按 HTTP 状态码返回，门户页面据此提示登录 / 输入访问密码</summary>
+    private IActionResult ToActionResult(AccessDenial denial) => denial.Code switch
+    {
+        401 => Unauthorized(new { code = 401, message = denial.Message, needPassword = denial.NeedPassword }),
+        403 => StatusCode(403, new { code = 403, message = denial.Message }),
+        _ => BadRequest(new { code = denial.Code, message = denial.Message }),
+    };
 
     private async Task<object?> GetReportContent(long reportId)
     {
@@ -227,6 +250,14 @@ public class PortalController : ControllerBase
         if (publish.ExpireAt.HasValue && publish.ExpireAt < DateTime.UtcNow)
             return BadRequest(new { code = 400, message = "该链接已过期" });
 
+        // 与查看接口同一套范围校验（此前取数接口只认 token，私有/角色范围和访问密码都能被绕过）
+        var denied = await CheckAccessAsync(publish, dto.Password);
+        if (denied != null)
+        {
+            // 取数接口返回 200 + 业务码，由门户页面自行提示（返回 401 会被前端当成"登录过期"而跳到登录页）
+            return Ok(new { code = -1, message = denied.Message, needPassword = denied.NeedPassword, data = (object?)null });
+        }
+
         // 校验该图表确实属于此发布对象
         var belongs = publish.ObjectType switch
         {
@@ -251,10 +282,26 @@ public class PortalController : ControllerBase
             var allowedFields = BuildChartAllowedFields(chart.Dataset.Fields);
             var external = dto.Filters?
                 .Select(f => new ChartFilterSpec { Field = f.Field, Operator = f.Operator, Value = f.Value })
-                .ToList();
+                .ToList() ?? new List<ChartFilterSpec>();
+
+            // 行级数据权限：需要登录的发布（私有/角色范围）按当前账号的数据范围过滤；公开分享不做行过滤，匿名访问不限制
+            var portalUserId = CurrentUser.Id(HttpContext);
+            var rowFiltered = (publish.AccessScope ?? "private") != "public";
+            RowPermissionDecision? rowDecision = null;
+            if (rowFiltered)
+            {
+                rowDecision = await ChartRowPermission.ApplyAsync(_dataPermission, chart.Dataset, portalUserId,
+                    external, HttpContext.RequestAborted);
+                if (rowDecision.Denied)
+                    return Ok(new { code = -1, message = rowDecision.Reason, data = (object?)null });
+            }
 
             var plan = ChartQueryEngine.BuildPlan(spec, chart.Dataset.SqlText, chart.Dataset.Datasource.Type,
-                external, allowedFields, userId: null, chartId: chartId, datasourceId: chart.Dataset.Datasource.Id);
+                external, allowedFields, userId: portalUserId, chartId: chartId, datasourceId: chart.Dataset.Datasource.Id);
+
+            // 与图表查询同一道兜底：行级约束必须真的进了这次的查询计划
+            if (rowDecision != null && !ChartRowPermission.IsEnforced(plan, rowDecision))
+                return Ok(new { code = -1, message = "行级数据权限未能生效，已拒绝查询。请联系管理员检查数据集的机构/科室字段设置。", data = (object?)null });
 
             var gw = await _sqlGateway.ExecuteAsync(new BusinessQueryRequest
             {
@@ -266,7 +313,7 @@ public class PortalController : ControllerBase
                 DatasourceId = chart.Dataset.Datasource.Id,
                 ChartId = chartId,
                 Purpose = "PortalQuery",
-                UserId = null
+                UserId = portalUserId
             });
 
             var rows = gw.Rows;
@@ -282,7 +329,7 @@ public class PortalController : ControllerBase
                     DatasourceId = chart.Dataset.Datasource.Id,
                     ChartId = chartId,
                     Purpose = "PortalQueryOther",
-                    UserId = null
+                    UserId = portalUserId
                 });
                 var otherRow = other.Rows.FirstOrDefault();
                 if (otherRow != null) rows.Add(otherRow);
@@ -366,4 +413,7 @@ public class PortalQueryDto
 
     /// <summary>筛选条件（参数化执行）</summary>
     public List<FilterCondition>? Filters { get; set; }
+
+    /// <summary>访问密码（发布内容设了密码时必须带上）</summary>
+    public string? Password { get; set; }
 }

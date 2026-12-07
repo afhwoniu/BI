@@ -191,9 +191,31 @@ export interface SaveAsChartRequest {
   chartConfig?: string
 }
 
-/** 保存AI分析结果为图表（自动创建数据集+图表） */
+/** 保存AI分析结果为图表（自动创建数据集+图表；需要图表设计权限） */
 export function saveAsChart(data: SaveAsChartRequest) {
   return request.post<number>('/ai/save-as-chart', data)
+}
+
+/** 智能分析页可选的数据源（不含连接串） */
+export interface AiOptionDatasource {
+  id: number
+  name: string
+  type: string
+}
+
+/** 智能分析页的初始化数据 */
+export interface AiOptions {
+  datasources: AiOptionDatasource[]
+  /** 系统配置的默认数据源；为空时取第一个 */
+  defaultDatasourceId: number | null
+}
+
+/**
+ * 智能分析页初始化数据：可选数据源 + 默认数据源。只需 AI 使用权限。
+ * （数据源列表、系统配置接口要求更高的权限，查看者角色用不了那两个接口。）
+ */
+export function getAiOptions() {
+  return request.get<AiOptions>('/ai/options')
 }
 
 /** 获取数据源的表列表 */
