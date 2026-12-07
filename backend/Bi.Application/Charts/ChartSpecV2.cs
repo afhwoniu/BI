@@ -37,6 +37,54 @@ public class ChartSpecV2
 
     /// <summary>样式</summary>
     public ChartSpecStyle Style { get; set; } = new();
+
+    /// <summary>点击行为（阶段6 下钻与明细）；空 = 沿用面板联动</summary>
+    public ChartSpecClick? Click { get; set; }
+}
+
+/// <summary>
+/// 点击行为配置。一次点击 = 产生一组参数值：
+///  - linkage：面板内其他图表按角色筛选（默认行为）
+///  - drill：本图表沿路径下钻（月 → 日，机构 → 科室 → 医生），前端带面包屑
+///  - navigate：跳转面板/报表/URL，按映射带参数
+///  - detail：查看明细（明细数据集 + 字段对应），统一明细接口执行
+/// </summary>
+public class ChartSpecClick
+{
+    /// <summary>linkage / drill / navigate / detail；空视为 linkage</summary>
+    public string? Action { get; set; }
+
+    /// <summary>下钻路径（维度字段序列，含日期粒度）；drill 时必填，首级应与行维度一致</summary>
+    public List<ChartSpecDimension> DrillPath { get; set; } = new();
+
+    /// <summary>查看明细的配置</summary>
+    public ChartSpecDetail? Detail { get; set; }
+
+    /// <summary>跳转配置</summary>
+    public ChartSpecNavigate? Navigate { get; set; }
+}
+
+/// <summary>明细配置：明细数据集与字段对应</summary>
+public class ChartSpecDetail
+{
+    /// <summary>明细数据集（一条 = 一行明细）</summary>
+    public long DatasetId { get; set; }
+
+    /// <summary>图表字段 → 明细数据集字段；空 = 同名字段自动对应</summary>
+    public Dictionary<string, string> Mappings { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+}
+
+/// <summary>跳转配置</summary>
+public class ChartSpecNavigate
+{
+    /// <summary>panel / report / url</summary>
+    public string Type { get; set; } = "panel";
+
+    /// <summary>面板/报表 id，或完整 URL（url 类型）</summary>
+    public string Target { get; set; } = string.Empty;
+
+    /// <summary>点击的维度字段 → 目标页面的筛选角色ID：把类目值带成目标页 f.&lt;roleId&gt;=值</summary>
+    public Dictionary<string, string> ParamMap { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
 /// <summary>维度定义</summary>

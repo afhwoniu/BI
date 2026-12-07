@@ -49,7 +49,8 @@ const spec = ref<any>({
   sort: { field: '', dir: 'desc' },
   topN: { enabled: false, count: 10, showOther: true },
   compare: null,
-  style: { showLegend: true, showLabel: false, stack: false, colors: [], xAxisRotate: 0, yAxisName: '', gaugeMax: null }
+  style: { showLegend: true, showLabel: false, stack: false, colors: [], xAxisRotate: 0, yAxisName: '', gaugeMax: null },
+  click: null
 })
 
 const chartTypes: { value: ChartTypeV2 | string; label: string; slots: string }[] = [
@@ -86,6 +87,98 @@ const grainOptions = [
   { label: '周', value: 'week' },
   { label: '日', value: 'day' }
 ]
+
+// ---------- 点击行为（阶段6） ----------
+const clickAction = computed({
+  get: () => spec.value.click?.action || '',
+  set: (val: string) => {
+    if (!val) { spec.value.click = null; markDirty(); schedulePreview(); return }
+    const click: any = { action: val }
+    if (val === 'drill') {
+      // 默认路径：当前行维度 + 现有字段里的第一个日期字段（按月）
+      const dim = spec.value.dimensions?.[0]
+      const dateField = fields.value.find(f => f.role === 'date')?.fieldName
+      click.drillPath = []
+      if (dim?.field) click.drillPath.push({ field: dim.field, alias: dim.alias, granularity: dim.granularity })
+      if (dateField && dateField !== dim?.field) click.drillPath.push({ field: dateField, granularity: 'month' })
+    }
+    if (val === 'detail') click.detail = { datasetId: detailDatasetId.value || 0, mappings: {} }
+    if (val === 'navigate') click.navigate = { type: navigateType.value, target: navigateTarget.value, paramMap: parseNavigateParamMap() }
+    spec.value.click = click
+    markDirty()
+    schedulePreview()
+  }
+})
+
+const detailDatasetId = computed({
+  get: () => spec.value.click?.detail?.datasetId || undefined,
+  set: (val: number | undefined) => {
+    if (!spec.value.click) return
+    spec.value.click.detail = { datasetId: val || 0, mappings: spec.value.click.detail?.mappings || {} }
+  }
+})
+
+const navigateType = computed({
+  get: () => spec.value.click?.navigate?.type || 'panel',
+  set: (val: string) => {
+    if (spec.value.click?.navigate) spec.value.click.navigate.type = val
+  }
+})
+
+const navigateTarget = computed({
+  get: () => spec.value.click?.navigate?.target || '',
+  set: (val: string) => {
+    if (spec.value.click?.navigate) spec.value.click.navigate.target = val
+  }
+})
+
+const navigateParamMap = computed({
+  get: () => {
+    const map = spec.value.click?.navigate?.paramMap || {}
+    return Object.entries(map).map(([k, v]) => `${k}: ${v}`).join(', ')
+  },
+  set: (val: string) => {
+    if (spec.value.click?.navigate) spec.value.click.navigate.paramMap = parseNavigateParamMapText(val)
+  }
+})
+
+function parseNavigateParamMap(): Record<string, string> {
+  const map = spec.value.click?.navigate?.paramMap || {}
+  return Object.keys(map).length ? map : parseNavigateParamMapText(navigateParamMap.value)
+}
+
+function parseNavigateParamMapText(text: string): Record<string, string> {
+  const result: Record<string, string> = {}
+  for (const part of (text || '').split(/[,\n]/)) {
+    const idx = part.indexOf(':')
+    if (idx > 0) {
+      const k = part.slice(0, idx).trim()
+      const v = part.slice(idx + 1).trim()
+      if (k && v) result[k] = v
+    }
+  }
+  return result
+}
+
+function isDateParamField(fieldName: string): boolean {
+  return fields.value.some(f => f.fieldName === fieldName && f.role === 'date')
+}
+
+function addDrillStep() {
+  if (!spec.value.click) return
+  spec.value.click.drillPath = spec.value.click.drillPath || []
+  const used = new Set(spec.value.click.drillPath.map((x: any) => x.field))
+  const next = fields.value.find(f => !used.has(f.fieldName))
+  spec.value.click.drillPath.push({ field: next?.fieldName || '', granularity: next?.role === 'date' ? 'month' : undefined })
+  markDirty()
+}
+
+function removeDrillStep(i: number) {
+  if (!spec.value.click) return
+  spec.value.click.drillPath.splice(i, 1)
+  markDirty()
+  schedulePreview()
+}
 
 // ---------- 字段 ----------
 // 角色只是"初始建议"：自动识别可能不准，任意字段都能拖进任意槽位，角色可在字段行上直接改。
@@ -252,6 +345,7 @@ function normalizeSpec(s: any) {
   s.filters = s.filters || []
   s.sort = { field: '', dir: 'desc', ...(s.sort || {}) }
   s.topN = { enabled: false, count: 10, showOther: true, ...(s.topN || {}) }
+  if (s.click && !s.click.action) s.click = null
   s.style = { showLegend: true, showLabel: false, stack: false, colors: [], xAxisRotate: 0, yAxisName: '', gaugeMax: null, ...(s.style || {}) }
   return s
 }
@@ -1059,6 +1153,70 @@ const enableCompare = computed({
                 <div v-else class="hint">启用后，KPI 卡显示本期值与环比/同比箭头，趋势图叠加同比/环比虚线。</div>
               </el-tab-pane>
 
+              <el-tab-pane label="点击行为" name="click">
+                <el-form-item label="点击类目时">
+                  <el-select v-model="clickAction" style="width:100%">
+                    <el-option label="跟随面板（联动其他图表）" value="" />
+                    <el-option label="联动其他图表" value="linkage" />
+                    <el-option label="下钻（本图表换维度）" value="drill" />
+                    <el-option label="跳转到面板/报表/链接" value="navigate" />
+                    <el-option label="查看明细行" value="detail" />
+                  </el-select>
+                </el-form-item>
+
+                <template v-if="clickAction === 'drill'">
+                  <el-form-item label="下钻路径（从第一级开始）">
+                    <div v-for="(step, i) in spec.click.drillPath" :key="i" class="drill-step">
+                      <el-select v-model="step.field" size="small" filterable placeholder="字段" style="width:100%"
+                                 @change="() => { markDirty(); schedulePreview() }">
+                        <el-option v-for="f in fields" :key="f.id" :label="fieldLabel(f)" :value="f.fieldName" />
+                      </el-select>
+                      <el-select v-if="isDateParamField(step.field)" v-model="step.granularity" size="small" style="width:100%;margin-top:4px"
+                                 @change="() => { markDirty(); schedulePreview() }">
+                        <el-option v-for="g in grainOptions" :key="g.value" :label="g.label" :value="g.value" />
+                      </el-select>
+                      <el-icon class="rm" @click="removeDrillStep(Number(i))"><Delete /></el-icon>
+                    </div>
+                    <el-button type="primary" link size="small" :icon="Plus" @click="addDrillStep">添加层级</el-button>
+                    <div class="hint">路径第一级应与当前行维度一致；点击类目换到下一级，上层值成为筛选，面板里带面包屑返回。</div>
+                  </el-form-item>
+                </template>
+
+                <template v-if="clickAction === 'detail'">
+                  <el-form-item label="明细数据集（一行 = 一条明细）">
+                    <el-select v-model="detailDatasetId" style="width:100%" filterable placeholder="选择数据集"
+                               @change="() => markDirty()">
+                      <el-option v-for="d in datasetList" :key="d.id" :label="d.name" :value="d.id" />
+                    </el-select>
+                  </el-form-item>
+                  <div class="hint">
+                    图表字段与明细数据集字段按同名的自动对应；对不上的可在定义 JSON 里写 click.detail.mappings。
+                    查看明细自动带上当前全部参数（含时间范围），并按查看者的数据权限过滤。
+                  </div>
+                </template>
+
+                <template v-if="clickAction === 'navigate'">
+                  <el-form-item label="跳转类型">
+                    <el-select v-model="navigateType" style="width:100%" @change="() => markDirty()">
+                      <el-option label="分析面板" value="panel" />
+                      <el-option label="报表" value="report" />
+                      <el-option label="链接 URL" value="url" />
+                    </el-select>
+                  </el-form-item>
+                  <el-form-item :label="navigateType === 'url' ? '链接地址' : '目标ID'">
+                    <el-input v-model="navigateTarget" :placeholder="navigateType === 'url' ? 'https://…' : '面板/报表的数字ID'" @input="markDirty" />
+                  </el-form-item>
+                  <el-form-item label="参数映射（维度字段 → 目标页筛选角色ID）">
+                    <el-input v-model="navigateParamMap" placeholder='如 hospital_name: fr_org，多行或逗号分隔' @input="markDirty" />
+                  </el-form-item>
+                  <div class="hint">点击类目后新窗口打开目标页，并把类目值带成目标页的 URL 参数 f.角色ID=值。</div>
+                </template>
+
+                <div v-if="!clickAction || clickAction === 'linkage'" class="hint">
+                  默认联动：面板里点击类目，其他图表按数据集的角色映射（机构/科室/时间/医生）自动联动，跨数据集也能联动。
+                </div>
+              </el-tab-pane>
+
               <el-tab-pane label="数据" name="data">
                 <div v-if="result" style="max-height:420px;overflow:auto">
                   <el-table :data="result.rawData" size="small" max-height="380">
@@ -1257,5 +1415,8 @@ const enableCompare = computed({
 .empty { display: flex; align-items: center; justify-content: center; height: 360px; color: #909399; }
 .filter-item { background: #f5f7fa; padding: 8px; border-radius: 6px; margin-bottom: 8px; }
 .filter-row { display: flex; align-items: center; gap: 4px; }
+.drill-step { position: relative; padding-right: 22px; margin-bottom: 8px; }
+.drill-step .rm { position: absolute; right: 0; top: 6px; cursor: pointer; color: #909399; }
+.drill-step .rm:hover { color: #f56c6c; }
 .spec-json { max-height: 380px; overflow: auto; background: #1e1e1e; color: #d4d4d4; padding: 12px; border-radius: 6px; font-size: 12px; }
 </style>

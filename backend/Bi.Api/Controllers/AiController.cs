@@ -1788,6 +1788,32 @@ public class AiController : ControllerBase
                 _logger.LogWarning(ex, "探测字段失败，跳过字段自动生成: {Sql}", request.Sql);
                 spec = new ChartSpecV2 { Title = request.Title };
             }
+            // ★ 阶段6 查看明细：带了明细 SQL 就保存为"AI明细数据集"（同一数据源，行级权限在查询时按每个账号追加），
+            //   并在图表定义里登记——面板/图表页点类目即可走通用明细接口看明细行
+            if (!string.IsNullOrWhiteSpace(request.DetailSql) && SqlSafetyValidator.Validate(request.DetailSql).IsSafe)
+            {
+                try
+                {
+                    var detailDataset = new Domain.Entities.Dataset
+                    {
+                        Name = $"AI明细-{request.Title}",
+                        DatasourceId = request.DatasourceId,
+                        SqlText = request.DetailSql.Trim(),
+                        Remark = $"AI明细数据集·来源图表「{request.Title}」"
+                    };
+                    _db.Datasets.Add(detailDataset);
+                    await _db.SaveChangesAsync();
+                    spec.Click = new ChartSpecClick
+                    {
+                        Action = "detail",
+                        Detail = new ChartSpecDetail { DatasetId = detailDataset.Id }
+                    };
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "保存AI明细数据集失败，图表不登记明细: {Title}", request.Title);
+                }
+            }
             var configJson = ChartSpecV2Parser.Serialize(spec);
 
             // 创建图表

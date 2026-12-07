@@ -217,7 +217,8 @@ public class ChartController : ControllerBase
 
         try
         {
-            var spec = ChartSpecV2Parser.Parse(chart.ConfigJson);
+            // 阶段6 下钻：前端把行维度换成下钻路径的下一级并覆盖查询定义；字段白名单与行级权限照常生效
+            var spec = ChartSpecV2Parser.Parse(string.IsNullOrWhiteSpace(dto?.SpecJson) ? chart.ConfigJson : dto.SpecJson);
             var ds = chart.Dataset;
             var datasource = ds.Datasource;
             var allowedFields = BuildAllowedFields(ds.Fields);
@@ -246,8 +247,10 @@ public class ChartController : ControllerBase
             if (!ChartRowPermission.IsEnforced(plan, rowDecision))
                 return Ok(ApiResponse<ChartQueryResult>.Fail("行级数据权限未能生效，已拒绝查询。请联系管理员检查数据集的机构/科室字段设置。"));
 
-            // 缓存键 = 外部筛选 + 行级约束：不同数据范围的账号不能共用同一份结果
-            var filterJson = external.Count > 0 ? JsonSerializer.Serialize(external) : null;
+            // 缓存键 = 外部筛选 + 行级约束 + 定义覆盖（下钻换维度时筛选可能不变，不能共用普通查询的缓存）
+            var filterJson = external.Count > 0 || !string.IsNullOrWhiteSpace(dto?.SpecJson)
+                ? JsonSerializer.Serialize(new { f = external, s = dto?.SpecJson })
+                : null;
 
             // 主查询（带缓存：缓存合并"其他"行后的最终行集，命中后直接整形）
             List<Dictionary<string, object?>> rows;
@@ -327,6 +330,7 @@ public class ChartController : ControllerBase
             var result2 = ChartQueryEngine.Reshape(spec, datasource.Type, rows, null, yoyRows, momRows);
             var resp = new ChartQueryResult
             {
+                ParamMap = Bi.Application.Charts.ChartParamRoleMap.Build(ds),
                 Categories = result2.Categories,
                 Series = result2.Series.Select(s => new SeriesData { Name = s.Name, Data = s.Data }).ToList(),
                 RawData = result2.RawData,
@@ -454,6 +458,7 @@ public class ChartController : ControllerBase
             var result2 = ChartQueryEngine.Reshape(spec, dataset.Datasource.Type, rows, null, yoyRows, momRows);
             var resp = new ChartQueryResult
             {
+                ParamMap = Bi.Application.Charts.ChartParamRoleMap.Build(dataset),
                 Categories = result2.Categories,
                 Series = result2.Series.Select(s => new SeriesData { Name = s.Name, Data = s.Data }).ToList(),
                 RawData = result2.RawData,
@@ -476,6 +481,123 @@ public class ChartController : ControllerBase
             return Ok(ApiResponse<ChartQueryResult>.Fail($"预览失败: {ex.Message}"));
         }
     }
+
+    /// <summary>
+    /// 查看明细（阶段6）：图表声明了明细数据集（spec.click.detail）后，按当前全部参数与筛选返回分页明细。
+    /// 参数按明细数据集的字段映射解析（时间/机构/科室自动带上）；筛选必须是明细数据集的输出列；
+    /// 行级权限按明细数据集的声明执行（受限账号访问未声明的明细数据集会被拒绝）；分页限行，网关记审计。
+    /// </summary>
+    [HttpPost("{id}/detail")]
+    public async Task<ActionResult<ApiResponse<ChartDetailResult>>> Detail(long id, [FromBody] ChartDetailRequest? dto)
+    {
+        var chart = await _db.Charts
+            .Include(c => c.Dataset).ThenInclude(d => d!.Datasource)
+            .FirstOrDefaultAsync(c => c.Id == id);
+        if (chart?.Dataset?.Datasource == null)
+            return Ok(ApiResponse<ChartDetailResult>.Fail("图表或关联数据无效"));
+
+        var spec = ChartSpecV2Parser.Parse(chart.ConfigJson);
+        var detailConfig = spec.Click?.Detail;
+        if (!string.Equals(spec.Click?.Action, "detail", StringComparison.OrdinalIgnoreCase) || detailConfig == null || detailConfig.DatasetId <= 0)
+            return Ok(ApiResponse<ChartDetailResult>.Fail("该图表没有配置查看明细"));
+
+        var target = await _db.Datasets
+            .Include(d => d.Datasource)
+            .Include(d => d.Fields)
+            .FirstOrDefaultAsync(d => d.Id == detailConfig.DatasetId);
+        if (target?.Datasource == null)
+            return Ok(ApiResponse<ChartDetailResult>.Fail("明细数据集不存在"));
+
+        var userId = CurrentUser.Id(HttpContext);
+        var page = Math.Max(dto?.Page ?? 1, 1);
+        var pageSize = Math.Clamp(dto?.PageSize ?? 20, 1, 200);
+        try
+        {
+            var userFilters = await _dataPermission.GetUserFiltersAsync(userId, HttpContext.RequestAborted);
+            var parameters = new List<BusinessSqlParam>();
+            var innerSql = target.SqlText.Trim().TrimEnd(';');
+
+            // ★ 行级数据权限：与数据集预览同一套语义（受限账号访问未声明机构/科室列的明细数据集会被拒绝）
+            if (userFilters.Count > 0)
+                innerSql = RowPermissionResolver.WrapDatasetSql(innerSql, target.PermissionFields, userFilters, target.Datasource.Type, parameters);
+
+            // WHERE = 参数筛选（按明细数据集的字段映射解析）+ 用户筛选（前端按"图表字段 → 明细字段"映射换算）
+            var paramOutcome = await _chartParamResolver.ResolveAsync(
+                dto?.Params?.Select(p => p.ToInput()).ToList(), target, userFilters, userId, HttpContext.RequestAborted);
+            if (paramOutcome.Error != null)
+                return Ok(ApiResponse<ChartDetailResult>.Fail(paramOutcome.Error));
+            if (paramOutcome.HasPending)
+                return Ok(ApiResponse<ChartDetailResult>.Success(new ChartDetailResult { PendingParams = paramOutcome.Pending }));
+
+            var allowedFields = BuildAllowedFields(target.Fields);
+            var whereParts = new List<string>();
+            var paramIndex = 0;
+            var allFilters = new List<ChartFilterSpec>();
+            allFilters.AddRange(paramOutcome.Filters);
+            foreach (var f in dto?.Filters ?? new List<FilterCondition>())
+                allFilters.Add(new ChartFilterSpec { Field = f.Field, Operator = f.Operator, Value = f.Value });
+            foreach (var f in allFilters)
+            {
+                if (ChartSqlBuilder.TryBuildCondition(f, allowedFields, parameters, ref paramIndex, out var cond, out var skip))
+                    whereParts.Add(cond!);
+                else
+                    return Ok(ApiResponse<ChartDetailResult>.Fail(skip ?? $"筛选字段 \"{f.Field}\" 不在明细数据集的输出列中，请检查明细字段映射"));
+            }
+
+            var baseSql = $"SELECT * FROM ({innerSql}) AS t" + (whereParts.Count > 0 ? $" WHERE {string.Join(" AND ", whereParts)}" : string.Empty);
+            var offset = (page - 1) * pageSize;
+            var dialect = BusinessDbConnectionFactory.NormalizeType(target.Datasource.Type);
+            var pageSql = dialect == "sqlserver"
+                ? $"{baseSql} ORDER BY (SELECT NULL) OFFSET {offset} ROWS FETCH NEXT {pageSize} ROWS ONLY"
+                : $"{baseSql} LIMIT {pageSize} OFFSET {offset}";
+            var countSql = $"SELECT COUNT(*) FROM ({baseSql}) AS c";
+
+            var data = await _sqlGateway.ExecuteAsync(new BusinessQueryRequest
+            {
+                Sql = pageSql,
+                Parameters = parameters,
+                MaxRows = pageSize,
+                DatasourceType = target.Datasource.Type,
+                ConnString = target.Datasource.ConnString,
+                DatasourceId = target.Id,
+                ChartId = id,
+                Purpose = "ChartDetail",
+                UserId = userId
+            }, HttpContext.RequestAborted);
+            var totalValue = await _sqlGateway.ExecuteScalarAsync(new BusinessQueryRequest
+            {
+                Sql = countSql,
+                Parameters = parameters,
+                DatasourceType = target.Datasource.Type,
+                ConnString = target.Datasource.ConnString,
+                DatasourceId = target.Id,
+                ChartId = id,
+                Purpose = "ChartDetailCount",
+                UserId = userId
+            }, HttpContext.RequestAborted);
+
+            return Ok(ApiResponse<ChartDetailResult>.Success(new ChartDetailResult
+            {
+                Columns = data.Columns,
+                ColumnTypes = data.ColumnTypes,
+                Rows = data.Rows,
+                Total = ToLong(totalValue),
+                Page = page,
+                PageSize = pageSize
+            }));
+        }
+        catch (BusinessSqlRejectException ex)
+        {
+            return Ok(ApiResponse<ChartDetailResult>.Fail(ex.Message));
+        }
+        catch (Exception ex)
+        {
+            return Ok(ApiResponse<ChartDetailResult>.Fail($"明细查询失败: {ex.Message}"));
+        }
+    }
+
+    private static long ToLong(object? value)
+        => value == null || value == DBNull.Value ? 0 : (long.TryParse(value.ToString(), out var n) ? n : 0);
 
     // ---------- 私有 ----------
 

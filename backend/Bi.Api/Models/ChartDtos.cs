@@ -72,6 +72,9 @@ public class ChartQueryDto
     /// <summary>参数（阶段5 参数统一）：服务端按数据集的字段映射解析成筛选，机构/科室传组织节点ID并核对数据范围</summary>
     public List<ChartParamDto>? Params { get; set; }
 
+    /// <summary>查询定义覆盖（阶段6 下钻用：前端把行维度换成下钻路径的下一级）；空 = 用已保存的定义。字段白名单与行级权限照常生效</summary>
+    public string? SpecJson { get; set; }
+
     /// <summary>
     /// 是否跳过缓存（强制刷新）
     /// </summary>
@@ -153,6 +156,36 @@ public class ChartQueryResult
     public List<string>? Skipped { get; set; }
 
     /// <summary>必填参数没有取到值（含默认值）：不执行查询，前端据此显示"请选择"</summary>
+    public List<string>? PendingParams { get; set; }
+
+    /// <summary>数据集的"角色 → 字段"映射（阶段6：点击联动据此把维度字段翻译成语义角色，跨数据集联动）</summary>
+    public Dictionary<string, string>? ParamMap { get; set; }
+}
+
+/// <summary>图表明细请求（阶段6：查看明细，通用通道）</summary>
+public class ChartDetailRequest
+{
+    /// <summary>参数（角色语义，服务端按明细数据集的字段映射解析；自动带上当前全部参数，尤其时间范围）</summary>
+    public List<ChartParamDto>? Params { get; set; }
+
+    /// <summary>筛选（前端按"图表字段 → 明细字段"映射换算后的字段筛选）</summary>
+    public List<FilterCondition>? Filters { get; set; }
+
+    public int Page { get; set; } = 1;
+    public int PageSize { get; set; } = 20;
+}
+
+/// <summary>图表明细结果</summary>
+public class ChartDetailResult
+{
+    public List<string> Columns { get; set; } = new();
+    public List<string> ColumnTypes { get; set; } = new();
+    public List<Dictionary<string, object?>> Rows { get; set; } = new();
+    public long Total { get; set; }
+    public int Page { get; set; }
+    public int PageSize { get; set; }
+
+    /// <summary>必填参数缺失：服务端未执行查询</summary>
     public List<string>? PendingParams { get; set; }
 }
 

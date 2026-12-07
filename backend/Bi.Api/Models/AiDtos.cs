@@ -452,6 +452,9 @@ public class SaveAsChartRequest
     /// 图表配置JSON
     /// </summary>
     public string? ChartConfig { get; set; }
+
+    /// <summary>明细 SQL（阶段6）：非空时保存为"AI明细数据集"，并在图表定义里登记查看明细（点击类目看明细行）</summary>
+    public string? DetailSql { get; set; }
 }
 
 /// <summary>智能分析页可选的数据源（只有 id/名称/类型，不含连接串）</summary>

@@ -12,6 +12,7 @@ export {}
 declare module 'vue' {
   export interface GlobalComponents {
     AiConfigPanel: typeof import('./components/config/AiConfigPanel.vue')['default']
+    ChartDetailDialog: typeof import('./components/chart/ChartDetailDialog.vue')['default']
     ChartRenderer: typeof import('./components/chart/ChartRenderer.vue')['default']
     DevNotesDialog: typeof import('./components/DevNotesDialog.vue')['default']
     ElAlert: typeof import('element-plus/es')['ElAlert']

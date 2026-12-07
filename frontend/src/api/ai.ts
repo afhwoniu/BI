@@ -189,6 +189,8 @@ export interface SaveAsChartRequest {
   datasourceId: number
   chartType?: string
   chartConfig?: string
+  /** 明细 SQL（阶段6）：保存为"AI明细数据集"并在图表里登记查看明细 */
+  detailSql?: string
 }
 
 /** 保存AI分析结果为图表（自动创建数据集+图表；需要图表设计权限） */

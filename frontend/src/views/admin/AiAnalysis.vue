@@ -2770,7 +2770,8 @@ const saveChartToManage = async (chartIndex: number, chart: QueryItem) => {
       question: question.value,
       sql: chart.sql,
       datasourceId: selectedDatasourceId.value,
-      chartType: chart.type === 'kpi' ? 'kpi' : (chart.type || 'bar')
+      chartType: chart.type === 'kpi' ? 'kpi' : (chart.type || 'bar'),
+      detailSql: currentResult.value?.detailSql || undefined
     })
     if (res.code === 0) {
       ElMessage.success(`"${chart.title}"已保存到图表管理`)

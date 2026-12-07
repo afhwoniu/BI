@@ -155,3 +155,39 @@ export function describeActiveParams(roles: FilterRole[], values: Record<string,
   }
   return result
 }
+
+// ---------- 阶段6 下钻 ----------
+
+function pad(n: number): string { return String(n).padStart(2, '0') }
+
+/**
+ * 粒度类目值 → 当期日期范围（下钻时上层类目值作为时间筛选）。
+ * year "2025"；quarter "2025-Q1"；month "2025-02"；day "2025-02-03"。week 类目不做展开（各数据库周口径不一）。
+ */
+export function expandGranularityValue(granularity: string | undefined, value: string): [string, string] | null {
+  const v = String(value ?? '').trim()
+  const g = (granularity || '').toLowerCase()
+  const ymd = (y: number, m: number, d: number) => `${y}-${pad(m)}-${pad(d)}`
+  try {
+    if (g === 'year' && /^\d{4}$/.test(v)) {
+      return [`${v}-01-01`, `${v}-12-31`]
+    }
+    if (g === 'quarter') {
+      const m = /^(\d{4})-Q([1-4])$/i.exec(v)
+      if (!m) return null
+      const startMonth = (Number(m[2]) - 1) * 3 + 1
+      const endMonth = startMonth + 2
+      const endDay = new Date(Number(m[1]), endMonth, 0).getDate()
+      return [ymd(Number(m[1]), startMonth, 1), ymd(Number(m[1]), endMonth, endDay)]
+    }
+    if (g === 'month' && /^\d{4}-\d{2}$/.test(v)) {
+      const [y, mo] = v.split('-').map(Number)
+      const endDay = new Date(y, mo, 0).getDate()
+      return [ymd(y, mo, 1), ymd(y, mo, endDay)]
+    }
+    if (g === 'day' && /^\d{4}-\d{2}-\d{2}$/.test(v)) {
+      return [v, v]
+    }
+  } catch { /* 落到 null */ }
+  return null
+}

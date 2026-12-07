@@ -61,6 +61,8 @@ export interface ChartParam {
 export interface ChartQueryDto {
   filters?: FilterCondition[]
   params?: ChartParam[]
+  /** 查询定义覆盖（阶段6 下钻：把行维度换成下钻路径的下一级）；字段白名单与行级权限照常生效 */
+  specJson?: string
   skipCache?: boolean
 }
 
@@ -88,6 +90,19 @@ export interface ChartQueryResult {
   specJson?: string         // 图表定义 v2（渲染器读取样式/格式）
   skipped?: string[] | null // 构建时被跳过的配置项
   /** 必填参数没有取到值：服务端没有执行查询，前端显示"请选择" */
+  pendingParams?: string[] | null
+  /** 数据集的"角色 → 字段"映射（阶段6 点击联动把维度字段翻译成语义角色，跨数据集联动） */
+  paramMap?: Record<string, string> | null
+}
+
+/** 图表明细（阶段6 查看明细） */
+export interface ChartDetailResult {
+  columns: string[]
+  columnTypes: string[]
+  rows: Record<string, any>[]
+  total: number
+  page: number
+  pageSize: number
   pendingParams?: string[] | null
 }
 
@@ -137,6 +152,11 @@ export function queryChart(id: number, dto?: ChartQueryDto) {
 // 草稿预览（不落库，新设计器自动预览）
 export function previewChart(dto: ChartPreviewDto) {
   return request.post<ChartQueryResult>('/chart/preview', dto)
+}
+
+// 查看明细（阶段6：图表声明明细数据集后，按当前全部参数与筛选返回分页明细）
+export function getChartDetailRows(id: number, dto: { params?: ChartParam[]; filters?: FilterCondition[]; page?: number; pageSize?: number }) {
+  return request.post<ChartDetailResult>(`/chart/${id}/detail`, dto)
 }
 
 // 图表被引用位置

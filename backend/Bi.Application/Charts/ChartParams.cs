@@ -234,28 +234,30 @@ public static class ChartParamCore
                 case "org":
                 case "dept":
                 {
-                    // 节点 id → 本节点及下级 → 业务取值并集
+                    // 取值两种形态：数字 = 组织节点ID（展开本节点及下级再翻译），非数字 = 直接是业务取值（点击联动传类目值）
                     var nodeIds = new List<long>();
+                    var directValues = new List<string>();
                     foreach (var v in values)
                     {
-                        if (!long.TryParse(v, out var id) || id <= 0)
-                        {
-                            outcome.Error = $"{label}：请选择组织节点（收到了 \"{v}\"，不是节点ID）";
-                            return outcome;
-                        }
-                        nodeIds.Add(id);
+                        if (long.TryParse(v, out var id) && id > 0) nodeIds.Add(id);
+                        else directValues.Add(v);
                     }
 
-                    var (translated, missing, noValues) = TranslateOrgValues(nodeIds, orgs);
-                    if (missing.Count > 0)
+                    List<string> translated = directValues;
+                    if (nodeIds.Count > 0)
                     {
-                        outcome.Error = $"{label}：组织节点不存在或已被删除";
-                        return outcome;
-                    }
-                    if (translated.Count == 0)
-                    {
-                        outcome.Error = $"{label}：所选组织（含下级）没有配置业务取值，无法过滤数据。请在\"组织机构\"里为相应节点填写业务取值";
-                        return outcome;
+                        var (fromNodes, missing, _) = TranslateOrgValues(nodeIds, orgs);
+                        if (missing.Count > 0)
+                        {
+                            outcome.Error = $"{label}：组织节点不存在或已被删除";
+                            return outcome;
+                        }
+                        if (fromNodes.Count == 0 && directValues.Count == 0)
+                        {
+                            outcome.Error = $"{label}：所选组织（含下级）没有配置业务取值，无法过滤数据。请在\"组织机构\"里为相应节点填写业务取值";
+                            return outcome;
+                        }
+                        translated = fromNodes.Concat(directValues).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
                     }
 
                     // 数据范围核对：越出即拒绝
@@ -506,6 +508,30 @@ public static class ChartParamCore
         var dataType = datasetFields?
             .FirstOrDefault(f => string.Equals(f.FieldName?.Trim(), field, StringComparison.OrdinalIgnoreCase))?.DataType;
         return DataPermissionService.IsIntegerType(dataType) && DataPermissionService.IsAllInteger(values);
+    }
+}
+
+/// <summary>
+/// 数据集的"角色 → 字段"映射（机构/科室取权限列兜底、时间取第一个日期角色字段、其余取参数字段映射）。
+/// 图表查询结果带给前端：点击联动时据此把维度字段翻译成语义角色（跨数据集联动）。
+/// </summary>
+public static class ChartParamRoleMap
+{
+    public static Dictionary<string, string> Build(Dataset dataset)
+    {
+        var map = DatasetParamMap.Parse(dataset.ParamSchema);
+        var permissionMap = PermissionFieldMap.Parse(dataset.PermissionFields);
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        void set(string role, string? field)
+        {
+            if (!string.IsNullOrWhiteSpace(field) && SqlIdentifier.IsValidName(field)) result[role] = field;
+        }
+        set("time", map.FieldFor("time") ?? dataset.Fields.FirstOrDefault(f => string.Equals(f.Role, "date", StringComparison.OrdinalIgnoreCase))?.FieldName);
+        set("org", map.FieldFor("org") ?? permissionMap.Org);
+        set("dept", map.FieldFor("dept") ?? permissionMap.Dept);
+        set("doctor", map.FieldFor("doctor"));
+        set("patient", map.FieldFor("patient"));
+        return result;
     }
 }
 
