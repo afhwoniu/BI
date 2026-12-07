@@ -1,13 +1,13 @@
 using System.Text;
 using Bi.Api.Middlewares;
 using Bi.Api.Services;
+using Bi.Api.Swagger;
 using Bi.Application.Services;
 using Bi.Application.Sql;
 using Bi.Infrastructure.Data;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
-using Microsoft.OpenApi.Models;
 using Serilog;
 
 // 配置Serilog
@@ -124,33 +124,7 @@ builder.Services.AddControllers()
 
 // 添加Swagger
 builder.Services.AddEndpointsApiExplorer();
-builder.Services.AddSwaggerGen(options =>
-{
-    options.SwaggerDoc("v1", new OpenApiInfo
-    {
-        Title = "智能BI可视化平台 API",
-        Version = "v1",
-        Description = "基于ASP.NET Core 9的智能BI可视化系统后端API"
-    });
-    options.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
-    {
-        Description = "JWT授权，请输入: Bearer {token}",
-        Name = "Authorization",
-        In = ParameterLocation.Header,
-        Type = SecuritySchemeType.ApiKey,
-        Scheme = "Bearer"
-    });
-    options.AddSecurityRequirement(new OpenApiSecurityRequirement
-    {
-        {
-            new OpenApiSecurityScheme
-            {
-                Reference = new OpenApiReference { Type = ReferenceType.SecurityScheme, Id = "Bearer" }
-            },
-            Array.Empty<string>()
-        }
-    });
-});
+builder.Services.AddBiSwagger();
 
 var app = builder.Build();
 

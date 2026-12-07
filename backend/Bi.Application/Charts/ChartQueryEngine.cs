@@ -152,6 +152,17 @@ public static class ChartQueryEngine
             return plan;
         }
 
+        if (dim != null && measureParts.Count == 0)
+        {
+            // 维度可用但度量全部被跳过（如字段已从数据集中删除）：退化为按维度计数。
+            // 否则会生成"只选一列却按第 2 列排序"的非法 SQL（ORDER BY: ordinal exceeds number of items in select list）
+            var fallback = new ChartSpecMeasure { Field = "*", Alias = "记录数", Agg = "count" };
+            var fallbackAlias = ResolveAlias(fallback, measureAliases);
+            measureAliases.Add(fallbackAlias);
+            measureParts.Add(BuildAggSql(fallback, fallbackAlias));
+            plan.Skipped.Add("没有可用的度量，已退化为按维度计数（COUNT(*)）");
+        }
+
         // ---------- WHERE（图表预筛选 + 外部筛选，参数化） ----------
         // 与同环比日期字段同名的筛选视为"期间范围"，不进 WHERE：
         //  - 有维度：限定主查询区间，趋势同环比靠平移该区间参数再查

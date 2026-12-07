@@ -160,35 +160,38 @@ public partial class DatasetController : ControllerBase
         entity.Remark = dto.Remark;
         entity.UpdatedAt = DateTime.UtcNow;
 
-        // 更新字段：按字段名合并。请求里没出现的字段删除；同名字段就地更新（Id 保持不变），
+        // 更新字段：fields 为 null 表示不动字段表（只改 SQL/名称，字段交给 sync-fields 同步）；
+        // 否则按字段名合并：请求里没出现的字段删除；同名字段就地更新（Id 保持不变），
         // 并保留请求里没带的设置（数值格式/说明/是否可筛选），避免编辑一次数据集就把这些列冲掉
-        var incoming = dto.Fields ?? new List<DatasetFieldDto>();
-        var byName = entity.Fields.ToDictionary(f => f.FieldName, StringComparer.OrdinalIgnoreCase);
-        var kept = new HashSet<DatasetField>();
-        var order = 0;
-        foreach (var f in incoming)
+        if (dto.Fields != null)
         {
-            if (string.IsNullOrWhiteSpace(f.FieldName)) continue;
-            if (!byName.TryGetValue(f.FieldName.Trim(), out var field))
+            var byName = entity.Fields.ToDictionary(f => f.FieldName, StringComparer.OrdinalIgnoreCase);
+            var kept = new HashSet<DatasetField>();
+            var order = 0;
+            foreach (var f in dto.Fields)
             {
-                field = new DatasetField { DatasetId = entity.Id, FieldName = f.FieldName.Trim(), CreatedAt = DateTime.UtcNow };
-                _db.DatasetFields.Add(field);
+                if (string.IsNullOrWhiteSpace(f.FieldName)) continue;
+                if (!byName.TryGetValue(f.FieldName.Trim(), out var field))
+                {
+                    field = new DatasetField { DatasetId = entity.Id, FieldName = f.FieldName.Trim(), CreatedAt = DateTime.UtcNow };
+                    _db.DatasetFields.Add(field);
+                }
+
+                field.FieldAlias = f.FieldAlias;
+                field.DataType = f.DataType ?? string.Empty;
+                field.Role = string.IsNullOrEmpty(f.Role) ? "dim" : f.Role;
+                field.AggType = string.IsNullOrEmpty(f.AggType) ? "none" : f.AggType;
+                field.SortOrder = order++;
+                field.UpdatedAt = DateTime.UtcNow;
+                if (f.ValueFormat != null) field.ValueFormat = f.ValueFormat;
+                if (f.Description != null) field.Description = f.Description;
+                if (f.IsFilterable.HasValue) field.IsFilterable = f.IsFilterable.Value;
+                kept.Add(field);
             }
 
-            field.FieldAlias = f.FieldAlias;
-            field.DataType = f.DataType ?? string.Empty;
-            field.Role = string.IsNullOrEmpty(f.Role) ? "dim" : f.Role;
-            field.AggType = string.IsNullOrEmpty(f.AggType) ? "none" : f.AggType;
-            field.SortOrder = order++;
-            field.UpdatedAt = DateTime.UtcNow;
-            if (f.ValueFormat != null) field.ValueFormat = f.ValueFormat;
-            if (f.Description != null) field.Description = f.Description;
-            if (f.IsFilterable.HasValue) field.IsFilterable = f.IsFilterable.Value;
-            kept.Add(field);
+            var removedFields = entity.Fields.Except(kept).ToList();
+            if (removedFields.Count > 0) _db.DatasetFields.RemoveRange(removedFields);
         }
-
-        var removedFields = entity.Fields.Except(kept).ToList();
-        if (removedFields.Count > 0) _db.DatasetFields.RemoveRange(removedFields);
 
         await _db.SaveChangesAsync();
         return Ok(ApiResponse<bool>.Success(true));

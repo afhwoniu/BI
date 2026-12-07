@@ -689,6 +689,24 @@ public class ChartSpecAndEngineTests
     }
 
     [Fact]
+    public void Build_Should_Fall_Back_To_Count_When_All_Measures_Are_Invalid()
+    {
+        // 改过数据集 SQL 后度量字段已不存在：不能生成"只选一列却按第 2 列排序"的非法 SQL
+        var spec = NewSpec(s =>
+        {
+            s.Dimensions.Add(new ChartSpecDimension { Field = "科室" });
+            s.Measures.Add(new ChartSpecMeasure { Field = "已删除的字段", Alias = "金额", Agg = "sum" });
+        });
+
+        var plan = ChartQueryEngine.BuildPlan(spec, "SELECT 1", "mysql", null, Allowed);
+
+        Assert.Contains("COUNT(*) AS 记录数", plan.MainSql);
+        Assert.Contains("ORDER BY 2", plan.MainSql);
+        Assert.Contains(plan.Skipped, s => s.Contains("已删除的字段"));
+        Assert.Contains(plan.Skipped, s => s.Contains("已退化为按维度计数"));
+    }
+
+    [Fact]
     public void Build_Time_Series_Should_Default_To_Dimension_Asc()
     {
         var spec = NewSpec(s =>

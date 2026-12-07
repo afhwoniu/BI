@@ -3,7 +3,11 @@ import { ref, computed, watch, onMounted } from 'vue'
 import { useRoute, useRouter, onBeforeRouteLeave } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Close, Delete, Plus, Rank, Search, MagicStick } from '@element-plus/icons-vue'
-import { getDatasetList, getDatasetDetail, syncDatasetFields, updateDatasetField, type Dataset, type DatasetField } from '@/api/dataset'
+import {
+  getDatasetList, getDatasetDetail, syncDatasetFields, updateDatasetField, updateDataset, createDataset, previewDataset,
+  type Dataset, type DatasetDetail, type DatasetField, type PreviewResult
+} from '@/api/dataset'
+import { getDatasourceList, type Datasource } from '@/api/datasource'
 import { getChartDetail, createChart, updateChart, previewChart, type ChartQueryResult } from '@/api/chart'
 import ChartRenderer, { type ChartTypeV2 } from '@/components/chart/ChartRenderer.vue'
 
@@ -109,6 +113,8 @@ const isDateField = (f: DatasetField) => {
 }
 
 const fieldByName = (name: string) => fields.value.find(f => f.fieldName === name)
+// 槽位引用的字段在当前数据集里已不存在（改过 SQL 之后）；字段表还没加载出来时不判断
+const isMissingField = (name: string) => fields.value.length > 0 && !!name && name !== '*' && !fieldByName(name)
 const fieldLabel = (f: DatasetField) => (f.fieldAlias && f.fieldAlias !== f.fieldName ? `${f.fieldAlias} (${f.fieldName})` : f.fieldName)
 
 const fieldKeyword = ref('')
@@ -159,6 +165,8 @@ async function loadDatasets() {
 // 字段按数据集缓存，避免 watch 与显式调用重复请求
 let loadedDatasetId = 0
 let fieldsRequest: Promise<void> | null = null
+/** 当前数据集的完整定义（SQL/名称），就地预览与编辑时用 */
+const currentDataset = ref<DatasetDetail | null>(null)
 
 function loadDatasetFields(datasetId: number): Promise<void> {
   if (loadedDatasetId === datasetId && (fieldsRequest || fields.value.length > 0)) {
@@ -167,10 +175,22 @@ function loadDatasetFields(datasetId: number): Promise<void> {
   loadedDatasetId = datasetId
   fieldsRequest = getDatasetDetail(datasetId)
     .then(res => {
-      if (res.code === 0 && res.data) fields.value = res.data.fields || []
+      if (res.code === 0 && res.data) applyDatasetDetail(res.data)
     })
     .finally(() => { fieldsRequest = null })
   return fieldsRequest
+}
+
+function applyDatasetDetail(d: DatasetDetail) {
+  currentDataset.value = d
+  fields.value = d.fields || []
+  loadedDatasetId = d.id
+}
+
+/** 重新读取当前数据集定义（就地改过 SQL 后要刷新）；字段表由同步接口维护，这里不动本地字段列表 */
+async function reloadDatasetDetail(datasetId: number) {
+  const res = await getDatasetDetail(datasetId)
+  if (res.code === 0 && res.data && form.value.datasetId === datasetId) currentDataset.value = res.data
 }
 
 async function loadChart(id: number) {
@@ -409,6 +429,156 @@ async function reinferFields() {
   syncFields(true)
 }
 
+// ---------- 数据集就地预览 / 编辑 / 新建 ----------
+// 不用离开设计器就能看数据、改 SQL；保存后字段表按新 SQL 同步（已有字段的人工设置保留），槽位配置不动
+
+const dsDialog = ref({
+  visible: false,
+  mode: 'preview' as 'preview' | 'edit' | 'create',
+  id: 0,
+  name: '',
+  datasourceId: 0,
+  datasourceName: '',
+  sqlText: '',
+  paramSchema: '',
+  remark: '',
+  running: false,
+  saving: false,
+  error: '',
+  preview: null as PreviewResult | null
+})
+const datasourceList = ref<Datasource[]>([])
+
+const dsDialogTitle = computed(() =>
+  dsDialog.value.mode === 'create' ? '新建数据集' : `数据集：${dsDialog.value.name || ''}`)
+
+// 未选择数据源时下拉框显示占位符（而不是 0）
+const dsDatasourceModel = computed({
+  get: () => dsDialog.value.datasourceId || undefined,
+  set: (v: number | undefined) => { dsDialog.value.datasourceId = v ?? 0 }
+})
+
+async function openDatasetDialog(mode: 'preview' | 'edit' | 'create') {
+  if (mode === 'create') {
+    if (datasourceList.value.length === 0) {
+      const res = await getDatasourceList()
+      if (res.code === 0) datasourceList.value = (res.data || []).filter((d: Datasource) => d.isEnabled)
+    }
+    dsDialog.value = {
+      visible: true, mode, id: 0, name: '', datasourceId: 0, datasourceName: '', sqlText: '', paramSchema: '', remark: '',
+      running: false, saving: false, error: '', preview: null
+    }
+    return
+  }
+  const id = form.value.datasetId
+  if (!id) return
+  await reloadDatasetDetail(id)
+  const d = currentDataset.value
+  if (!d || d.id !== id) {
+    ElMessage.error('数据集加载失败')
+    return
+  }
+  dsDialog.value = {
+    visible: true, mode, id: d.id, name: d.name, datasourceId: d.datasourceId,
+    datasourceName: datasetList.value.find(x => x.id === d.id)?.datasourceName || '',
+    sqlText: d.sqlText, paramSchema: d.paramSchema || '', remark: d.remark || '',
+    running: false, saving: false, error: '', preview: null
+  }
+  if (mode === 'preview') runDatasetPreview()
+}
+
+// 用弹窗里的 SQL 试运行（不保存）
+async function runDatasetPreview() {
+  const d = dsDialog.value
+  if (!d.datasourceId || !d.sqlText.trim()) {
+    ElMessage.warning('请选择数据源并输入 SQL')
+    return
+  }
+  d.running = true
+  d.error = ''
+  try {
+    const res = await previewDataset({ datasourceId: d.datasourceId, sqlText: d.sqlText, maxRows: 50 })
+    if (res.code === 0 && res.data) {
+      d.preview = res.data
+    } else {
+      d.preview = null
+      d.error = res.message || '执行失败'
+    }
+  } catch (e: any) {
+    d.preview = null
+    d.error = e?.response?.data?.message || e?.message || '执行失败'
+  } finally {
+    d.running = false
+  }
+}
+
+// SQL 改动后槽位里引用的字段可能已不存在：配置保留并提示，由用户决定换字段还是撤销
+function warnMissingFields() {
+  const names = new Set(fields.value.map(f => (f.fieldName || '').toLowerCase()))
+  const used = [
+    ...spec.value.dimensions.map((x: any) => x?.field),
+    spec.value.seriesDimension?.field,
+    ...spec.value.measures.map((m: any) => m?.field)
+  ].filter(f => f && f !== '*' && !names.has(String(f).toLowerCase()))
+  if (used.length > 0) ElMessage.warning(`以下字段在新 SQL 中已不存在：${used.join('、')}`)
+}
+
+async function saveDatasetFromDialog() {
+  const d = dsDialog.value
+  if (!d.name.trim()) {
+    ElMessage.warning('请填写数据集名称')
+    return
+  }
+  if (!d.datasourceId || !d.sqlText.trim()) {
+    ElMessage.warning('请选择数据源并输入 SQL')
+    return
+  }
+  d.saving = true
+  try {
+    if (d.mode === 'create') {
+      const res = await createDataset({ name: d.name.trim(), datasourceId: d.datasourceId, sqlText: d.sqlText, remark: d.remark })
+      if (res.code !== 0 || !res.data) {
+        ElMessage.error(res.message || '创建失败')
+        return
+      }
+      const newId = Number(res.data)
+      await loadDatasets()
+      d.visible = false
+      // 同步出字段表后直接作为当前数据集并自动配图
+      const sync = await syncDatasetFields(newId)
+      fields.value = sync.code === 0 && sync.data ? sync.data : []
+      loadedDatasetId = newId
+      form.value.datasetId = newId
+      reloadDatasetDetail(newId)
+      ElMessage.success(sync.code === 0 ? '数据集已创建' : sync.message || '数据集已创建，但字段同步失败')
+      clearSlots()
+      autoConfigure()
+      return
+    }
+
+    // 编辑：更新接口会删除请求里没带的字段，所以把当前字段表一并提交；保存后按新 SQL 同步
+    const res = await updateDataset(d.id, {
+      name: d.name.trim(),
+      datasourceId: d.datasourceId,
+      sqlText: d.sqlText,
+      paramSchema: d.paramSchema || undefined,
+      remark: d.remark,
+      fields: fields.value
+    })
+    if (res.code !== 0) {
+      ElMessage.error(res.message || '保存失败')
+      return
+    }
+    await Promise.all([loadDatasets(), reloadDatasetDetail(d.id)])
+    await syncFields()
+    d.visible = false
+    warnMissingFields()
+    schedulePreview() // 数据变了：定义没动也要重新取数
+  } finally {
+    d.saving = false
+  }
+}
+
 function removeDimension() {
   spec.value.dimensions = []
   markDirty()
@@ -602,6 +772,11 @@ const enableCompare = computed({
           <el-select v-model="datasetIdModel" placeholder="选择数据集" filterable style="width:100%" @change="onDatasetChange">
             <el-option v-for="d in datasetList" :key="d.id" :label="d.name" :value="d.id" />
           </el-select>
+          <div class="ds-actions">
+            <el-button link type="primary" size="small" :disabled="!form.datasetId" @click="openDatasetDialog('preview')">预览数据</el-button>
+            <el-button link type="primary" size="small" :disabled="!form.datasetId" @click="openDatasetDialog('edit')">编辑数据集</el-button>
+            <el-button link type="primary" size="small" @click="openDatasetDialog('create')">新建</el-button>
+          </div>
           <div class="hint line">拖到槽位或双击加入，点角色标签切换</div>
 
           <div class="field-tools">
@@ -677,7 +852,8 @@ const enableCompare = computed({
               <span class="slot-label">行维度</span>
               <div class="slot-content">
                 <span v-if="spec.dimensions.length === 0" class="hint">把左侧字段拖到这里，或点击字段行的“行”</span>
-                <div v-for="(d, i) in spec.dimensions" :key="i" class="slot-tag dim">
+                <div v-for="(d, i) in spec.dimensions" :key="i" class="slot-tag dim"
+                     :class="{ missing: isMissingField(d.field) }" :title="isMissingField(d.field) ? '该字段已不在当前数据集中，请重新选择' : ''">
                   {{ d.alias || d.field }}
                   <el-select v-if="dimIsDateLike(d)" v-model="d.granularity" size="small"
                              style="width:76px;margin-left:6px" placeholder="粒度" clearable
@@ -693,7 +869,8 @@ const enableCompare = computed({
               <span class="slot-label">系列维度</span>
               <div class="slot-content">
                 <span v-if="!spec.seriesDimension" class="hint">可选；每个取值一条系列</span>
-                <div v-if="spec.seriesDimension" class="slot-tag dim">
+                <div v-if="spec.seriesDimension" class="slot-tag dim"
+                     :class="{ missing: isMissingField(spec.seriesDimension.field) }" :title="isMissingField(spec.seriesDimension.field) ? '该字段已不在当前数据集中，请重新选择' : ''">
                   {{ spec.seriesDimension.alias || spec.seriesDimension.field }}
                   <el-select v-if="dimIsDateLike(spec.seriesDimension)" v-model="spec.seriesDimension.granularity" size="small"
                              style="width:76px;margin-left:6px" placeholder="粒度" clearable
@@ -709,7 +886,8 @@ const enableCompare = computed({
               <span class="slot-label">度量</span>
               <div class="slot-content">
                 <span v-if="spec.measures.length === 0" class="hint">把左侧字段拖到这里，或点击字段行的“＋”；可放多个</span>
-                <div v-for="(m, i) in spec.measures" :key="i" class="slot-tag measure">
+                <div v-for="(m, i) in spec.measures" :key="i" class="slot-tag measure"
+                     :class="{ missing: isMissingField(m.field) }" :title="isMissingField(m.field) ? '该字段已不在当前数据集中，请重新选择' : ''">
                   <el-select v-model="m.agg" size="small" style="width:96px">
                     <el-option v-for="o in aggOptionsFor(m)" :key="o.value" :label="o.label" :value="o.value" />
                   </el-select>
@@ -860,6 +1038,54 @@ const enableCompare = computed({
     <el-dialog v-model="showSqlVisible" title="图表定义 JSON" width="640px">
       <pre class="spec-json">{{ sqlText }}</pre>
     </el-dialog>
+
+    <!-- 数据集就地预览 / 编辑 / 新建 -->
+    <el-dialog v-model="dsDialog.visible" :title="dsDialogTitle" width="880px" top="6vh" :close-on-click-modal="false">
+      <el-form label-width="72px" @submit.prevent>
+        <el-row :gutter="12">
+          <el-col :span="11">
+            <el-form-item label="名称" required>
+              <el-input v-model="dsDialog.name" :readonly="dsDialog.mode === 'preview'" placeholder="数据集名称" />
+            </el-form-item>
+          </el-col>
+          <el-col :span="13">
+            <el-form-item label="数据源">
+              <el-select v-if="dsDialog.mode === 'create'" v-model="dsDatasourceModel" placeholder="选择数据源" style="width:100%">
+                <el-option v-for="ds in datasourceList" :key="ds.id" :label="ds.name" :value="ds.id" />
+              </el-select>
+              <span v-else>{{ dsDialog.datasourceName || `#${dsDialog.datasourceId}` }}</span>
+            </el-form-item>
+          </el-col>
+        </el-row>
+        <el-form-item label="SQL">
+          <el-input v-model="dsDialog.sqlText" type="textarea" :rows="9" :readonly="dsDialog.mode === 'preview'"
+                    spellcheck="false" class="sql-input" placeholder="SELECT ... FROM ..." />
+        </el-form-item>
+      </el-form>
+
+      <div class="ds-result">
+        <div class="ds-result-head">
+          <span>查询结果</span>
+          <span v-if="dsDialog.preview" class="hint">共 {{ dsDialog.preview.totalRows }} 行，显示前 {{ dsDialog.preview.rows.length }} 行</span>
+        </div>
+        <el-alert v-if="dsDialog.error" :title="dsDialog.error" type="error" :closable="false" show-icon />
+        <el-table v-else-if="dsDialog.preview" v-loading="dsDialog.running" :data="dsDialog.preview.rows" size="small" max-height="300" border>
+          <el-table-column v-for="c in dsDialog.preview.columns" :key="c.name" :prop="c.name" min-width="120" show-overflow-tooltip>
+            <template #header>{{ c.name }} <span class="col-type">{{ c.dataType }}</span></template>
+          </el-table-column>
+        </el-table>
+        <div v-else class="hint ds-result-empty">{{ dsDialog.running ? '正在执行…' : '点击“试运行”查看结果' }}</div>
+      </div>
+
+      <template #footer>
+        <el-button @click="dsDialog.visible = false">关闭</el-button>
+        <el-button :loading="dsDialog.running" @click="runDatasetPreview">试运行</el-button>
+        <el-button v-if="dsDialog.mode === 'preview'" type="primary" @click="dsDialog.mode = 'edit'">编辑</el-button>
+        <el-button v-else type="primary" :loading="dsDialog.saving" @click="saveDatasetFromDialog">
+          {{ dsDialog.mode === 'create' ? '创建并使用' : '保存' }}
+        </el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -960,9 +1186,19 @@ const enableCompare = computed({
   display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border-radius: 6px; font-size: 13px;
   &.dim { background: #ecf5ff; color: #409eff; }
   &.measure { background: #f0f9eb; color: #67c23a; }
+  &.missing { background: #fef0f0; color: #f56c6c; text-decoration: line-through; }
   .rm { cursor: pointer; color: #909399; &:hover { color: #f56c6c; } }
   .mname { margin: 0 4px; }
 }
+.ds-actions {
+  display: flex; gap: 10px; margin-top: 4px;
+  .el-button + .el-button { margin-left: 0; }
+}
+.ds-result { margin-top: 4px; }
+.ds-result-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; font-size: 13px; font-weight: 600; color: #606266; }
+.ds-result-empty { padding: 20px 0; text-align: center; }
+.col-type { font-weight: 400; font-size: 11px; color: #a8abb2; }
+:deep(.sql-input textarea) { font-family: Consolas, "Courier New", monospace; font-size: 12px; line-height: 1.6; }
 .chart-area {
   min-height: 360px; flex: 1; border-radius: 8px; transition: box-shadow .15s;
   .is-dragging & { box-shadow: inset 0 0 0 2px #b1d2ff; }

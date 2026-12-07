@@ -17,6 +17,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\Bi.Api\Bi.Api.csproj" />
     <ProjectReference Include="..\Bi.Application\Bi.Application.csproj" />
   </ItemGroup>
 
