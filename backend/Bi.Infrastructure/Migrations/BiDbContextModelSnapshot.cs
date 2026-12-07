@@ -1270,6 +1270,10 @@ namespace Bi.Infrastructure.Migrations
 
                     NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<long>("Id"));
 
+                    b.Property<string>("CalcFields")
+                        .HasColumnType("jsonb")
+                        .HasColumnName("calc_fields");
+
                     b.Property<DateTime>("CreatedAt")
                         .HasColumnType("timestamp with time zone")
                         .HasColumnName("created_at");

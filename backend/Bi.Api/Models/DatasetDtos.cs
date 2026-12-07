@@ -29,6 +29,9 @@ public class DatasetDetailDto
 
     /// <summary>数据权限：哪个输出列是机构列、哪个是科室列</summary>
     public PermissionFieldDto? PermissionFields { get; set; }
+
+    /// <summary>行级计算字段（阶段7）：JSON 数组 [{"name","expr"}]，详情原样带回</summary>
+    public string? CalcFields { get; set; }
 }
 
 /// <summary>
@@ -68,6 +71,9 @@ public class DatasetCreateDto
 
     /// <summary>数据权限：哪个输出列是机构列、哪个是科室列</summary>
     public PermissionFieldDto? PermissionFields { get; set; }
+
+    /// <summary>行级计算字段（阶段7）：JSON 数组 [{"name","expr"}]，保存时校验并试运行</summary>
+    public string? CalcFields { get; set; }
 }
 
 /// <summary>
@@ -84,6 +90,9 @@ public class DatasetUpdateDto
 
     /// <summary>数据权限：哪个输出列是机构列、哪个是科室列；传 null 表示不改</summary>
     public PermissionFieldDto? PermissionFields { get; set; }
+
+    /// <summary>行级计算字段（阶段7）；传 null 表示不改</summary>
+    public string? CalcFields { get; set; }
 }
 
 /// <summary>

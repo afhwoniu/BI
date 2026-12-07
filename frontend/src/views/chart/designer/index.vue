@@ -2,7 +2,7 @@
 import { ref, computed, watch, onMounted } from 'vue'
 import { useRoute, useRouter, onBeforeRouteLeave } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Close, Delete, Plus, Rank, Search, MagicStick } from '@element-plus/icons-vue'
+import { Close, Delete, Edit as EditIcon, Plus, Rank, Search, MagicStick } from '@element-plus/icons-vue'
 import {
   getDatasetList, getDatasetDetail, syncDatasetFields, updateDatasetField, updateDataset, createDataset, previewDataset,
   type Dataset, type DatasetDetail, type DatasetField, type PreviewResult
@@ -234,6 +234,7 @@ const defaultGrain = (f: DatasetField) => (isDateField(f) ? 'month' : null)
 
 // 非数值字段只能计数；数值字段可用全部聚合
 const aggOptionsFor = (m: any) => {
+  if (m?.agg === 'formula') return [{ label: '公式', value: 'formula' }]
   const f = fieldByName(m.field)
   return f && !isNumeric(f) ? aggOptions.filter(o => o.value === 'count' || o.value === 'count_distinct') : aggOptions
 }
@@ -278,9 +279,55 @@ function loadDatasetFields(datasetId: number): Promise<void> {
   return fieldsRequest
 }
 
+/** 计算字段（阶段7）：来自数据集 calcFields，合成可拖拽的字段条目（无 id；不参与行内保存/改角色） */
+function calcFieldEntries(calcJson: string | undefined | null): DatasetField[] {
+  let rows: Array<{ name?: string; expr?: string }> = []
+  try { rows = JSON.parse(calcJson || '[]') || [] } catch { /* 坏格式当空 */ }
+  return rows
+    .filter(r => r?.name)
+    .map((r, i) => ({
+      id: -1 - i,
+      fieldName: r.name!,
+      fieldAlias: r.name!,
+      dataType: '',
+      role: 'dim',
+      aggType: 'none'
+    } as DatasetField))
+}
+
+// ---------- 计算度量（阶段7） ----------
+async function addFormulaMeasure() {
+  try {
+    const { value } = await ElMessageBox.prompt(
+      '公式里用 [[度量别名]] 引用其他度量的聚合值，支持四则运算与 NULLIF（除零保护）。例：[[总费用]] / NULLIF([[就诊人次]], 0)',
+      '添加计算度量',
+      { inputPlaceholder: '[[总费用]] / NULLIF([[就诊人次]], 0)', inputValidator: (v: string) => (v && v.trim() ? true : '请输入公式') }
+    )
+    const formula = value.trim()
+    const aliasRes = await ElMessageBox.prompt('计算度量的名称（如 人均费用）', '度量名称', {
+      inputValidator: (v: string) => (v && v.trim() ? true : '请输入名称')
+    })
+    const alias = aliasRes.value.trim()
+    spec.value.measures.push({ field: '', alias, agg: 'formula', formula, format: null })
+    markDirty()
+    schedulePreview()
+  } catch { /* 取消 */ }
+}
+
+async function editFormula(index: number) {
+  const m = spec.value.measures[index]
+  if (!m) return
+  try {
+    const { value } = await ElMessageBox.prompt('公式（[[度量别名]] 引用其他度量）', '编辑公式', { inputValue: m.formula || '' })
+    m.formula = value.trim()
+    markDirty()
+    schedulePreview()
+  } catch { /* 取消 */ }
+}
+
 function applyDatasetDetail(d: DatasetDetail) {
   currentDataset.value = d
-  fields.value = d.fields || []
+  fields.value = [...(d.fields || []), ...calcFieldEntries(d.calcFields)]
   loadedDatasetId = d.id
 }
 
@@ -1028,14 +1075,17 @@ const enableCompare = computed({
               <div class="slot-content">
                 <span v-if="spec.measures.length === 0" class="hint">把左侧字段拖到这里，或点击字段行的“＋”；可放多个</span>
                 <div v-for="(m, i) in spec.measures" :key="i" class="slot-tag measure"
-                     :class="{ missing: isMissingField(m.field) }" :title="isMissingField(m.field) ? '该字段已不在当前数据集中，请重新选择' : ''">
+                     :class="{ missing: m.agg !== 'formula' && isMissingField(m.field) }" :title="m.agg !== 'formula' && isMissingField(m.field) ? '该字段已不在当前数据集中，请重新选择' : ''">
                   <el-select v-model="m.agg" size="small" style="width:96px">
                     <el-option v-for="o in aggOptionsFor(m)" :key="o.value" :label="o.label" :value="o.value" />
                   </el-select>
-                  <span class="mname">{{ m.alias || m.field }}</span>
+                  <span class="mname" :title="m.agg === 'formula' ? m.formula : ''">{{ m.alias || m.field }}</span>
+                  <el-icon v-if="m.agg === 'formula'" class="rm" title="编辑公式" @click="editFormula(Number(i))"><EditIcon /></el-icon>
                   <el-input-number v-model="m.format!.decimals" size="small" style="width:70px" :min="0" :max="4" placeholder="小数位" controls-position="right" />
                   <el-icon class="rm" title="移除" @click="removeMeasure(Number(i))"><Close /></el-icon>
                 </div>
+                <el-button link type="primary" size="small" style="margin-top:4px" @click="addFormulaMeasure">添加计算度量</el-button>
+                <div class="hint">计算度量：对其他度量的聚合值做四则运算（如 人均费用 = [[总费用]] / NULLIF([[就诊人次]], 0)），按当前粒度重新聚合。</div>
               </div>
             </div>
           </div>

@@ -103,14 +103,20 @@ public class ChartSpecDimension
 /// <summary>度量定义</summary>
 public class ChartSpecMeasure
 {
-    /// <summary>物理字段名；"*" 表示计数（配合 agg=count）</summary>
+    /// <summary>物理字段名；"*" 表示计数（配合 agg=count）；formula 度量忽略此字段</summary>
     public string Field { get; set; } = string.Empty;
 
     /// <summary>显示别名</summary>
     public string? Alias { get; set; }
 
-    /// <summary>聚合：sum/count/count_distinct/avg/max/min</summary>
+    /// <summary>聚合：sum/count/count_distinct/avg/max/min/formula（阶段7 计算度量）</summary>
     public string Agg { get; set; } = "sum";
+
+    /// <summary>
+    /// 计算度量的公式（agg=formula 时）：对其他度量的聚合值做四则运算，
+    /// 度量用 [[度量别名]] 引用（如 [[总费用]] / NULLIF([[就诊人次]], 0)）。始终按当前粒度重新聚合。
+    /// </summary>
+    public string? Formula { get; set; }
 
     /// <summary>数值格式</summary>
     public ChartSpecFormat? Format { get; set; }

@@ -559,7 +559,10 @@ public sealed class ChartParamResolver(Bi.Infrastructure.Data.BiDbContext db)
             : new List<DataPermissionService.OrgInput>();
 
         var map = DatasetParamMap.Parse(dataset.ParamSchema);
-        var columns = dataset.Fields.Select(f => f.FieldName).ToList();
+        // 计算字段也可以是参数的目标字段
+        var columns = dataset.Fields.Select(f => f.FieldName)
+            .Concat(DatasetCalcFields.Parse(dataset.CalcFields).Select(f => f.Name))
+            .ToList();
         var permissionMap = PermissionFieldMap.Parse(dataset.PermissionFields);
         var defaultTimeField = dataset.Fields
             .FirstOrDefault(f => string.Equals(f.Role, "date", StringComparison.OrdinalIgnoreCase))?.FieldName;

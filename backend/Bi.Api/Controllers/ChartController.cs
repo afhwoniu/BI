@@ -222,6 +222,10 @@ public class ChartController : ControllerBase
             var ds = chart.Dataset;
             var datasource = ds.Datasource;
             var allowedFields = BuildAllowedFields(ds.Fields);
+            // ★ 计算字段（阶段7）：基础 SQL 外包一层 SELECT 使表达式成为输出列，白名单同步扩展
+            var calcBase = DatasetCalcFields.Prepare(ds, datasource.Type);
+            var baseSql = calcBase.Sql;
+            foreach (var name in calcBase.Names) allowedFields.Add(name);
             var external = dto?.Filters?
                 .Select(f => new ChartFilterSpec { Field = f.Field, Operator = f.Operator, Value = f.Value })
                 .ToList() ?? new List<ChartFilterSpec>();
@@ -242,7 +246,7 @@ public class ChartController : ControllerBase
             if (paramOutcome.HasPending)
                 return Ok(ApiResponse<ChartQueryResult>.Success(new ChartQueryResult { PendingParams = paramOutcome.Pending }));
 
-            var plan = ChartQueryEngine.BuildPlan(spec, ds.SqlText, datasource.Type, external, allowedFields,
+            var plan = ChartQueryEngine.BuildPlan(spec, baseSql, datasource.Type, external, allowedFields,
                 userId: userId, chartId: id, datasourceId: datasource.Id);
             if (!ChartRowPermission.IsEnforced(plan, rowDecision))
                 return Ok(ApiResponse<ChartQueryResult>.Fail("行级数据权限未能生效，已拒绝查询。请联系管理员检查数据集的机构/科室字段设置。"));
@@ -374,6 +378,9 @@ public class ChartController : ControllerBase
         {
             var spec = ChartSpecV2Parser.Parse(string.IsNullOrWhiteSpace(dto.SpecJson) ? "{}" : dto.SpecJson);
             var allowedFields = BuildAllowedFields(dataset.Fields);
+            var calcBase = DatasetCalcFields.Prepare(dataset, dataset.Datasource.Type);
+            var baseSql = calcBase.Sql;
+            foreach (var name in calcBase.Names) allowedFields.Add(name);
             var external = dto.Filters?
                 .Select(f => new ChartFilterSpec { Field = f.Field, Operator = f.Operator, Value = f.Value })
                 .ToList() ?? new List<ChartFilterSpec>();
@@ -393,7 +400,7 @@ public class ChartController : ControllerBase
             if (paramOutcome.HasPending)
                 return Ok(ApiResponse<ChartQueryResult>.Success(new ChartQueryResult { PendingParams = paramOutcome.Pending }));
 
-            var plan = ChartQueryEngine.BuildPlan(spec, dataset.SqlText, dataset.Datasource.Type, external, allowedFields,
+            var plan = ChartQueryEngine.BuildPlan(spec, baseSql, dataset.Datasource.Type, external, allowedFields,
                 userId: userId, datasourceId: dataset.Id);
             if (!ChartRowPermission.IsEnforced(plan, rowDecision))
                 return Ok(ApiResponse<ChartQueryResult>.Fail("行级数据权限未能生效，已拒绝预览。请联系管理员检查数据集的机构/科室字段设置。"));
@@ -515,7 +522,8 @@ public class ChartController : ControllerBase
         {
             var userFilters = await _dataPermission.GetUserFiltersAsync(userId, HttpContext.RequestAborted);
             var parameters = new List<BusinessSqlParam>();
-            var innerSql = target.SqlText.Trim().TrimEnd(';');
+            var calcBase = DatasetCalcFields.Prepare(target, target.Datasource.Type);
+            var innerSql = calcBase.Sql.Trim().TrimEnd(';');
 
             // ★ 行级数据权限：与数据集预览同一套语义（受限账号访问未声明机构/科室列的明细数据集会被拒绝）
             if (userFilters.Count > 0)
@@ -530,6 +538,7 @@ public class ChartController : ControllerBase
                 return Ok(ApiResponse<ChartDetailResult>.Success(new ChartDetailResult { PendingParams = paramOutcome.Pending }));
 
             var allowedFields = BuildAllowedFields(target.Fields);
+            foreach (var name in calcBase.Names) allowedFields.Add(name);
             var whereParts = new List<string>();
             var paramIndex = 0;
             var allFilters = new List<ChartFilterSpec>();

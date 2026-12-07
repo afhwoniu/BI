@@ -79,6 +79,7 @@ public partial class DatasetController : ControllerBase
             DatasourceId = ds.DatasourceId,
             SqlText = ds.SqlText,
             ParamSchema = ds.ParamSchema,
+            CalcFields = ds.CalcFields,
             Remark = ds.Remark,
             Fields = ds.Fields.OrderBy(f => f.SortOrder).Select(ToFieldDto).ToList(),
             PermissionFields = ToPermissionDto(ds.PermissionFields)
@@ -106,6 +107,35 @@ public partial class DatasetController : ControllerBase
     /// <summary>校验参数字段映射（阶段5 参数统一）；原样落库（null = 不动/清空由调用方决定）</summary>
     private static string? ValidateParamSchema(string? paramSchema)
         => string.IsNullOrWhiteSpace(paramSchema) ? null : DatasetParamMap.Validate(paramSchema);
+
+    /// <summary>
+    /// 计算字段校验（阶段7）：静态校验（名称/表达式）→ 按数据源试运行（未知列、类型错误在这里暴露）→ 与实际输出列重名检查。
+    /// 试运行经统一网关（只读、超时、审计）。
+    /// </summary>
+    private async Task<string?> ValidateCalcFieldsAsync(string? calcFields, string sqlText, long datasourceId)
+    {
+        if (string.IsNullOrWhiteSpace(calcFields)) return null;
+        var fields = DatasetCalcFields.Parse(calcFields);
+        if (fields.Count == 0) return null;
+        var staticError = DatasetCalcFields.Validate(calcFields, Array.Empty<string>());
+        if (staticError != null) return staticError;
+
+        var datasource = await _db.Datasources.FindAsync(datasourceId);
+        if (datasource == null) return "数据源不存在";
+
+        var (runError, columns) = DatasetCalcFields.ValidateByRun(
+            sqlText, fields, datasource.Type, datasource.ConnString, datasource.Id, _sqlGateway,
+            CurrentUser.Id(HttpContext), HttpContext.RequestAborted);
+        if (runError != null) return $"计算字段表达式无法执行：{runError}";
+
+        var baseNames = columns.Except(fields.Select(f => f.Name), StringComparer.OrdinalIgnoreCase).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var f in fields)
+        {
+            if (baseNames.Contains(f.Name))
+                return $"计算字段名 \"{f.Name}\" 与数据集已有的输出列重名";
+        }
+        return null;
+    }
 
     /// <summary>字段实体 → DTO（含数值格式/说明/可筛选：详情接口要原样带回，否则编辑保存会冲掉）</summary>
     private static DatasetFieldDto ToFieldDto(DatasetField f) => new()
@@ -138,6 +168,10 @@ public partial class DatasetController : ControllerBase
         var paramError = ValidateParamSchema(dto.ParamSchema);
         if (paramError != null) return Ok(ApiResponse<long>.Fail(paramError));
 
+        // ★ 计算字段（阶段7）：先做静态校验，保存前再按数据源试运行（数据库会报出未知列/类型错误），并检查与输出列重名
+        var calcError = await ValidateCalcFieldsAsync(dto.CalcFields, dto.SqlText, dto.DatasourceId);
+        if (calcError != null) return Ok(ApiResponse<long>.Fail(calcError));
+
         var entity = new Dataset
         {
             Name = dto.Name,
@@ -146,6 +180,7 @@ public partial class DatasetController : ControllerBase
             ParamSchema = dto.ParamSchema,
             Remark = dto.Remark,
             PermissionFields = permissionFields,
+            CalcFields = string.IsNullOrWhiteSpace(dto.CalcFields) ? null : dto.CalcFields,
             CreatedAt = DateTime.UtcNow,
             UpdatedAt = DateTime.UtcNow
         };
@@ -188,11 +223,17 @@ public partial class DatasetController : ControllerBase
         if (fieldError != null) return Ok(ApiResponse<bool>.Fail(fieldError));
         var paramError = ValidateParamSchema(dto.ParamSchema);
         if (paramError != null) return Ok(ApiResponse<bool>.Fail(paramError));
+        if (dto.CalcFields != null)
+        {
+            var calcError = await ValidateCalcFieldsAsync(dto.CalcFields, dto.SqlText, dto.DatasourceId);
+            if (calcError != null) return Ok(ApiResponse<bool>.Fail(calcError));
+        }
 
         var entity = await _db.Datasets.Include(d => d.Fields).FirstOrDefaultAsync(d => d.Id == id);
         if (entity == null)
             return Ok(ApiResponse<bool>.Fail("数据集不存在", 404));
         if (dto.PermissionFields != null) entity.PermissionFields = permissionFields;
+        if (dto.CalcFields != null) entity.CalcFields = string.IsNullOrWhiteSpace(dto.CalcFields) ? null : dto.CalcFields;
         entity.Name = dto.Name;
         entity.DatasourceId = dto.DatasourceId;
         entity.SqlText = dto.SqlText;

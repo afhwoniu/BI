@@ -57,6 +57,7 @@ export interface DatasetDetail {
   fields: DatasetField[]
   /** 旧版本后端不返回 */
   permissionFields?: PermissionFields | null
+  calcFields?: string
 }
 
 export interface DatasetCreate {
@@ -67,6 +68,8 @@ export interface DatasetCreate {
   remark?: string
   fields?: DatasetField[]
   permissionFields?: PermissionFields | null
+  /** 行级计算字段 JSON（阶段7）：[{"name","expr"}] */
+  calcFields?: string | null
 }
 
 export interface DatasetUpdate extends DatasetCreate {}
@@ -149,6 +152,12 @@ export async function updateDatasetField(datasetId: number, fieldId: number, pat
  * 数据集某输出列的去重取值（阶段5 参数统一：筛选器"取值来源=数据集字段"用）。
  * 受数据范围限制的账号按数据集声明的机构/科室列过滤后再取值。
  */
+/** 行级计算字段（阶段7）：表达式与数据源方言相关，保存时服务端试运行校验 */
+export interface CalcField {
+  name: string
+  expr: string
+}
+
 export function getDatasetValues(id: number, field: string, max = 200) {
   return request.get<string[]>(`/dataset/${id}/values/${encodeURIComponent(field)}`, { params: { max } })
 }

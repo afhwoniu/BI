@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, onMounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { Delete, Plus } from '@element-plus/icons-vue'
 import { formatDateTime } from '@/utils/format'
 import {
   getDatasetList,
@@ -51,7 +52,9 @@ const form = ref({
   remark: '',
   fields: [] as DatasetField[],
   // 数据权限：哪个输出列是机构列 / 科室列
-  permissionFields: { org: '', dept: '' } as PermissionFields
+  permissionFields: { org: '', dept: '' } as PermissionFields,
+  // 行级计算字段 JSON（阶段7）
+  calcFields: '' as string
 })
 
 /** 参数字段映射（阶段5 参数统一）：存 param_schema，角色 → 字段；机构/科室/时间不填时服务端有默认 */
@@ -83,6 +86,45 @@ function buildParamSchema(): string {
     .filter(r => r.field)
     .map(r => ({ key: r.key, field: r.field }))
   return roles.length > 0 ? JSON.stringify({ roles }) : ''
+}
+
+// ---------- 计算字段（阶段7） ----------
+interface CalcRow { name: string; expr: string }
+const calcRows = ref<CalcRow[]>([])
+
+function loadCalcRows(json: string | undefined | null) {
+  let rows: CalcRow[] = []
+  try { rows = JSON.parse(json || '[]') || [] } catch { /* 坏格式当空 */ }
+  calcRows.value = rows.map(r => ({ name: r?.name || '', expr: r?.expr || '' }))
+}
+
+function syncCalcFields() {
+  const rows = calcRows.value.filter(r => r.name.trim() && r.expr.trim())
+  form.value.calcFields = rows.length > 0 ? JSON.stringify(rows) : ''
+}
+
+function addCalcRow(template?: string) {
+  const text = sqlTextOf()
+  if (template === '金额') {
+    calcRows.value.push({ name: '金额', expr: 'unit_price * quantity' })
+  } else if (template === '年龄段') {
+    calcRows.value.push({ name: '年龄段', expr: "CASE WHEN age < 18 THEN '未成年' WHEN age < 45 THEN '青年' WHEN age < 60 THEN '中年' ELSE '老年' END" })
+  } else if (template === '月份') {
+    calcRows.value.push({ name: '月份', expr: 'SUBSTRING(charge_time, 1, 7)' })
+  } else {
+    calcRows.value.push({ name: '', expr: '' })
+  }
+  syncCalcFields()
+  void text
+}
+
+function removeCalcRow(i: number) {
+  calcRows.value.splice(i, 1)
+  syncCalcFields()
+}
+
+function sqlTextOf(): string {
+  return form.value.sqlText || ''
 }
 
 onMounted(async () => {
@@ -118,7 +160,8 @@ async function loadList() {
 function showAdd() {
   form.value = {
     id: 0, name: '', datasourceId: 0, sqlText: '', paramSchema: '', remark: '', fields: [],
-    permissionFields: { org: '', dept: '' }
+    permissionFields: { org: '', dept: '' },
+    calcFields: ''
   }
   previewColumns.value = []
   previewRows.value = []
@@ -139,9 +182,11 @@ async function handleEdit(row: Dataset) {
         paramSchema: res.data.paramSchema || '',
         remark: res.data.remark || '',
         fields,
-        permissionFields: { org: res.data.permissionFields?.org || '', dept: res.data.permissionFields?.dept || '' }
+        permissionFields: { org: res.data.permissionFields?.org || '', dept: res.data.permissionFields?.dept || '' },
+        calcFields: res.data.calcFields || ''
       }
       loadParamSchema(res.data.paramSchema)
+      loadCalcRows(res.data.calcFields)
       previewColumns.value = []
       previewRows.value = []
       dialogVisible.value = true
@@ -245,7 +290,8 @@ async function handleSave() {
       paramSchema: form.value.paramSchema || undefined,
       remark: form.value.remark || undefined,
       fields: form.value.fields,
-      permissionFields: { org: form.value.permissionFields.org || null, dept: form.value.permissionFields.dept || null }
+      permissionFields: { org: form.value.permissionFields.org || null, dept: form.value.permissionFields.dept || null },
+      calcFields: form.value.calcFields || null
     }
     if (form.value.id) {
       const res = await updateDataset(form.value.id, payload)
@@ -352,6 +398,40 @@ async function handleSave() {
             </div>
           </div>
         </el-form-item>
+        <el-form-item label="计算字段">
+          <div class="calc-box">
+            <p class="field-hint" style="margin-top:0">
+              对同一行的字段做四则、分段（CASE WHEN）、拼接、日期提取，作为一个输出列供图表/筛选使用。
+              表达式按数据源方言书写并直接进 SQL（保存时服务端试运行校验）；名称不与输出列重名。
+            </p>
+            <div v-for="(cf, i) in calcRows" :key="i" class="calc-row">
+              <el-input v-model="cf.name" size="small" placeholder="字段名（如 年龄段）" style="width: 180px" @input="syncCalcFields" />
+              <el-input
+                v-model="cf.expr"
+                size="small"
+                type="textarea"
+                :rows="1"
+                placeholder="表达式，如 CASE WHEN unit_price * quantity > 100 THEN '高' ELSE '低' END"
+                style="flex: 1"
+                @input="syncCalcFields"
+              />
+              <el-icon class="calc-rm" @click="removeCalcRow(i)"><Delete /></el-icon>
+            </div>
+            <div class="calc-actions">
+              <el-button size="small" :icon="Plus" @click="addCalcRow()">添加计算字段</el-button>
+              <el-dropdown @command="(t: string) => addCalcRow(t)">
+                <el-button size="small">常用模板</el-button>
+                <template #dropdown>
+                  <el-dropdown-menu>
+                    <el-dropdown-item command="金额">金额 = 单价 × 数量</el-dropdown-item>
+                    <el-dropdown-item command="年龄段">年龄段分段（有年龄列时）</el-dropdown-item>
+                    <el-dropdown-item command="月份">日期截取年月</el-dropdown-item>
+                  </el-dropdown-menu>
+                </template>
+              </el-dropdown>
+            </div>
+          </div>
+        </el-form-item>
       </el-form>
 
       <!-- 字段列表 - 可编辑：别名/角色/聚合/格式/说明 -->
@@ -427,6 +507,11 @@ h4 { margin: 0 0 8px 0; font-size: 14px; color: #606266; }
 .field-head { display: flex; justify-content: space-between; align-items: center; }
 .param-schema-box { width: 100%; }
 .param-schema-row { display: flex; align-items: center; gap: 10px; margin-bottom: 4px; }
+.calc-box { width: 100%; }
+.calc-row { display: flex; align-items: flex-start; gap: 8px; margin-bottom: 6px; }
+.calc-row .calc-rm { margin-top: 6px; cursor: pointer; color: #909399; }
+.calc-row .calc-rm:hover { color: #f56c6c; }
+.calc-actions { display: flex; gap: 8px; margin-top: 4px; }
 .param-key { font-size: 12px; color: #606266; width: 110px; white-space: nowrap; }
 .field-hint { font-size: 12px; color: #909399; margin: 0 0 8px 0; }
 </style>

@@ -127,10 +127,23 @@ public static class ChartQueryEngine
             plan.Skipped.Add($"当前仅支持 1 个行维度，多余的 {spec.Dimensions.Count - 1} 个维度已忽略");
 
         // ---------- 度量 ----------
+        // 先收集普通度量的聚合片段（公式度量引用它们的聚合 SQL），再展开公式度量
         var measureParts = new List<string>();   // SQL 片段
         var measureAliases = new List<string>(); // 输出别名（合法标识符）
+        var formulaMeasures = new List<ChartSpecMeasure>();
         foreach (var m in spec.Measures)
         {
+            var isFormula = string.Equals(m.Agg, "formula", StringComparison.OrdinalIgnoreCase);
+            if (isFormula && string.IsNullOrWhiteSpace(m.Formula))
+            {
+                plan.Skipped.Add($"计算度量 \"{m.Alias ?? m.Field}\" 没有公式，已跳过");
+                continue;
+            }
+            if (isFormula)
+            {
+                formulaMeasures.Add(m);
+                continue;
+            }
             if (!AllowedAggs.Contains(m.Agg))
             {
                 plan.Skipped.Add($"度量 \"{m.Field}\" 聚合 \"{m.Agg}\" 不在白名单（SUM/COUNT/COUNT_DISTINCT/AVG/MAX/MIN），已跳过");
@@ -145,6 +158,21 @@ public static class ChartQueryEngine
             var alias = ResolveAlias(m, measureAliases);
             measureAliases.Add(alias);
             measureParts.Add(BuildAggSql(m, alias));
+        }
+
+        // 公式度量（阶段7 聚合级计算度量）：引用其他度量的别名（写法 [[别名]]），展开成对应聚合 SQL；
+        // 始终按当前粒度重新聚合（不是对聚合结果再求和）。函数白名单外的标识符拒绝。
+        foreach (var m in formulaMeasures)
+        {
+            var expanded = ExpandFormula(m.Formula!, measureAliases, measureParts, spec.Measures, out var error);
+            if (error != null)
+            {
+                plan.Skipped.Add($"计算度量 \"{m.Alias ?? m.Field}\"：{error}");
+                continue;
+            }
+            var alias = ResolveAlias(m, measureAliases);
+            measureAliases.Add(alias);
+            measureParts.Add($"{expanded} AS {alias}");
         }
 
         if (dim != null && measureParts.Count == 0)
@@ -661,6 +689,67 @@ public static class ChartQueryEngine
             _ => $"SUM({col}) AS {alias}"
         };
     }
+
+    // ---------- 阶段7 计算度量 ----------
+
+    /// <summary>公式里允许出现的词（函数与其余固定词）；度量引用用 [[别名]]，展开后不允许再出现其他裸词</summary>
+    private static readonly HashSet<string> FormulaAllowedWords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "SUM", "COUNT", "COUNT_DISTINCT", "AVG", "MIN", "MAX",
+        "NULLIF", "COALESCE", "CAST", "CASE", "WHEN", "THEN", "ELSE", "END", "AS"
+    };
+
+    /// <summary>
+    /// 展开计算度量公式：[[度量别名]] → 对应度量的聚合 SQL；其余只允许白名单函数与运算符。
+    /// 返回 error 非空时调用方必须跳过该度量（不能把未校验的表达式放进 SQL）。
+    /// </summary>
+    private static string? ExpandFormula(
+        string formula, List<string> measureAliases, List<string> measureParts,
+        List<ChartSpecMeasure> specMeasures, out string? error)
+    {
+        error = null;
+        var text = formula?.Trim() ?? string.Empty;
+        if (text.Length == 0) { error = "公式为空"; return null; }
+        if (text.Contains(';') || text.Contains("--") || text.Contains("/*")) { error = "公式不能包含分号或注释"; return null; }
+
+        // [[别名]] → 聚合 SQL（AS 之前的部分）。白名单校验先于展开：只看用户写的原文（展开后的聚合里本来就有真实列名）
+        var cleaned = System.Text.RegularExpressions.Regex.Replace(text, @"\[\[[^\[\]]*\]\]", " ");
+        var words = System.Text.RegularExpressions.Regex.Matches(cleaned, @"[A-Za-z_][A-Za-z0-9_]*");
+        foreach (System.Text.RegularExpressions.Match w in words)
+        {
+            if (!FormulaAllowedWords.Contains(w.Value))
+            {
+                error = $"公式里出现了不允许的标识符 \"{w.Value}\"（只能引用度量 [[别名]] 与聚合函数）";
+                return null;
+            }
+        }
+
+        var result = text;
+        var refs = System.Text.RegularExpressions.Regex.Matches(text, @"\[\[([^\[\]]+)\]\]");
+        if (refs.Count == 0) { error = "公式里没有引用任何度量（用 [[度量别名]]）"; return null; }
+        foreach (System.Text.RegularExpressions.Match r in refs)
+        {
+            var refName = r.Groups[1].Value.Trim();
+            var idx = -1;
+            for (var i = 0; i < measureAliases.Count; i++)
+            {
+                if (string.Equals(measureAliases[i], refName, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(SpecAliasOf(specMeasures, measureAliases[i]), refName, StringComparison.OrdinalIgnoreCase))
+                { idx = i; break; }
+            }
+            if (idx < 0) { error = $"引用了不存在的度量 \"[[{refName}]]\""; return null; }
+            var part = measureParts[idx];
+            var asIdx = part.LastIndexOf(" AS ", StringComparison.OrdinalIgnoreCase);
+            var aggSql = asIdx > 0 ? part[..asIdx] : part;
+            result = result.Replace(r.Value, $"({aggSql})");
+        }
+        return result;
+    }
+
+    /// <summary>度量在规格里的展示别名（用于公式引用匹配）</summary>
+    private static string? SpecAliasOf(List<ChartSpecMeasure> specMeasures, string engineAlias)
+        => specMeasures.FirstOrDefault(m => string.Equals(m.Alias, engineAlias, StringComparison.OrdinalIgnoreCase))?.Alias
+           ?? engineAlias;
 
     private static bool IsAcceptableField(string? field, HashSet<string>? allowedFields)
     {

@@ -36,6 +36,13 @@ public class Dataset : BaseEntity
     public string? PermissionFields { get; set; }
 
     /// <summary>
+    /// 行级计算字段（阶段7）：JSON 数组 [{"name":"年龄段","expr":"CASE … END"}]。
+    /// 表达式对同一行的字段做四则/分段/拼接/日期提取（与数据源方言相关），
+    /// 查询时基础 SQL 外包一层 SELECT 使其成为输出列，图表、筛选、参数都能用。
+    /// </summary>
+    public string? CalcFields { get; set; }
+
+    /// <summary>
     /// 关联数据源
     /// </summary>
     public virtual Datasource? Datasource { get; set; }

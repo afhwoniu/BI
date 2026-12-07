@@ -109,6 +109,7 @@ public class BiDbContext : DbContext
             entity.Property(e => e.ParamSchema).HasColumnName("param_schema").HasColumnType("jsonb");
             entity.Property(e => e.Remark).HasColumnName("remark").HasMaxLength(500);
             entity.Property(e => e.PermissionFields).HasColumnName("permission_fields").HasMaxLength(200);
+            entity.Property(e => e.CalcFields).HasColumnName("calc_fields").HasColumnType("jsonb");
             entity.Property(e => e.CreatedAt).HasColumnName("created_at");
             entity.Property(e => e.UpdatedAt).HasColumnName("updated_at");
             entity.HasOne(e => e.Datasource).WithMany(d => d.Datasets).HasForeignKey(e => e.DatasourceId);

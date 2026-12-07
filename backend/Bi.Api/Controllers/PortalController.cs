@@ -283,6 +283,9 @@ public class PortalController : ControllerBase
         {
             var spec = ChartSpecV2Parser.Parse(chart.ConfigJson);
             var allowedFields = BuildChartAllowedFields(chart.Dataset.Fields);
+            var calcBase = Bi.Application.Charts.DatasetCalcFields.Prepare(chart.Dataset, chart.Dataset.Datasource.Type);
+            var datasetSql = calcBase.Sql;
+            foreach (var name in calcBase.Names) allowedFields.Add(name);
             var external = dto.Filters?
                 .Select(f => new ChartFilterSpec { Field = f.Field, Operator = f.Operator, Value = f.Value })
                 .ToList() ?? new List<ChartFilterSpec>();
@@ -309,7 +312,7 @@ public class PortalController : ControllerBase
             if (paramOutcome.HasPending)
                 return Ok(new { code = 0, message = "success", data = new ChartQueryResult { PendingParams = paramOutcome.Pending, SpecJson = ChartSpecV2Parser.Serialize(spec) } });
 
-            var plan = ChartQueryEngine.BuildPlan(spec, chart.Dataset.SqlText, chart.Dataset.Datasource.Type,
+            var plan = ChartQueryEngine.BuildPlan(spec, datasetSql, chart.Dataset.Datasource.Type,
                 external, allowedFields, userId: portalUserId, chartId: chartId, datasourceId: chart.Dataset.Datasource.Id);
 
             // 与图表查询同一道兜底：行级约束必须真的进了这次的查询计划
