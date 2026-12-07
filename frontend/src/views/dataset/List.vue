@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Delete, Plus } from '@element-plus/icons-vue'
 import { formatDateTime } from '@/utils/format'
@@ -30,6 +30,7 @@ function serializeAllFmt(fields: DatasetField[]) {
   }
 }
 import { getDatasourceList, type Datasource } from '@/api/datasource'
+import { getJoinTables, getJoinColumns, joinPreview, joinRecommend, type JoinOutputInput, type JoinPreviewResult } from '@/api/dataset'
 import PermissionFieldSelects, { type PermissionFields } from '@/components/permission/PermissionFieldSelects.vue'
 import { useUserStore } from '@/stores/user'
 
@@ -86,6 +87,117 @@ function buildParamSchema(): string {
     .filter(r => r.field)
     .map(r => ({ key: r.key, field: r.field }))
   return roles.length > 0 ? JSON.stringify({ roles }) : ''
+}
+
+// ---------- 可视化建表（阶段8） ----------
+const defineMode = ref<'sql' | 'join'>('sql')
+const joinTables = ref<Array<{ name: string; comment?: string }>>([])
+const joinMainTable = ref('')
+const joinRelations = ref<Array<{ joinType: 'inner' | 'left'; leftTable: string; leftColumn: string; rightTable: string; rightColumn: string; recommend: Array<{ left: string; right: string }> }>>([])
+const joinOutputs = ref<Record<string, string[]>>({})
+const joinColumnsCache = ref<Map<string, Array<{ name: string; dataType: string }>>>(new Map())
+const joinResult = ref<JoinPreviewResult | null>(null)
+const joinBuilding = ref(false)
+
+const joinTablesForOutputs = computed(() => {
+  const list = [joinMainTable.value, ...joinRelations.value.map(r => r.rightTable)].filter(t => t)
+  return [...new Set(list)]
+})
+const canBuildJoin = computed(() => joinMainTable.value && joinTablesForOutputs.value.some(t => (joinOutputs.value[t] ?? []).length > 0))
+
+// 进入可视化建表（或换了数据源）时加载表清单
+watch([defineMode, () => form.value.datasourceId], async ([mode, dsId]) => {
+  joinTables.value = []
+  joinMainTable.value = ''
+  joinRelations.value = []
+  joinOutputs.value = {}
+  joinResult.value = null
+  joinColumnsCache.value = new Map()
+  if (mode === 'join' && dsId) {
+    try {
+      const res = await getJoinTables(dsId)
+      if (res.code === 0) joinTables.value = res.data || []
+    } catch (e) {
+      console.warn('加载表清单失败', e)
+    }
+  }
+})
+
+async function onJoinMainChange(table: string) {
+  joinRelations.value = []
+  joinOutputs.value = table ? { [table]: (await joinColumnsOfAsync(table)).map(c => c.name) } : {}
+}
+
+function addJoinRelation() {
+  joinRelations.value.push({ joinType: 'left', leftTable: joinMainTable.value, leftColumn: '', rightTable: '', rightColumn: '', recommend: [] })
+}
+
+async function onJoinRelTableChange(rel: { joinType: 'inner' | 'left'; leftTable: string; leftColumn: string; rightTable: string; rightColumn: string; recommend: Array<{ left: string; right: string }> }) {
+  rel.leftColumn = ''
+  rel.rightColumn = ''
+  rel.recommend = []
+  if (!rel.rightTable) return
+  const leftCols = await joinColumnsOfAsync(rel.leftTable)
+  const rightCols = await joinColumnsOfAsync(rel.rightTable)
+  rel.recommend = joinRecommend(leftCols.map(c => c.name), rightCols.map(c => c.name))
+  if (rel.recommend.length === 1) {
+    rel.leftColumn = rel.recommend[0].left
+    rel.rightColumn = rel.recommend[0].right
+  }
+  // 新表的输出列默认全选
+  if (!joinOutputs.value[rel.rightTable]) joinOutputs.value[rel.rightTable] = rightCols.map(c => c.name)
+}
+
+function applyRecommend(rel: { leftColumn: string; rightColumn: string }, r0: { left: string; right: string }) {
+  rel.leftColumn = r0.left
+  rel.rightColumn = r0.right
+}
+
+function joinColumnsOf(table: string) {
+  return joinColumnsCache.value.get(table) ?? []
+}
+
+async function joinColumnsOfAsync(table: string): Promise<Array<{ name: string; dataType: string }>> {
+  if (joinColumnsCache.value.has(table)) return joinColumnsCache.value.get(table)!
+  const res = await getJoinColumns(form.value.datasourceId, table)
+  const cols = res.code === 0 ? (res.data || []) : []
+  joinColumnsCache.value.set(table, cols)
+  return cols
+}
+
+async function buildJoin() {
+  if (!form.value.datasourceId) {
+    ElMessage.warning('请先选择数据源')
+    return
+  }
+  joinBuilding.value = true
+  try {
+    const outputs: JoinOutputInput[] = []
+    for (const t of joinTablesForOutputs.value) {
+      for (const c of joinOutputs.value[t] ?? []) outputs.push({ table: t, column: c })
+    }
+    const res = await joinPreview(form.value.datasourceId, {
+      tables: joinTablesForOutputs.value,
+      relations: joinRelations.value.map(r => ({ joinType: r.joinType, leftTable: r.leftTable, leftColumn: r.leftColumn, rightTable: r.rightTable, rightColumn: r.rightColumn })),
+      outputs
+    })
+    if (res.code === 0 && res.data) {
+      joinResult.value = res.data
+      // 生成成功即填入 sqlText（预览数据/保存都用它）；可视化区保留可继续调整
+      form.value.sqlText = res.data.sql
+    } else {
+      ElMessage.error(res.message || '关联配置不完整')
+    }
+  } finally {
+    joinBuilding.value = false
+  }
+}
+
+function useJoinSql() {
+  if (!joinResult.value?.sql) return
+  form.value.sqlText = joinResult.value.sql
+  defineMode.value = 'sql'
+  ElMessage.success('已把关联 SQL 填入定义，可直接保存数据集')
 }
 
 // ---------- 计算字段（阶段7） ----------
@@ -364,7 +476,77 @@ async function handleSave() {
             </el-form-item>
           </el-col>
         </el-row>
-        <el-form-item label="SQL语句" required>
+        <el-form-item label="定义方式">
+          <el-radio-group v-model="defineMode">
+            <el-radio-button value="sql">编写 SQL</el-radio-button>
+            <el-radio-button value="join">可视化建表（表关联）</el-radio-button>
+          </el-radio-group>
+        </el-form-item>
+        <el-form-item v-if="defineMode === 'join'" label="表关联">
+          <div class="join-box" v-loading="joinBuilding">
+            <div class="join-section">
+              <span class="join-label">主表</span>
+              <el-select v-model="joinMainTable" size="small" filterable placeholder="选择主表" style="width: 260px" @change="onJoinMainChange">
+                <el-option v-for="t in joinTables" :key="t.name" :label="t.name" :value="t.name" />
+              </el-select>
+            </div>
+
+            <div v-for="(rel, i) in joinRelations" :key="i" class="join-section">
+              <span class="join-label">关联 {{ i + 1 }}</span>
+              <div class="join-row">
+                <el-select v-model="rel.joinType" size="small" style="width: 90px">
+                  <el-option label="LEFT" value="left" />
+                  <el-option label="INNER" value="inner" />
+                </el-select>
+                <el-select v-model="rel.rightTable" size="small" filterable placeholder="关联表" style="width: 180px" @change="onJoinRelTableChange(rel)">
+                  <el-option v-for="t in joinTables" :key="t.name" :label="t.name" :value="t.name" />
+                </el-select>
+                <el-select v-model="rel.leftColumn" size="small" filterable placeholder="本方列" style="width: 150px">
+                  <el-option v-for="c in joinColumnsOf(rel.leftTable)" :key="c.name" :label="c.name" :value="c.name" />
+                </el-select>
+                <span class="join-eq">=</span>
+                <el-select v-model="rel.rightColumn" size="small" filterable placeholder="对方列" style="width: 150px">
+                  <el-option v-for="c in joinColumnsOf(rel.rightTable)" :key="c.name" :label="c.name" :value="c.name" />
+                </el-select>
+                <el-icon class="calc-rm" @click="joinRelations.splice(i, 1)"><Delete /></el-icon>
+              </div>
+              <div v-if="rel.recommend.length" class="join-recommend">
+                推荐关联：
+                <el-tag v-for="r0 in rel.recommend" :key="r0.left + '=' + r0.right" size="small" class="join-rec-tag"
+                        @click="applyRecommend(rel, r0)">{{ r0.left }} = {{ r0.right }}</el-tag>
+              </div>
+            </div>
+            <el-button v-if="joinMainTable" size="small" :icon="Plus" @click="addJoinRelation">添加关联表</el-button>
+
+            <div v-if="joinTablesForOutputs.length > 0" class="join-section">
+              <span class="join-label">输出列</span>
+              <div v-for="t in joinTablesForOutputs" :key="t" class="join-output-group">
+                <div class="join-output-title">{{ t }}</div>
+                <el-checkbox-group v-model="joinOutputs[t]" class="join-output-cols">
+                  <el-checkbox v-for="c in joinColumnsOf(t)" :key="c.name" :value="c.name" size="small">{{ c.name }}</el-checkbox>
+                </el-checkbox-group>
+              </div>
+            </div>
+
+            <div class="join-actions">
+              <el-button type="primary" size="small" :loading="joinBuilding" :disabled="!canBuildJoin" @click="buildJoin">生成并预览</el-button>
+              <el-button v-if="joinResult" size="small" type="success" @click="useJoinSql">使用此 SQL（{{ joinResult.totalRows }} 行样例）</el-button>
+            </div>
+            <el-alert v-for="(w, i) in joinResult?.warnings || []" :key="i" type="warning" :closable="false" style="margin-top:6px" :title="w" />
+            <el-input v-if="joinResult" :model-value="joinResult.sql" type="textarea" :rows="3" readonly style="margin-top:6px;font-family:monospace" />
+            <div v-if="joinResult && joinResult.rows.length > 0" class="join-preview">
+              <table class="join-preview-table">
+                <thead><tr><th v-for="c in joinResult.columns" :key="c">{{ c }}</th></tr></thead>
+                <tbody>
+                  <tr v-for="(row, ri) in joinResult.rows.slice(0, 8)" :key="ri">
+                    <td v-for="c in joinResult.columns" :key="c">{{ row[c] }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </el-form-item>
+        <el-form-item v-else label="SQL语句" required>
           <el-input v-model="form.sqlText" type="textarea" :rows="6" placeholder="SELECT * FROM ..." />
           <div style="margin-top: 8px;">
             <el-button size="small" :loading="previewing" @click="handlePreview">预览数据</el-button>
@@ -512,6 +694,20 @@ h4 { margin: 0 0 8px 0; font-size: 14px; color: #606266; }
 .calc-row .calc-rm { margin-top: 6px; cursor: pointer; color: #909399; }
 .calc-row .calc-rm:hover { color: #f56c6c; }
 .calc-actions { display: flex; gap: 8px; margin-top: 4px; }
+.join-box { width: 100%; border: 1px solid #ebeef5; border-radius: 6px; padding: 10px; }
+.join-section { margin-bottom: 10px; }
+.join-label { display: inline-block; width: 70px; font-size: 13px; color: #606266; }
+.join-row { display: flex; align-items: center; gap: 8px; }
+.join-eq { color: #909399; }
+.join-recommend { margin-top: 6px; font-size: 12px; color: #909399; }
+.join-rec-tag { cursor: pointer; margin-right: 4px; }
+.join-output-group { margin-bottom: 6px; }
+.join-output-title { font-size: 12px; color: #909399; margin-bottom: 2px; }
+.join-output-cols { display: flex; flex-wrap: wrap; }
+.join-actions { display: flex; gap: 8px; margin-top: 8px; }
+.join-preview { margin-top: 8px; overflow: auto; max-height: 220px; border: 1px solid #ebeef5; border-radius: 4px; }
+.join-preview-table { border-collapse: collapse; font-size: 12px; min-width: 100%; }
+.join-preview-table th, .join-preview-table td { border: 1px solid #ebeef5; padding: 4px 8px; white-space: nowrap; }
 .param-key { font-size: 12px; color: #606266; width: 110px; white-space: nowrap; }
 .field-hint { font-size: 12px; color: #909399; margin: 0 0 8px 0; }
 </style>

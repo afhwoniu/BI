@@ -111,6 +111,48 @@ public class DatasetPreviewDto
 /// <summary>
 /// 预览结果
 /// </summary>
+/// <summary>可视化表关联预览请求（阶段8）</summary>
+public class JoinPreviewRequest
+{
+    public long DatasourceId { get; set; }
+
+    /// <summary>关联的表（首表为主表，最多 5 张）</summary>
+    public List<string> Tables { get; set; } = new();
+
+    /// <summary>关联（从主表出发逐级添加）</summary>
+    public List<JoinRelationDto> Relations { get; set; } = new();
+
+    /// <summary>输出列</summary>
+    public List<JoinOutputDto> Outputs { get; set; } = new();
+}
+
+public class JoinRelationDto
+{
+    /// <summary>inner / left</summary>
+    public string JoinType { get; set; } = "left";
+    public string LeftTable { get; set; } = string.Empty;
+    public string LeftColumn { get; set; } = string.Empty;
+    public string RightTable { get; set; } = string.Empty;
+    public string RightColumn { get; set; } = string.Empty;
+}
+
+public class JoinOutputDto
+{
+    public string Table { get; set; } = string.Empty;
+    public string Column { get; set; } = string.Empty;
+    public string? Alias { get; set; }
+}
+
+/// <summary>关联预览结果：生成的 SQL（保存为数据集的 sql_text）+ 输出列 + 提示 + 试运行样例</summary>
+public class JoinPreviewResult
+{
+    public string Sql { get; set; } = string.Empty;
+    public List<string> Columns { get; set; } = new();
+    public List<string> Warnings { get; set; } = new();
+    public List<Dictionary<string, object?>> Rows { get; set; } = new();
+    public int TotalRows { get; set; }
+}
+
 public class DatasetPreviewResult
 {
     // 复用 SchemaService 的列信息类型：API 层再定义同名 ColumnInfo 会让 Swagger 的 schemaId 冲突

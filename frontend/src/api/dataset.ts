@@ -161,3 +161,54 @@ export interface CalcField {
 export function getDatasetValues(id: number, field: string, max = 200) {
   return request.get<string[]>(`/dataset/${id}/values/${encodeURIComponent(field)}`, { params: { max } })
 }
+
+// ---------- 可视化表关联（阶段8） ----------
+export interface JoinRelationInput {
+  joinType: 'inner' | 'left'
+  leftTable: string
+  leftColumn: string
+  rightTable: string
+  rightColumn: string
+}
+
+export interface JoinOutputInput {
+  table: string
+  column: string
+  alias?: string
+}
+
+export interface JoinPreviewResult {
+  sql: string
+  columns: string[]
+  warnings: string[]
+  rows: Record<string, any>[]
+  totalRows: number
+}
+
+export function getJoinTables(datasourceId: number) {
+  return request.get<Array<{ name: string; comment?: string }>>(`/dataset/join/tables`, { params: { datasourceId } })
+}
+
+export function getJoinColumns(datasourceId: number, table: string) {
+  return request.get<Array<{ name: string; dataType: string }>>(`/dataset/join/columns`, { params: { datasourceId, table } })
+}
+
+export function joinPreview(datasourceId: number, body: { tables: string[]; relations: JoinRelationInput[]; outputs: JoinOutputInput[] }) {
+  return request.post<JoinPreviewResult>(`/dataset/join/preview`, { datasourceId, ...body })
+}
+
+/** 同名列推荐（忽略大小写；跳过 id/时间戳等通用审计列）——与后端 JoinSqlBuilder.RecommendRelations 同一套规则 */
+export function joinRecommend(leftColumns: string[], rightColumns: string[]): Array<{ left: string; right: string }> {
+  const generic = new Set(['id', 'created_at', 'updated_at', 'isdeleted', 'is_deleted', 'createdby', 'created_by', 'remark', 'sortorder', 'sort_order'])
+  const result: Array<{ left: string; right: string }> = []
+  const used = new Set<string>()
+  for (const lc of leftColumns) {
+    if (generic.has(lc.toLowerCase())) continue
+    const rc = rightColumns.find(c => c.toLowerCase() === lc.toLowerCase() && !generic.has(c.toLowerCase()))
+    if (rc !== undefined && !used.has(lc.toLowerCase())) {
+      result.push({ left: lc, right: rc })
+      used.add(lc.toLowerCase())
+    }
+  }
+  return result
+}

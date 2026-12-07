@@ -109,7 +109,116 @@ public partial class DatasetController : ControllerBase
         => string.IsNullOrWhiteSpace(paramSchema) ? null : DatasetParamMap.Validate(paramSchema);
 
     /// <summary>
-    /// 计算字段校验（阶段7）：静态校验（名称/表达式）→ 按数据源试运行（未知列、类型错误在这里暴露）→ 与实际输出列重名检查。
+    // ---------- 可视化表关联（阶段8） ----------
+
+    /// <summary>数据源里的表清单（可视化建表用）</summary>
+    [HttpGet("join/tables")]
+    public async Task<ActionResult<ApiResponse<List<object>>>> GetJoinTables([FromQuery] long datasourceId)
+    {
+        var datasource = await _db.Datasources.FindAsync(datasourceId);
+        if (datasource == null) return Ok(ApiResponse<List<object>>.Fail("数据源不存在", 404));
+        try
+        {
+            var tables = await _schemaService.GetTablesAsync(datasourceId);
+            return Ok(ApiResponse<List<object>>.Success(tables.Select(t => new { name = t.Name, comment = t.Comment }).Cast<object>().ToList()));
+        }
+        catch (Exception ex)
+        {
+            return Ok(ApiResponse<List<object>>.Fail($"读取表清单失败: {ex.Message}"));
+        }
+    }
+
+    /// <summary>某张表的列清单（可视化建表用）</summary>
+    [HttpGet("join/columns")]
+    public async Task<ActionResult<ApiResponse<List<object>>>> GetJoinColumns([FromQuery] long datasourceId, [FromQuery] string table)
+    {
+        if (!SqlIdentifier.IsValidName(table ?? string.Empty))
+            return Ok(ApiResponse<List<object>>.Fail("表名不合法"));
+        try
+        {
+            var columns = await _schemaService.GetColumnsAsync(datasourceId, table);
+            return Ok(ApiResponse<List<object>>.Success(columns.Select(c => new { name = c.Name, dataType = c.DataType }).Cast<object>().ToList()));
+        }
+        catch (Exception ex)
+        {
+            return Ok(ApiResponse<List<object>>.Fail($"读取列失败: {ex.Message}"));
+        }
+    }
+
+    /// <summary>关联预览：校验配置、生成 SQL、试运行 50 行。保存时前端把生成的 SQL 作为数据集的 sql_text（普通 SQL 数据集）。</summary>
+    [HttpPost("join/preview")]
+    public async Task<ActionResult<ApiResponse<JoinPreviewResult>>> JoinPreview([FromBody] JoinPreviewRequest dto)
+    {
+        var datasource = await _db.Datasources.FindAsync(dto?.DatasourceId ?? 0);
+        if (datasource == null) return Ok(ApiResponse<JoinPreviewResult>.Fail("数据源不存在", 404));
+
+        var def = new JoinDefinition
+        {
+            Tables = (dto?.Tables ?? new()).Select(t => new JoinTableRef(t)).ToList(),
+            Relations = (dto?.Relations ?? new()).Select(r => new JoinRelation
+            {
+                JoinType = r.JoinType, LeftTable = r.LeftTable, LeftColumn = r.LeftColumn,
+                RightTable = r.RightTable, RightColumn = r.RightColumn
+            }).ToList(),
+            Outputs = (dto?.Outputs ?? new()).Select(o => new JoinOutputColumn { Table = o.Table, Column = o.Column, Alias = o.Alias }).ToList()
+        };
+
+        // JoinSqlBuilder 的元数据回调是同步签名：预先把关联涉及的表列取好
+        var tableColumns = new Dictionary<string, IReadOnlyCollection<string>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var table in def.Tables.Select(t => t.Table).Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            try
+            {
+                var columns = await _schemaService.GetColumnsAsync(datasource.Id, table);
+                tableColumns[table] = columns.Select(c => c.Name).ToList();
+            }
+            catch
+            {
+                tableColumns[table] = Array.Empty<string>();
+            }
+        }
+        IReadOnlyCollection<string> columnsOf(string table)
+            => tableColumns.TryGetValue(table, out var cols) ? cols : Array.Empty<string>();
+
+        var build = JoinSqlBuilder.Build(def, columnsOf, datasource.Type);
+        var result = new JoinPreviewResult
+        {
+            Sql = build.Sql,
+            Columns = build.Columns,
+            Warnings = build.Warnings
+        };
+        if (string.IsNullOrWhiteSpace(build.Sql))
+            return Ok(ApiResponse<JoinPreviewResult>.Fail(build.Warnings.FirstOrDefault() ?? "关联配置不完整"));
+
+        try
+        {
+            var probe = BusinessSqlLimiter.Apply(build.Sql, datasource.Type, 50, BusinessRowLimitMode.Append);
+            var data = await _sqlGateway.ExecuteAsync(new BusinessQueryRequest
+            {
+                Sql = probe,
+                MaxRows = 50,
+                DatasourceType = datasource.Type,
+                ConnString = datasource.ConnString,
+                DatasourceId = datasource.Id,
+                Purpose = "JoinPreview",
+                UserId = CurrentUser.Id(HttpContext)
+            }, HttpContext.RequestAborted);
+            result.Rows = data.Rows;
+            result.TotalRows = data.Rows.Count;
+        }
+        catch (BusinessSqlRejectException ex)
+        {
+            return Ok(ApiResponse<JoinPreviewResult>.Fail($"关联 SQL 执行失败：{ex.Message}"));
+        }
+        catch (Exception ex)
+        {
+            return Ok(ApiResponse<JoinPreviewResult>.Fail($"关联 SQL 执行失败: {ex.Message}"));
+        }
+        return Ok(ApiResponse<JoinPreviewResult>.Success(result));
+    }
+
+    /// <summary>
+    /// 行级计算字段校验（阶段7）：静态校验（名称/表达式）→ 按数据源试运行（未知列、类型错误在这里暴露）→ 与实际输出列重名检查。
     /// 试运行经统一网关（只读、超时、审计）。
     /// </summary>
     private async Task<string?> ValidateCalcFieldsAsync(string? calcFields, string sqlText, long datasourceId)
