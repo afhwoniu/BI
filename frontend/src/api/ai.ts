@@ -475,3 +475,28 @@ export function generateWordOutline(data: WordOutlineRequest) {
 export function generateWordFile(data: WordGenerateRequest) {
   return request.post<string>('/ai/word/generate', data, { timeout: 60000 })
 }
+
+// ---------- 阶段9 AI 加持：基于数据集的智能问数（AI 产出 ChartSpec，查询走图表引擎同一套权限） ----------
+
+export interface ChartRecommendation {
+  chartType: string
+  reason: string
+  confidence: number
+}
+
+export interface AiDatasetChatResult {
+  specJson: string
+  result: import('./chart').ChartQueryResult
+  recommendation?: ChartRecommendation
+  notes?: string[] | null
+}
+
+/** 数据集智能问数：自然语言 → ChartSpec + 查询结果；传 currentSpecJson 即"自然语言改图" */
+export function aiDatasetChat(datasetId: number, question: string, currentSpecJson?: string) {
+  return request.post<AiDatasetChatResult>('/ai/dataset-chat', { datasetId, question, currentSpecJson }, { timeout: 120000 })
+}
+
+/** 一句话生成分析面板：AI 从多个角度生成 2-4 个图表并创建面板（需要面板设计权限） */
+export function aiDatasetPanel(datasetId: number, question: string, title?: string) {
+  return request.post<{ panelId: number; panelName: string; chartIds: number[] }>('/ai/dataset-panel', { datasetId, question, title }, { timeout: 180000 })
+}

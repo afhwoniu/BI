@@ -11,6 +11,7 @@ import { getDatasourceList, type Datasource } from '@/api/datasource'
 import PermissionFieldSelects, { type PermissionFields } from '@/components/permission/PermissionFieldSelects.vue'
 import { getChartDetail, createChart, updateChart, previewChart, type ChartQueryResult } from '@/api/chart'
 import ChartRenderer, { type ChartTypeV2 } from '@/components/chart/ChartRenderer.vue'
+import { aiDatasetChat } from '@/api/ai'
 import { useUserStore } from '@/stores/user'
 
 const route = useRoute()
@@ -87,6 +88,43 @@ const grainOptions = [
   { label: '周', value: 'week' },
   { label: '日', value: 'day' }
 ]
+
+// ---------- AI 智能配图（阶段9） ----------
+const aiQuestion = ref('')
+const aiLoading = ref(false)
+const aiHint = ref('')
+
+async function aiApply() {
+  if (!form.value.datasetId || !aiQuestion.value.trim()) return
+  aiLoading.value = true
+  aiHint.value = ''
+  try {
+    const currentSpec = spec.value.measures.length > 0 ? JSON.stringify(spec.value) : undefined
+    const res = await aiDatasetChat(form.value.datasetId, aiQuestion.value.trim(), currentSpec)
+    if (res.code === 0 && res.data) {
+      const applied = normalizeSpec(JSON.parse(res.data.specJson))
+      spec.value = applied
+      if (res.data.recommendation?.chartType) {
+        form.value.chartType = res.data.recommendation.chartType
+        aiHint.value = `已应用 AI 定义；按数据特征推荐图表类型：${form.value.chartType}（${res.data.recommendation.reason}）`
+      } else {
+        aiHint.value = '已应用 AI 定义'
+      }
+      if (res.data.notes?.length) aiHint.value += '；' + res.data.notes.join('；')
+      markDirty()
+      schedulePreview()
+    } else {
+      aiHint.value = ''
+      ElMessage.error(res.message || 'AI 生成失败')
+    }
+  } catch (e) {
+    aiHint.value = ''
+    ElMessage.error('AI 生成失败')
+    console.error(e)
+  } finally {
+    aiLoading.value = false
+  }
+}
 
 // ---------- 点击行为（阶段6） ----------
 const clickAction = computed({
@@ -1201,6 +1239,23 @@ const enableCompare = computed({
                   <div class="hint" style="margin-top:6px">需要在面板/查询中给出该日期字段的范围筛选后，同环比才会计算。</div>
                 </template>
                 <div v-else class="hint">启用后，KPI 卡显示本期值与环比/同比箭头，趋势图叠加同比/环比虚线。</div>
+              </el-tab-pane>
+
+              <el-tab-pane label="AI 配图" name="aicfg">
+                <el-form-item label="描述想要的图表">
+                  <el-input
+                    v-model="aiQuestion"
+                    type="textarea"
+                    :rows="3"
+                    placeholder="例如：各科室费用构成；按月看门诊人次趋势；只看内科的人均费用"
+                  />
+                </el-form-item>
+                <el-button type="primary" size="small" :loading="aiLoading" :disabled="!form.datasetId || !aiQuestion.trim()"
+                           style="width:100%" @click="aiApply">
+                  {{ aiLoading ? 'AI 生成中…' : (spec.measures.length > 0 ? 'AI 按描述调整当前图表' : 'AI 生成图表定义') }}
+                </el-button>
+                <div v-if="aiHint" class="hint" style="margin-top:6px">{{ aiHint }}</div>
+                <div class="hint">AI 只产出图表定义（字段/聚合/筛选），查询与数据权限和手工图表完全一致；生成后可继续手动微调并保存。</div>
               </el-tab-pane>
 
               <el-tab-pane label="点击行为" name="click">

@@ -1,12 +1,51 @@
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { getPanelList, deletePanel, type Panel } from '@/api/panel'
+import { getDatasetList } from '@/api/dataset'
+import { aiDatasetPanel } from '@/api/ai'
 import { formatDateTime } from '@/utils/format'
 import { useUserStore } from '@/stores/user'
 
 const router = useRouter()
+// ---------- AI 生成面板（阶段9） ----------
+const aiPanelVisible = ref(false)
+const aiPanelLoading = ref(false)
+const aiPanelDatasetId = ref<number | null>(null)
+const aiPanelQuestion = ref('')
+const aiPanelTitle = ref('')
+const aiPanelDatasets = ref<Array<{ id: number; name: string }>>([])
+
+watch(aiPanelVisible, async v => {
+  if (v && aiPanelDatasets.value.length === 0) {
+    try {
+      const res = await getDatasetList()
+      if (res.code === 0) aiPanelDatasets.value = (res.data || []).map(d => ({ id: d.id, name: d.name }))
+    } catch (e) { console.error(e) }
+  }
+})
+
+async function handleAiPanel() {
+  if (!aiPanelDatasetId.value || !aiPanelQuestion.value.trim()) return
+  aiPanelLoading.value = true
+  try {
+    const res = await aiDatasetPanel(aiPanelDatasetId.value, aiPanelQuestion.value.trim(), aiPanelTitle.value.trim() || undefined)
+    if (res.code === 0 && res.data) {
+      ElMessage.success(`已生成面板「${res.data.panelName}」（${res.data.chartIds.length} 个图表）`)
+      aiPanelVisible.value = false
+      loadList()
+    } else {
+      ElMessage.error(res.message || 'AI 生成面板失败')
+    }
+  } catch (e) {
+    console.error(e)
+    ElMessage.error('AI 生成面板失败')
+  } finally {
+    aiPanelLoading.value = false
+  }
+}
+
 // 新建/设计/删除是设计动作，没有面板设计权限的账号（查看者）不显示入口
 const userStore = useUserStore()
 const canDesign = computed(() => userStore.can('panel.design'))
@@ -67,9 +106,33 @@ async function handleDelete(row: Panel) {
       <template #header>
         <div class="card-header">
           <span>分析面板</span>
+          <el-button v-if="canDesign" @click="aiPanelVisible = true">AI 生成面板</el-button>
           <el-button v-if="canDesign" type="primary" @click="goDesign()">新建面板</el-button>
         </div>
       </template>
+      <!-- AI 生成面板（阶段9） -->
+      <el-dialog v-model="aiPanelVisible" title="AI 生成分析面板" width="520px">
+        <el-form label-position="top" size="small">
+          <el-form-item label="数据集" required>
+            <el-select v-model="aiPanelDatasetId" filterable placeholder="选择数据集" style="width:100%">
+              <el-option v-for="d in aiPanelDatasets" :key="d.id" :label="d.name" :value="d.id" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="想要的分析" required>
+            <el-input v-model="aiPanelQuestion" type="textarea" :rows="3" placeholder="例如：门诊费用的科室构成、月度趋势和Top医生" />
+          </el-form-item>
+          <el-form-item label="面板名称（可选）">
+            <el-input v-model="aiPanelTitle" placeholder="不填按主题自动命名" />
+          </el-form-item>
+        </el-form>
+        <template #footer>
+          <el-button @click="aiPanelVisible = false">取消</el-button>
+          <el-button type="primary" :loading="aiPanelLoading" :disabled="!aiPanelDatasetId || !aiPanelQuestion.trim()" @click="handleAiPanel">
+            {{ aiPanelLoading ? 'AI 生成中…' : '生成面板' }}
+          </el-button>
+        </template>
+      </el-dialog>
+
       <el-table :data="list" v-loading="loading" stripe>
         <el-table-column prop="name" label="名称" />
         <el-table-column prop="panelType" label="类型" width="120">
