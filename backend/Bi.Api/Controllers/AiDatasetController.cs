@@ -147,6 +147,7 @@ public class AiDatasetController : ControllerBase
                 ChartType = chartType,
                 ConfigJson = ChartSpecV2Parser.Serialize(spec),
                 Remark = "AI生成分析面板",
+                Category = Chart.AiGeneratedCategory,
                 CreatedAt = now,
                 UpdatedAt = now
             };

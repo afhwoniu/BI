@@ -58,6 +58,7 @@ public class ChartController : ControllerBase
                 DatasetName = c.Dataset != null ? c.Dataset.Name : null,
                 ChartType = c.ChartType,
                 Remark = c.Remark,
+                Category = c.Category,
                 UpdatedAt = c.UpdatedAt,
                 CreatedAt = c.CreatedAt
             })
@@ -88,6 +89,7 @@ public class ChartController : ControllerBase
             ChartType = chart.ChartType,
             ConfigJson = chart.ConfigJson,
             Remark = chart.Remark,
+            Category = chart.Category,
             CreatedAt = chart.CreatedAt,
             Fields = chart.Dataset?.Fields.OrderBy(f => f.SortOrder).Select(f => new DatasetFieldDto
             {
@@ -116,6 +118,7 @@ public class ChartController : ControllerBase
             ChartType = dto.ChartType,
             ConfigJson = dto.ConfigJson,
             Remark = dto.Remark,
+            Category = NormalizeCategory(dto.Category),
             CreatedAt = DateTime.UtcNow,
             UpdatedAt = DateTime.UtcNow
         };
@@ -167,6 +170,59 @@ public class ChartController : ControllerBase
         _db.Charts.Remove(entity);
         await _db.SaveChangesAsync();
         await _cacheService.ClearChartCacheAsync(id);
+        return Ok(ApiResponse<bool>.Success(true));
+    }
+
+    /// <summary>分类名规范化：去首尾空白，空串按"未分类"（null）处理</summary>
+    private static string? NormalizeCategory(string? category)
+    {
+        var trimmed = category?.Trim();
+        return string.IsNullOrEmpty(trimmed) ? null : trimmed;
+    }
+
+    /// <summary>
+    /// 批量归类（图表管理里勾选后"移动到分类"；分类名留空 = 移出分类）。
+    /// 只改分类、不动更新时间：列表按更新时间排序，归个类不应该让图表跑到最前面。
+    /// </summary>
+    [HasPermission(PermissionCodes.ChartDesign)]
+    [HttpPut("category/assign")]
+    public async Task<ActionResult<ApiResponse<bool>>> AssignCategory([FromBody] ChartCategoryAssignDto dto)
+    {
+        var ids = dto.Ids?.Distinct().ToList() ?? new List<long>();
+        if (ids.Count == 0)
+            return Ok(ApiResponse<bool>.Fail("没有选择图表"));
+
+        var category = NormalizeCategory(dto.Category);
+        if (category != null && category.Length > 50)
+            return Ok(ApiResponse<bool>.Fail("分类名称最多 50 个字"));
+
+        var charts = await _db.Charts.Where(c => ids.Contains(c.Id)).ToListAsync();
+        foreach (var chart in charts)
+            chart.Category = category;
+        await _db.SaveChangesAsync();
+        return Ok(ApiResponse<bool>.Success(true));
+    }
+
+    /// <summary>
+    /// 分类改名：该分类下的图表全部改到新名称（新名称已存在时就合并进那个分类）。
+    /// </summary>
+    [HasPermission(PermissionCodes.ChartDesign)]
+    [HttpPut("category/rename")]
+    public async Task<ActionResult<ApiResponse<bool>>> RenameCategory([FromBody] ChartCategoryRenameDto dto)
+    {
+        var from = NormalizeCategory(dto.From);
+        var to = NormalizeCategory(dto.To);
+        if (from == null || to == null)
+            return Ok(ApiResponse<bool>.Fail("请填写原分类名和新分类名"));
+        if (to.Length > 50)
+            return Ok(ApiResponse<bool>.Fail("分类名称最多 50 个字"));
+        if (string.Equals(from, to, StringComparison.Ordinal))
+            return Ok(ApiResponse<bool>.Success(true));
+
+        var charts = await _db.Charts.Where(c => c.Category == from).ToListAsync();
+        foreach (var chart in charts)
+            chart.Category = to;
+        await _db.SaveChangesAsync();
         return Ok(ApiResponse<bool>.Success(true));
     }
 

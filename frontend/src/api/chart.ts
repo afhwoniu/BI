@@ -8,6 +8,8 @@ export interface Chart {
   datasetName?: string
   chartType: string
   remark?: string
+  /** 所属分类（空 = 未分类） */
+  category?: string | null
   createdAt: string
   updatedAt: string
 }
@@ -20,6 +22,7 @@ export interface ChartDetail {
   chartType: string
   configJson: string
   remark?: string
+  category?: string | null
   createdAt: string
   fields: DatasetField[]
 }
@@ -30,9 +33,12 @@ export interface ChartCreate {
   chartType: string
   configJson: string
   remark?: string
+  /** 所属分类（空 = 未分类）。更新接口不带分类，改分类走 assignChartCategory */
+  category?: string | null
 }
 
-export interface ChartUpdate extends ChartCreate {}
+/** 更新图表：不含分类，避免老页面保存时把分类清空 */
+export type ChartUpdate = Omit<ChartCreate, 'category'>
 
 export interface FilterCondition {
   field: string
@@ -162,4 +168,15 @@ export function getChartDetailRows(id: number, dto: { params?: ChartParam[]; fil
 // 图表被引用位置
 export function getChartUsages(id: number) {
   return request.get<ChartUsage[]>(`/chart/${id}/usages`)
+}
+
+// 批量归类：分类名留空 = 移出分类。只改分类，不动图表定义。
+// 错误由调用方提示（旧版本后端没有这个接口，返回 404，要提示"重启后端"而不是笼统的请求失败）
+export function assignChartCategory(ids: number[], category?: string | null) {
+  return request.put<boolean>('/chart/category/assign', { ids, category: category ?? null }, { skipErrorToast: true })
+}
+
+// 分类改名：该分类下的图表全部改到新名称
+export function renameChartCategory(from: string, to: string) {
+  return request.put<boolean>('/chart/category/rename', { from, to }, { skipErrorToast: true })
 }

@@ -1823,7 +1823,8 @@ public class AiController : ControllerBase
                 DatasetId = dataset.Id,
                 ChartType = chartType,
                 ConfigJson = configJson,
-                Remark = "由AI智能分析自动生成"
+                Remark = "由AI智能分析自动生成",
+                Category = Domain.Entities.Chart.AiGeneratedCategory
             };
             _db.Charts.Add(chart);
             await _db.SaveChangesAsync();

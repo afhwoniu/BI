@@ -150,6 +150,7 @@ public class BiDbContext : DbContext
             entity.Property(e => e.ChartType).HasColumnName("chart_type").HasMaxLength(50).IsRequired();
             entity.Property(e => e.ConfigJson).HasColumnName("config_json").HasColumnType("jsonb").IsRequired();
             entity.Property(e => e.Remark).HasColumnName("remark").HasMaxLength(500);
+            entity.Property(e => e.Category).HasColumnName("category").HasMaxLength(100);
             entity.Property(e => e.CreatedAt).HasColumnName("created_at");
             entity.Property(e => e.UpdatedAt).HasColumnName("updated_at");
             entity.HasOne(e => e.Dataset).WithMany(d => d.Charts).HasForeignKey(e => e.DatasetId);

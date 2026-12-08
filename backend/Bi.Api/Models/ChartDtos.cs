@@ -12,6 +12,8 @@ public class ChartDto
     public string? DatasetName { get; set; }
     public string ChartType { get; set; } = "bar";
     public string? Remark { get; set; }
+    /// <summary>所属分类（空 = 未分类）</summary>
+    public string? Category { get; set; }
     public DateTime CreatedAt { get; set; }
     public DateTime UpdatedAt { get; set; }
 }
@@ -28,6 +30,7 @@ public class ChartDetailDto
     public string ChartType { get; set; } = "bar";
     public string ConfigJson { get; set; } = "{}";
     public string? Remark { get; set; }
+    public string? Category { get; set; }
     public DateTime CreatedAt { get; set; }
     /// <summary>
     /// 数据集字段列表
@@ -45,10 +48,12 @@ public class ChartCreateDto
     public string ChartType { get; set; } = "bar";
     public string ConfigJson { get; set; } = "{}";
     public string? Remark { get; set; }
+    public string? Category { get; set; }
 }
 
 /// <summary>
-/// 更新图表请求
+/// 更新图表请求。
+/// 不含分类：改分类只走"批量归类"接口——这样老版本前端保存图表时不会把分类清空。
 /// </summary>
 public class ChartUpdateDto
 {
@@ -57,6 +62,20 @@ public class ChartUpdateDto
     public string ChartType { get; set; } = "bar";
     public string ConfigJson { get; set; } = "{}";
     public string? Remark { get; set; }
+}
+
+/// <summary>批量归类：分类名留空 = 移出分类</summary>
+public class ChartCategoryAssignDto
+{
+    public List<long> Ids { get; set; } = new();
+    public string? Category { get; set; }
+}
+
+/// <summary>分类改名：该分类下的图表全部改到新名称</summary>
+public class ChartCategoryRenameDto
+{
+    public string From { get; set; } = string.Empty;
+    public string To { get; set; } = string.Empty;
 }
 
 /// <summary>

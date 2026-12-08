@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, onMounted } from 'vue'
 import { useRoute, useRouter, onBeforeRouteLeave } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Close, Delete, Edit as EditIcon, Plus, Rank, Search, MagicStick, DArrowLeft, DArrowRight } from '@element-plus/icons-vue'
@@ -9,8 +9,10 @@ import {
 } from '@/api/dataset'
 import { getDatasourceList, type Datasource } from '@/api/datasource'
 import PermissionFieldSelects, { type PermissionFields } from '@/components/permission/PermissionFieldSelects.vue'
-import { getChartDetail, createChart, updateChart, previewChart, type ChartQueryResult } from '@/api/chart'
-import ChartRenderer, { type ChartTypeV2 } from '@/components/chart/ChartRenderer.vue'
+import { getChartDetail, getChartList, createChart, updateChart, previewChart, assignChartCategory, type ChartQueryResult } from '@/api/chart'
+import ChartRenderer from '@/components/chart/ChartRenderer.vue'
+import { CHART_TYPES } from '@/utils/chartTypes'
+import { useSplitLayout } from '@/composables/useSplitLayout'
 import { aiDatasetChat } from '@/api/ai'
 import { useUserStore } from '@/stores/user'
 
@@ -37,8 +39,25 @@ const form = ref({
   name: '',
   datasetId: 0,
   chartType: 'bar' as string,
-  remark: ''
+  remark: '',
+  /** 所属分类（图表管理里按它归档）；空 = 未分类 */
+  category: ''
 })
+
+/** 已保存的分类：保存时只有变了才调归类接口 */
+let savedCategory = ''
+/** 可选的分类 = 已有图表填过的分类名；下拉里也可以直接输入新名称 */
+const categoryOptions = ref<string[]>([])
+async function loadCategories() {
+  try {
+    const res = await getChartList()
+    if (res.code !== 0) return
+    categoryOptions.value = [...new Set((res.data || []).map((c: { category?: string | null }) => (c.category || '').trim()).filter(Boolean))]
+      .sort((a, b) => a.localeCompare(b, 'zh-CN'))
+  } catch (e) {
+    console.warn('加载分类失败', e)
+  }
+}
 
 // 样式的缺省值：老定义、AI 生成的定义里缺哪些键就补哪些（normalizeSpec 用同一份）
 const DEFAULT_STYLE = () => ({
@@ -60,20 +79,8 @@ const spec = ref<any>({
   click: null
 })
 
-const chartTypes: { value: ChartTypeV2 | string; label: string; slots: string }[] = [
-  { value: 'bar', label: '柱状图', slots: '1维度 + 1..n度量' },
-  { value: 'hbar', label: '条形图', slots: '1维度 + 1..n度量' },
-  { value: 'line', label: '折线图', slots: '1日期维度 + 1..n度量' },
-  { value: 'area', label: '面积图', slots: '1日期维度 + 1..n度量' },
-  { value: 'stacked_bar', label: '堆叠柱', slots: '1维度 + 1系列维度 + 1度量' },
-  { value: 'pie', label: '饼图', slots: '1维度 + 1度量' },
-  { value: 'donut', label: '环形图', slots: '1维度 + 1度量' },
-  { value: 'kpi', label: 'KPI 卡', slots: '0..1度量（可同环比）' },
-  { value: 'table', label: '表格', slots: '任意' },
-  { value: 'gauge', label: '仪表盘', slots: '1度量' },
-  { value: 'funnel', label: '漏斗图', slots: '1维度 + 1度量' },
-  { value: 'heatmap', label: '热力矩阵', slots: '1维度 + 1系列维度 + 1度量' }
-]
+// 图表类型：全站共用的中文名与槽位说明（下拉框里显示中文名，存库的是类型代码）
+const chartTypes = CHART_TYPES
 
 const aggOptions = [
   { label: '求和', value: 'sum' },
@@ -300,7 +307,7 @@ const dimIsDateLike = (d: any) => {
 // ---------- 加载 ----------
 
 onMounted(async () => {
-  await loadDatasets()
+  await Promise.all([loadDatasets(), loadCategories()])
   if (route.params.id) {
     chartId.value = Number(route.params.id)
     await loadChart(chartId.value)
@@ -397,8 +404,12 @@ async function loadChart(id: number) {
     name: res.data.name,
     datasetId: res.data.datasetId,
     chartType: res.data.chartType,
-    remark: res.data.remark || ''
+    remark: res.data.remark || '',
+    category: res.data.category || ''
   }
+  savedCategory = res.data.category || ''
+  // 这个图表的分类不在选项里（例如列表里被改过名）：补进去，否则下拉只显示代码不显示名称
+  if (savedCategory && !categoryOptions.value.includes(savedCategory)) categoryOptions.value = [...categoryOptions.value, savedCategory].sort((a, b) => a.localeCompare(b, 'zh-CN'))
   savedName.value = res.data.name
   // v2 或旧配置统一由后端解析成 v2（后端返回的 configJson 原文仍是旧格式，
   // 前端直接 Parse：含 version=2 用 v2，否则按 v1 形状迁移）
@@ -955,16 +966,28 @@ async function doSave(asNew = false) {
   }
   saving.value = true
   try {
+    const category = (form.value.category || '').trim()
     const payload = {
       name: form.value.name,
       datasetId: form.value.datasetId,
       chartType: form.value.chartType,
       configJson: buildSpecJson(),
-      remark: form.value.remark
+      remark: form.value.remark,
+      category: category || null
     }
     if (chartId.value && !asNew) {
       const res = await updateChart(chartId.value, payload)
       if (res.code !== 0) { ElMessage.error(res.message || '保存失败'); return }
+      // 更新接口不带分类：分类变了才单独调归类接口（老版本后端没有这个接口，不影响图表本身保存）
+      if (category !== savedCategory) {
+        try {
+          const cat = await assignChartCategory([chartId.value], category || null)
+          if (cat.code !== 0) ElMessage.info(`图表已保存，但分类没有更新：${cat.message || '后端还是旧版本，重启后端后可用'}`)
+          else savedCategory = category
+        } catch {
+          ElMessage.info('图表已保存，但分类没有更新：后端还是旧版本，重启后端后可用')
+        }
+      }
       savedName.value = form.value.name
       ElMessage.success('保存成功')
     } else {
@@ -1029,59 +1052,12 @@ const activeTab = ref('style')
 /** 预览区显示图表还是查询结果的数据表 */
 const previewMode = ref<'chart' | 'data'>('chart')
 
-// ---------- 三栏布局：宽度可拖、左右栏可收起（记在浏览器本地，下次进来保持） ----------
-const LAYOUT_KEY = 'bi.chart.designer.layout'
-const LAYOUT_DEFAULT = { left: 300, right: 360, hideLeft: false, hideRight: false }
-const LAYOUT_LIMIT = { left: { min: 220, max: 640 }, right: { min: 300, max: 760 } }
-const layout = ref({ ...LAYOUT_DEFAULT })
-try {
-  const saved = JSON.parse(localStorage.getItem(LAYOUT_KEY) || '{}')
-  for (const side of ['left', 'right'] as const) {
-    if (typeof saved[side] === 'number') layout.value[side] = Math.min(LAYOUT_LIMIT[side].max, Math.max(LAYOUT_LIMIT[side].min, saved[side]))
-  }
-  layout.value.hideLeft = saved.hideLeft === true
-  layout.value.hideRight = saved.hideRight === true
-} catch { /* 本地存储坏了就用默认值 */ }
-watch(layout, (v) => localStorage.setItem(LAYOUT_KEY, JSON.stringify(v)), { deep: true })
-
-const resizing = ref<'' | 'left' | 'right'>('')
-let stopResizing: (() => void) | null = null
-
-// 拖动分隔条：左栏往右拖变宽，右栏往左拖变宽；中间预览区至少留 420px
-function startResize(side: 'left' | 'right', e: MouseEvent) {
-  e.preventDefault()
-  stopResizing?.()
-  const body = (e.currentTarget as HTMLElement).parentElement
-  const bodyWidth = body?.clientWidth || 1200
-  const otherWidth = side === 'left'
-    ? (layout.value.hideRight ? 0 : layout.value.right)
-    : (layout.value.hideLeft ? 0 : layout.value.left)
-  const maxByScreen = bodyWidth - otherWidth - 420 - 60
-  const { min, max } = LAYOUT_LIMIT[side]
-  const upper = Math.max(min, Math.min(max, maxByScreen))
-  const startX = e.clientX
-  const startWidth = layout.value[side]
-  const onMove = (ev: MouseEvent) => {
-    const delta = side === 'left' ? ev.clientX - startX : startX - ev.clientX
-    layout.value[side] = Math.round(Math.min(upper, Math.max(min, startWidth + delta)))
-  }
-  const onUp = () => {
-    resizing.value = ''
-    stopResizing = null
-    document.removeEventListener('mousemove', onMove)
-    document.removeEventListener('mouseup', onUp)
-  }
-  resizing.value = side
-  document.addEventListener('mousemove', onMove)
-  document.addEventListener('mouseup', onUp)
-  stopResizing = onUp
-}
-
-function resetLayout() {
-  layout.value = { ...LAYOUT_DEFAULT, hideLeft: layout.value.hideLeft, hideRight: layout.value.hideRight }
-}
-
-onBeforeUnmount(() => stopResizing?.())
+// ---------- 三栏布局：宽度可拖、左右栏可收起（记在浏览器本地，下次进来保持）----------
+const { layout, resizing, startResize, resetLayout } = useSplitLayout({
+  storageKey: 'bi.chart.designer.layout',
+  defaults: { left: 300, right: 360 },
+  limits: { left: { min: 220, max: 640 }, right: { min: 300, max: 760 } }
+})
 
 const enableCompare = computed({
   get: () => !!spec.value.compare,
@@ -1317,9 +1293,15 @@ const enableCompare = computed({
             <el-form-item label="* 图表名称">
               <el-input v-model="form.name" @input="markDirty" />
             </el-form-item>
+            <el-form-item label="分类">
+              <el-select v-model="form.category" filterable allow-create default-first-option clearable
+                         placeholder="未分类（可选已有分类或输入新名称）" style="width:100%" @change="markDirty">
+                <el-option v-for="c in categoryOptions" :key="c" :label="c" :value="c" />
+              </el-select>
+            </el-form-item>
             <el-form-item label="图表类型">
               <el-select v-model="form.chartType" style="width:100%">
-                <el-option v-for="t in chartTypes" :key="t.value" :value="t.value">
+                <el-option v-for="t in chartTypes" :key="t.value" :value="t.value" :label="t.label">
                   <span>{{ t.label }}</span>
                   <span style="float:right;color:#999;font-size:12px">{{ t.slots }}</span>
                 </el-option>

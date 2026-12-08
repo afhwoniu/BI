@@ -91,6 +91,7 @@ public class ChartBackup
     public string ChartType { get; set; } = "";
     public string ConfigJson { get; set; } = "{}";
     public string? Remark { get; set; }
+    public string? Category { get; set; }
 }
 
 public class PanelBackup
@@ -195,7 +196,8 @@ public class BackupService : IBackupService
             DatasetName = c.Dataset?.Name ?? "",
             ChartType = c.ChartType,
             ConfigJson = c.ConfigJson,
-            Remark = c.Remark
+            Remark = c.Remark,
+            Category = c.Category
         }).ToList();
 
         // 导出面板
