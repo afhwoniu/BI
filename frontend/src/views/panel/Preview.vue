@@ -5,7 +5,8 @@ import { ElMessage } from 'element-plus'
 import { RefreshRight, Connection } from '@element-plus/icons-vue'
 import { getPanelDetail, parsePanelConfig, parseItemBindings, type PanelItem, type FilterRole } from '@/api/panel'
 import { queryChart, type ChartQueryResult, type ChartParam, type FilterCondition } from '@/api/chart'
-import ChartRenderer from '@/components/chart/ChartRenderer.vue'
+import PanelCard from '@/components/panel/PanelCard.vue'
+import { getPanelGrid, normalizePanelLayout, gridAreaStyle, panelGridVars } from '@/components/panel/panelLayout'
 import ChartDetailDialog from '@/components/chart/ChartDetailDialog.vue'
 import ParamFilterBar from '@/components/params/ParamFilterBar.vue'
 import { parseParamUrlQuery, buildChartParams, applyParamDefaults, describeActiveParams, expandGranularityValue } from '@/utils/chartParams'
@@ -43,16 +44,21 @@ const results = ref<Map<string, ChartQueryResult>>(new Map())
 const skipHints = ref<Map<string, string[]>>(new Map())
 /** 必填参数没给值时服务端不执行查询（pendingParams），按图表提示"请选择" */
 const pendingHints = ref<Map<string, string[]>>(new Map())
-const chartEls = new Map<string, HTMLElement>()
-const containerRefs = ref<Map<string, HTMLElement>>(new Map())
 
-const gridConfig = computed(() => {
-  switch (panelType.value) {
-    case 'big_screen': return { colNum: 24, rowHeight: 20, margin: [8, 8] as [number, number] }
-    case 'mobile': return { colNum: 4, rowHeight: 40, margin: [8, 8] as [number, number] }
-    default: return { colNum: 12, rowHeight: 30, margin: [10, 10] as [number, number] }
-  }
+/** 网格参数与面板编辑器共用同一份（列数、行高、间距） */
+const gridConfig = computed(() => getPanelGrid(panelType.value))
+
+/**
+ * 每个图表在页面上的位置：按设计时拖好的位置定位（整理规则与编辑器加载时完全相同），
+ * 所以预览页看到的就是编辑器里排的样子
+ */
+const placed = computed(() => {
+  const map = new Map<string, { x: number; y: number; w: number; h: number }>()
+  for (const item of normalizePanelLayout(canvasItems.value, gridConfig.value.colNum)) map.set(item.i, item)
+  return map
 })
+
+const areaOf = (itemKey: string) => placed.value.get(itemKey) || { x: 0, y: 0, w: 1, h: 1 }
 
 // ---------- 筛选值（阶段5 参数统一：服务端解析，页面只收集值） ----------
 
@@ -287,12 +293,6 @@ async function loadPanel() {
   }
 }
 
-function setContainerRef(itemKey: string) {
-  return (el: any) => {
-    if (el) containerRefs.value.set(itemKey, el as HTMLElement)
-  }
-}
-
 async function renderItem(itemKey: string) {
   const item = canvasItems.value.find(i => i.i === itemKey)
   if (!item?.chartId) return
@@ -347,8 +347,6 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   resizeObserver?.disconnect()
   results.value.clear()
-  containerRefs.value.clear()
-  chartEls.clear()
 })
 
 watch(() => route.query, () => {
@@ -383,57 +381,32 @@ watch(() => route.query, () => {
       </div>
     </div>
 
-    <!-- 网格 -->
+    <!-- 网格：按设计时的位置排布，卡片与图表编辑器/面板编辑器用的是同一个组件 -->
     <div class="preview-grid" v-loading="loading">
       <el-empty v-if="canvasItems.length === 0" description="面板暂无图表" />
-      <div
-        v-else
-        class="grid"
-        :style="{
-          '--cols': gridConfig.colNum,
-          '--row-h': gridConfig.rowHeight + 'px'
-        }"
-      >
-        <el-card
+      <div v-else class="grid" :style="panelGridVars(gridConfig)">
+        <PanelCard
           v-for="item in canvasItems"
           :key="item.i"
-          :ref="setContainerRef(item.i)"
           class="grid-item"
-          :style="{
-            gridColumn: `span ${Math.min(item.w, gridConfig.colNum)}`,
-            gridRow: `span ${item.h}`,
-            minHeight: `calc(${item.h} * var(--row-h))`
-          }"
+          :style="gridAreaStyle(areaOf(item.i))"
+          :title="item.chartName"
+          :chart-type="item.chartType"
+          :result="results.get(item.i) || null"
+          :spec="item.spec"
+          :pending="pendingHints.get(item.i) || []"
+          :hints="skipHints.get(item.i) || []"
+          @chart-click="(p: any) => handleChartClick(item.i, p)"
         >
-          <template #header>
-            <div class="item-head">
-              <span class="item-title">{{ item.chartName }}</span>
-              <span v-if="pendingHints.get(item.i)?.length" class="item-pending">
-                请选择：{{ pendingHints.get(item.i)!.join('、') }}
-              </span>
-              <span v-else-if="skipHints.get(item.i)?.length" class="item-hint">
-                {{ skipHints.get(item.i)![0] }}
-              </span>
-            </div>
-            <div v-if="drillCrumbTags(item).length" class="drill-crumbs">
+          <template v-if="drillCrumbTags(item).length" #header-extra>
+            <div class="drill-crumbs">
               <el-tag size="small" effect="plain" class="crumb" @click="drillTo(item, 0)">全部</el-tag>
               <el-tag v-for="(c, ci) in drillCrumbTags(item)" :key="ci" size="small" type="info" class="crumb"
                       :effect="ci === drillCrumbTags(item).length - 1 ? 'dark' : 'plain'"
                       @click="drillTo(item, ci + 1)">{{ c }}</el-tag>
             </div>
           </template>
-          <div v-if="pendingHints.get(item.i)?.length" class="pending-box">
-            <el-empty :image-size="60" :description="`请选择${pendingHints.get(item.i)!.join('、')}后再查看`" />
-          </div>
-          <ChartRenderer
-            v-else
-            :type="item.chartType"
-            :result="results.get(item.i) || null"
-            :spec="item.spec"
-            :height="Math.max(200, item.h * gridConfig.rowHeight - 60)"
-            @chart-click="(p: any) => handleChartClick(item.i, p)"
-          />
-        </el-card>
+        </PanelCard>
       </div>
     </div>
 
@@ -465,17 +438,11 @@ watch(() => route.query, () => {
   display: grid;
   grid-template-columns: repeat(var(--cols), 1fr);
   grid-auto-rows: var(--row-h);
-  gap: 10px;
+  gap: var(--gap-y) var(--gap-x);
+  /* 与面板编辑器的网格组件同一算法：四周各留一个间距，列宽 = (容器宽 − (列数+1)×间距) / 列数 */
+  padding: var(--gap-y) var(--gap-x);
 }
-.grid-item { overflow: hidden; }
-.grid-item :deep(.el-card__body) { padding: 10px; height: calc(100% - 0px); display: flex; flex-direction: column; }
-.grid-item :deep(.el-card__header) { padding: 8px 12px; }
-.item-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-.item-title { font-size: 14px; font-weight: 600; color: #303133; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.item-hint { font-size: 11px; color: #e6a23c; }
-.item-pending { font-size: 12px; color: #e6a23c; font-weight: 600; }
-.pending-box { flex: 1; display: flex; align-items: center; justify-content: center; }
-.grid-item :deep(.chart-renderer) { flex: 1; }
+.grid-item { min-width: 0; }
 .drill-crumbs { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
 .drill-crumbs .crumb { cursor: pointer; }
 </style>

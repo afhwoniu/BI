@@ -183,20 +183,23 @@ function buildOption(): echarts.EChartsOption | null {
   } else if (type === 'gauge') {
     const s0 = series[0]
     const val = Number(s0?.data?.[0]) || 0
+    // 环宽和字号按容器大小缩放（以 300px 为基准）：面板里的小卡片不会挤成一团，大卡片也不会显得空
+    const side = Math.min(containerRef.value?.clientWidth || 300, containerRef.value?.clientHeight || 300, 600)
+    const px = (base: number, min: number, max: number) => Math.round(Math.min(max, Math.max(min, (base * side) / 300)))
     echartsSeries.push({
       type: 'gauge',
       // 仪表盘量程：样式里配置了最大值则用它，否则按 ECharts 默认 100
       max: Number(style.gaugeMax) > 0 ? Number(style.gaugeMax) : 100,
       detail: {
         formatter: formatValue(val, s0?.name),
-        fontSize: 26,
+        fontSize: px(26, 13, 40),
         offsetCenter: [0, '-8%'],
         color: props.dark ? '#fff' : '#303133'
       },
       // 指标名放在数值下方，避免和数值叠在一起
-      title: { show: !!s0?.name, offsetCenter: [0, '34%'], fontSize: 14, color: textColor() },
+      title: { show: !!s0?.name, offsetCenter: [0, '34%'], fontSize: px(14, 10, 18), color: textColor() },
       data: [{ value: val, name: s0?.name || '' }],
-      axisLine: { lineStyle: { width: 16 } },
+      axisLine: { lineStyle: { width: px(16, 5, 28) } },
       progress: { show: true }
     })
   } else if (type === 'heatmap') {
@@ -322,7 +325,7 @@ function kpiHtml(): string {
     }
     const name = series[0]?.name || '指标'
     const cur = formatValue(kpi.current ?? series[0]?.data?.[0], series[0]?.name)
-    return `<div style="display:flex;gap:16px;justify-content:center;padding:28px;flex-wrap:wrap">
+    return `<div style="height:100%;display:flex;gap:16px;justify-content:center;align-items:center;padding:12px;flex-wrap:wrap;box-sizing:border-box">
       <div style="text-align:center;min-width:170px">
         <div style="font-size:36px;font-weight:bold;color:${props.dark ? '#fff' : '#303133'}">${cur}${fmt(kpi.momRate)}${fmt(kpi.yoyRate)}</div>
         <div style="font-size:13px;color:${textColor()};margin-top:8px">${name}</div>
@@ -331,7 +334,7 @@ function kpiHtml(): string {
     </div>`
   }
   if (series.length === 0) return '<div style="text-align:center;color:#999;padding:40px">暂无数据</div>'
-  return `<div style="display:flex;flex-wrap:wrap;gap:16px;justify-content:center;padding:20px">
+  return `<div style="height:100%;display:flex;flex-wrap:wrap;gap:16px;justify-content:center;align-items:center;padding:12px;box-sizing:border-box;overflow:auto">
     ${series.map((s, i) => `
       <div style="text-align:center;min-width:120px;padding:14px 22px;background:linear-gradient(135deg,${colors[i % colors.length]},${colors[(i + 2) % colors.length]});border-radius:8px;color:#fff">
         <div style="font-size:28px;font-weight:bold">${formatValue(s.data[0], s.name)}</div>
@@ -384,7 +387,11 @@ function render() {
         dataIndex: params.dataIndex
       })
     })
-    resizeObserver = new ResizeObserver(() => chart?.resize())
+    resizeObserver = new ResizeObserver(() => {
+      // 仪表盘的环宽、字号是按容器大小算出来的像素值，容器变了要重设一遍（其余图表 resize 即可）
+      if (String(props.type) === 'gauge') scheduleRender()
+      chart?.resize()
+    })
     resizeObserver.observe(el)
   }
   if (styleOnly) chart.setOption(option)
@@ -424,7 +431,7 @@ defineExpose({
 </script>
 
 <template>
-  <div class="chart-renderer" :style="{ height: typeof height === 'number' ? height + 'px' : height }">
+  <div class="chart-renderer" :class="{ 'is-table': String(type) === 'table' }" :style="{ height: typeof height === 'number' ? height + 'px' : height }">
     <div ref="containerRef" class="cr-container"></div>
   </div>
 </template>
@@ -437,6 +444,10 @@ defineExpose({
 .cr-container {
   width: 100%;
   height: 100%;
+}
+/* 表格类型：行数多时在卡片内滚动，而不是被裁掉 */
+.chart-renderer.is-table .cr-container {
+  overflow: auto;
 }
 .cr-container :deep(table.cr-table) {
   width: 100%;

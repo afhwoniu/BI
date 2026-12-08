@@ -6,33 +6,29 @@
     </div>
     <div class="screen-content" v-loading="loading">
       <el-empty v-if="canvasItems.length === 0 && !loading" description="面板暂无图表" />
-      <div v-for="item in canvasItems" :key="item.i" class="grid-item"
-           :style="{
-             gridColumn: `span ${Math.min(item.w, 24)}`,
-             gridRow: `span ${item.h}`,
-             minHeight: `calc(${item.h} * 24px)`
-           }">
-        <div class="item-frame">
-          <div class="item-title">{{ item.chartName }}</div>
-          <ChartRenderer
-            :type="item.chartType"
-            :result="results.get(item.i) || null"
-            :spec="specs.get(item.i) || null"
-            :dark="true"
-            :height="Math.max(120, item.h * 24 - 44)"
-          />
-        </div>
+      <div v-else class="grid" :style="panelGridVars(gridConfig)">
+        <PanelCard
+          v-for="item in canvasItems"
+          :key="item.i"
+          :style="gridAreaStyle(areaOf(item.i))"
+          variant="screen"
+          :title="item.chartName"
+          :chart-type="item.chartType"
+          :result="results.get(item.i) || null"
+          :spec="specs.get(item.i) || null"
+        />
       </div>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, onBeforeUnmount, watch } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { getPanelDetail, parsePanelConfig, parseItemBindings, type PanelItem, type FilterRole } from '@/api/panel'
 import { queryChart, type ChartQueryResult } from '@/api/chart'
-import ChartRenderer from '@/components/chart/ChartRenderer.vue'
+import PanelCard from '@/components/panel/PanelCard.vue'
+import { PANEL_GRID, normalizePanelLayout, gridAreaStyle, panelGridVars } from '@/components/panel/panelLayout'
 import { parseParamUrlQuery, buildChartParams, applyParamDefaults } from '@/utils/chartParams'
 import { useUserStore } from '@/stores/user'
 
@@ -60,6 +56,15 @@ interface CanvasItem {
 const canvasItems = ref<CanvasItem[]>([])
 const results = ref<Map<string, ChartQueryResult>>(new Map())
 const specs = ref<Map<string, any>>(new Map())
+
+/** 网格参数与面板编辑器共用同一份；按设计时拖好的位置定位 */
+const gridConfig = PANEL_GRID.big_screen
+const placed = computed(() => {
+  const map = new Map<string, { x: number; y: number; w: number; h: number }>()
+  for (const item of normalizePanelLayout(canvasItems.value, gridConfig.colNum)) map.set(item.i, item)
+  return map
+})
+const areaOf = (itemKey: string) => placed.value.get(itemKey) || { x: 0, y: 0, w: 1, h: 1 }
 
 let refreshTimer: any = null
 let clockTimer: any = null
@@ -154,25 +159,13 @@ onBeforeUnmount(() => {
 .screen-header { text-align: center; padding: 8px 0 12px; }
 .screen-title { margin: 0; color: #00d4ff; font-size: 24px; letter-spacing: 4px; }
 .screen-time { font-size: 13px; color: rgba(0, 212, 255, 0.5); margin-top: 4px; }
-.screen-content {
+.screen-content { min-height: 60px; }
+.grid {
   display: grid;
-  grid-template-columns: repeat(24, 1fr);
-  grid-auto-rows: 24px;
-  gap: 8px;
+  grid-template-columns: repeat(var(--cols), 1fr);
+  grid-auto-rows: var(--row-h);
+  gap: var(--gap-y) var(--gap-x);
+  /* 与面板编辑器的网格组件同一算法：四周各留一个间距 */
+  padding: var(--gap-y) var(--gap-x);
 }
-.grid-item { overflow: hidden; }
-.item-frame {
-  height: 100%;
-  border: 1px solid rgba(0, 212, 255, 0.2);
-  border-radius: 4px;
-  background: rgba(0, 40, 80, 0.3);
-  padding: 8px;
-  display: flex;
-  flex-direction: column;
-}
-.item-title {
-  font-size: 13px; color: #00d4ff; margin-bottom: 4px;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
-.item-frame :deep(.chart-renderer) { flex: 1; }
 </style>
