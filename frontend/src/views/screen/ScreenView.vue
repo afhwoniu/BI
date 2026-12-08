@@ -1,5 +1,8 @@
 <template>
   <div class="screen-view" ref="screenRef" @dblclick="toggleFullscreen">
+    <button type="button" class="screen-back" title="返回分析面板" @click="goBack">
+      <el-icon><Back /></el-icon>返回
+    </button>
     <div class="screen-header">
       <h1 class="screen-title">{{ panelName }}</h1>
       <div class="screen-time">{{ currentTime }}</div>
@@ -24,7 +27,8 @@
 
 <script setup lang="ts">
 import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
+import { Back } from '@element-plus/icons-vue'
 import { getPanelDetail, parsePanelConfig, parseItemBindings, type PanelItem, type FilterRole } from '@/api/panel'
 import { queryChart, type ChartQueryResult } from '@/api/chart'
 import PanelCard from '@/components/panel/PanelCard.vue'
@@ -35,9 +39,16 @@ import { useUserStore } from '@/stores/user'
 /** 大屏渲染：深色主题 + 统一 ChartRenderer + 参数化筛选(URL ?f.<roleId>=value) + 自动刷新 */
 
 const route = useRoute()
+const router = useRouter()
 const userStore = useUserStore()
 const panelId = Number(route.params.id)
 const screenRef = ref<HTMLDivElement>()
+
+/** 返回：全屏页没有系统菜单，左上角留一个返回按钮（平时半透明，鼠标移上去才明显） */
+function goBack() {
+  if ((window.history.state as { back?: string | null } | null)?.back) router.back()
+  else router.push({ name: 'Panel' })
+}
 
 const loading = ref(false)
 const panelName = ref('')
@@ -156,6 +167,13 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .screen-view { min-height: 100vh; background: #0a1628; padding: 12px; }
+.screen-back {
+  position: fixed; left: 12px; top: 12px; z-index: 10; display: inline-flex; align-items: center; gap: 4px;
+  padding: 5px 12px; border-radius: 4px; cursor: pointer; font-size: 13px;
+  color: #cfe9ff; background: rgba(0, 40, 80, 0.6); border: 1px solid rgba(0, 212, 255, 0.3);
+  opacity: 0.3; transition: opacity 0.2s;
+}
+.screen-back:hover { opacity: 1; }
 .screen-header { text-align: center; padding: 8px 0 12px; }
 .screen-title { margin: 0; color: #00d4ff; font-size: 24px; letter-spacing: 4px; }
 .screen-time { font-size: 13px; color: rgba(0, 212, 255, 0.5); margin-top: 4px; }

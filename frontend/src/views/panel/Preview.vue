@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { RefreshRight, Connection } from '@element-plus/icons-vue'
+import { Back, RefreshRight, Connection } from '@element-plus/icons-vue'
 import { getPanelDetail, parsePanelConfig, parseItemBindings, type PanelItem, type FilterRole } from '@/api/panel'
 import { queryChart, type ChartQueryResult, type ChartParam, type FilterCondition } from '@/api/chart'
 import PanelCard from '@/components/panel/PanelCard.vue'
@@ -13,8 +13,15 @@ import { parseParamUrlQuery, buildChartParams, applyParamDefaults, describeActiv
 import { useUserStore } from '@/stores/user'
 
 const route = useRoute()
+const router = useRouter()
 const userStore = useUserStore()
 const panelId = Number(route.params.id)
+
+/** 返回：在应用里点进来的直接后退（保留列表的滚动位置和筛选）；新标签页打开的没有历史，就回面板列表 */
+function goBack() {
+  if ((window.history.state as { back?: string | null } | null)?.back) router.back()
+  else router.push({ name: 'Panel' })
+}
 
 const loading = ref(false)
 const panelName = ref('')
@@ -362,7 +369,10 @@ watch(() => route.query, () => {
   <div class="panel-preview">
     <!-- 顶部：标题 + 参数筛选栏 + 联动状态 -->
     <div class="preview-header">
-      <h2>{{ panelName }}</h2>
+      <div class="preview-title">
+        <el-button text size="small" :icon="Back" class="back-btn" @click="goBack">返回</el-button>
+        <h2>{{ panelName }}</h2>
+      </div>
       <div class="filter-bar">
         <ParamFilterBar v-model="filterValues" :roles="filterRoles" @apply="applyFilters">
           <el-button type="primary" size="small" :icon="RefreshRight" @click="applyFilters">查询</el-button>
@@ -428,7 +438,9 @@ watch(() => route.query, () => {
   background: #fff; padding: 14px 20px; margin-bottom: 12px;
   border-radius: 4px;
 }
-.preview-header h2 { margin: 0 0 10px 0; font-size: 18px; }
+.preview-title { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; min-width: 0; }
+.preview-title .back-btn { flex-shrink: 0; margin-left: -8px; }
+.preview-header h2 { margin: 0; font-size: 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .filter-bar { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
 .active-params { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px; }
 .param-tag { max-width: 320px; overflow: hidden; text-overflow: ellipsis; }

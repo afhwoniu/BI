@@ -183,24 +183,39 @@ function buildOption(): echarts.EChartsOption | null {
   } else if (type === 'gauge') {
     const s0 = series[0]
     const val = Number(s0?.data?.[0]) || 0
-    // 环宽和字号按容器大小缩放（以 300px 为基准）：面板里的小卡片不会挤成一团，大卡片也不会显得空
+    // 环的大小、线宽、字号都按容器短边算。面板里矮小的卡片（比如 5 行高的那种）放不下刻度数字和指针，
+    // 这时只留环、数值和指标名，环尽量占满卡片高度；否则文字会叠在一起
     const side = Math.min(containerRef.value?.clientWidth || 300, containerRef.value?.clientHeight || 300, 600)
-    const px = (base: number, min: number, max: number) => Math.round(Math.min(max, Math.max(min, (base * side) / 300)))
+    const compact = side < 240
+    const radius = (side / 2) * (compact ? 0.94 : 0.75)
+    const clamp = (v: number, min: number, max: number) => Math.round(Math.min(max, Math.max(min, v)))
+    const detailFont = clamp(radius * 0.38, 13, 30)
     echartsSeries.push({
       type: 'gauge',
+      radius: compact ? '94%' : '75%',
       // 仪表盘量程：样式里配置了最大值则用它，否则按 ECharts 默认 100
       max: Number(style.gaugeMax) > 0 ? Number(style.gaugeMax) : 100,
       detail: {
         formatter: formatValue(val, s0?.name),
-        fontSize: px(26, 13, 40),
-        offsetCenter: [0, '-8%'],
+        fontSize: detailFont,
+        // ECharts 默认的文本框只有 100px 宽还带内边距，数值带单位时会被挤成两行
+        width: side * 2,
+        padding: 0,
+        lineHeight: Math.round(detailFont * 1.2),
+        offsetCenter: [0, compact ? '-4%' : '-8%'],
         color: props.dark ? '#fff' : '#303133'
       },
       // 指标名放在数值下方，避免和数值叠在一起
-      title: { show: !!s0?.name, offsetCenter: [0, '34%'], fontSize: px(14, 10, 18), color: textColor() },
+      title: { show: !!s0?.name, offsetCenter: [0, compact ? '40%' : '34%'], fontSize: clamp(radius * 0.13, 10, 16), color: textColor() },
       data: [{ value: val, name: s0?.name || '' }],
-      axisLine: { lineStyle: { width: px(16, 5, 28) } },
-      progress: { show: true }
+      axisLine: { lineStyle: { width: clamp(radius * 0.15, 5, 22) } },
+      progress: { show: true },
+      // 刻度数字、刻度线、指针只在放得下的卡片里显示
+      axisLabel: { show: !compact, color: textColor(), fontSize: clamp(radius * 0.11, 10, 14), distance: clamp(radius * 0.13, 8, 18) },
+      axisTick: { show: !compact, distance: clamp(radius * 0.09, 5, 12), length: clamp(radius * 0.05, 3, 8) },
+      splitLine: { show: !compact, distance: clamp(radius * 0.09, 5, 12), length: clamp(radius * 0.09, 5, 12) },
+      // 指针画在数值和环的下面：否则指针线会从数字中间穿过去，小数点都看不清
+      pointer: { show: !compact, length: '60%', width: clamp(radius * 0.05, 3, 8), showAbove: false }
     })
   } else if (type === 'heatmap') {
     echartsSeries.push({
