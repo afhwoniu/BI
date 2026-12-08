@@ -51,8 +51,16 @@ instance.interceptors.response.use(
       }
       const userStore = useUserStore()
       userStore.logout()
-      router.push('/login')
-      ElMessage.error('登录已过期，请重新登录')
+      // 带上原地址，登录后回到原来的页面（从公众号菜单点进来的面板链接、带参数的地址都不能丢）。
+      // 冷启动进页面时首次路由还没提交，router.currentRoute 还是起始空路由 "/"，这时取浏览器地址栏里的真实路径
+      const current = router.currentRoute.value
+      const currentPath = current.matched.length
+        ? current.fullPath
+        : `${window.location.pathname}${window.location.search}${window.location.hash}`
+      const redirect = current.name === 'Login' || currentPath.startsWith('/login') ? undefined : currentPath
+      router.push({ name: 'Login', query: redirect ? { redirect } : undefined })
+      // 一个页面同时发多个请求会一起过期，同样的提示只出一条
+      ElMessage.error({ message: '登录已过期，请重新登录', grouping: true })
     } else {
       ElMessage.error(error.response?.data?.message || '请求失败')
     }

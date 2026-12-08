@@ -7,6 +7,7 @@ import { getDatasetList } from '@/api/dataset'
 import { aiDatasetPanel } from '@/api/ai'
 import { formatDateTime } from '@/utils/format'
 import { useUserStore } from '@/stores/user'
+import MobileLinkDialog from '@/components/panel/MobileLinkDialog.vue'
 
 const router = useRouter()
 // ---------- AI 生成面板（阶段9） ----------
@@ -84,6 +85,13 @@ function goPreview(id: number) {
   router.push({ name: 'PanelPreview', params: { id } })
 }
 
+// 手机端访问二维码：链接指向 /m/panel/:id，扫码后在手机浏览器里登录查看
+const mobileQr = ref<{ visible: boolean; panel: Panel | null }>({ visible: false, panel: null })
+
+function openMobileQr(row: Panel) {
+  mobileQr.value = { visible: true, panel: row }
+}
+
 async function handleDelete(row: Panel) {
   await ElMessageBox.confirm('确定删除该面板吗？', '提示')
   try {
@@ -142,15 +150,23 @@ async function handleDelete(row: Panel) {
         <el-table-column prop="createdAt" label="创建时间" width="180">
           <template #default="{ row }">{{ formatDateTime(row.createdAt) }}</template>
         </el-table-column>
-        <el-table-column label="操作" width="180" fixed="right">
+        <el-table-column label="操作" width="240" fixed="right">
           <template #default="{ row }">
             <el-button v-if="canDesign" link type="primary" @click="goDesign(row.id)">设计</el-button>
             <el-button link type="success" @click="goPreview(row.id)">预览</el-button>
+            <el-button link type="info" @click="openMobileQr(row)">手机</el-button>
             <el-button v-if="canDesign" link type="danger" @click="handleDelete(row)">删除</el-button>
           </template>
         </el-table-column>
       </el-table>
     </el-card>
+
+    <MobileLinkDialog
+      v-if="mobileQr.panel"
+      v-model="mobileQr.visible"
+      :panel-id="mobileQr.panel.id"
+      :panel-name="mobileQr.panel.name"
+    />
   </div>
 </template>
 

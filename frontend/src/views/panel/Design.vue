@@ -538,7 +538,7 @@ async function handleSave(): Promise<boolean> {
   }
 }
 
-/** 新窗口打开实际页面：大屏类型打开大屏页，其余打开预览页 */
+/** 新窗口打开实际页面：大屏类型打开大屏页，移动端类型打开手机面板页，其余打开预览页 */
 async function openPreview() {
   if (!panelId.value || dirty.value) {
     try {
@@ -550,7 +550,9 @@ async function openPreview() {
   }
   const target = form.value.panelType === 'big_screen'
     ? { name: 'Screen', params: { id: panelId.value } }
-    : { name: 'PanelPreview', params: { id: panelId.value } }
+    : form.value.panelType === 'mobile'
+      ? { name: 'MobilePanel', params: { id: panelId.value } }
+      : { name: 'PanelPreview', params: { id: panelId.value } }
   window.open(router.resolve(target).href, '_blank')
 }
 

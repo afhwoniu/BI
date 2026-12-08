@@ -1,5 +1,6 @@
 <template>
-  <el-dialog v-model="visible" :title="`明细：${chartName || ''}`" width="860px" destroy-on-close @closed="onClosed">
+  <!-- 宽度随屏幕收：手机上不超出屏幕 -->
+  <el-dialog v-model="visible" :title="`明细：${chartName || ''}`" width="min(860px, 94vw)" destroy-on-close @closed="onClosed">
     <div v-if="pending?.length" class="detail-pending">
       <el-empty :image-size="70" :description="`请选择${pending.join('、')}后再查看明细`" />
     </div>

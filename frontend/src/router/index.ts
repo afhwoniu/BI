@@ -2,6 +2,7 @@ import { createRouter, createWebHistory, RouteRecordRaw } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { useUserStore } from '@/stores/user'
 import { PERMISSIONS } from '@/utils/permission'
+import { safeRedirect } from '@/utils/redirect'
 
 /**
  * meta.permission：进入这个页面需要的功能权限码（不写 = 登录即可）。
@@ -188,18 +189,18 @@ const routes: RouteRecordRaw[] = [
     component: () => import('@/views/screen/ScreenCarousel.vue'),
     meta: { title: '大屏轮播', requiresAuth: false }
   },
-  // 移动端路由
+  // 移动端路由：手机浏览器里打开（公众号菜单 / 企业微信工作台），要登录，和电脑端同一套数据权限
   {
     path: '/m',
     name: 'MobileHome',
     component: () => import('@/views/mobile/MobileHome.vue'),
-    meta: { title: '移动端首页', requiresAuth: false }
+    meta: { title: '数据分析', permission: PERMISSIONS.PanelView }
   },
   {
     path: '/m/panel/:id',
     name: 'MobilePanel',
     component: () => import('@/views/mobile/MobilePanel.vue'),
-    meta: { title: '面板详情', requiresAuth: false }
+    meta: { title: '分析面板', permission: PERMISSIONS.PanelView }
   },
   {
     path: '/m/charts',
@@ -244,8 +245,8 @@ router.beforeEach(async (to, from, next) => {
   }
 
   if (to.name === 'Login' && userStore.isLoggedIn) {
-    // 已登录访问登录页，根据来源决定跳转目标
-    const redirect = to.query.redirect as string
+    // 已登录访问登录页，根据来源决定跳转目标（redirect 只认站内地址）
+    const redirect = safeRedirect(to.query.redirect)
     if (redirect) {
       next(redirect)
     } else if (from.meta.isDesktopMode) {
@@ -259,7 +260,11 @@ router.beforeEach(async (to, from, next) => {
 
   // 登录后首次进入或刷新页面：先取一次生效权限（角色权限在后台改过后，刷新页面即生效）
   if (userStore.isLoggedIn && !userStore.profileLoaded) {
-    await userStore.fetchUserInfo()
+    try {
+      await userStore.fetchUserInfo()
+    } catch {
+      // 401 时响应拦截器已登出；这里吞掉避免路由守卫抛未捕获异常
+    }
     if (!userStore.isLoggedIn) {
       // 取用户信息时发现登录已过期：请求拦截器已经登出
       next({ name: 'Login', query: { redirect: to.fullPath } })

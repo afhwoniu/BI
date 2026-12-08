@@ -78,6 +78,60 @@ export function nextLayoutY(items: PanelLayoutItem[]): number {
   return items.reduce((max, it) => Math.max(max, it.y + it.h), 0)
 }
 
+// ---------- 手机端布局派生 ----------
+
+/** 展示端：pc 电脑（面板自己的布局）；mobile 手机 */
+export type PanelDevice = 'pc' | 'mobile'
+
+/** 手机上各图表类型的最小高度（行数，手机一行 40px），保证看得清 */
+const MOBILE_MIN_ROWS: Record<string, number> = { kpi: 5, table: 10, heatmap: 10 }
+
+/**
+ * 电脑布局 → 手机布局的起始布局。手机只有 4 列，不能直接按比例缩：
+ * 电脑上一排 4 张 KPI（各 3 列）缩到手机每张不到 1 列，数字放不下。
+ * 规则：窄的 KPI 卡两张一排（各 2 列），其余图表整行宽；按阅读顺序（先上后下、先左后右）依次排，排满换行。
+ * 高度按行高换算（电脑一行 30px、手机一行 40px），并按图表类型给下限。
+ * 这只是起始布局，手机端拖动过之后用的是单独保存的布局。
+ */
+export function deriveMobileLayout<T extends PanelLayoutItem>(items: T[], fromCols: number, fromRowHeight = 30): T[] {
+  const mobile = PANEL_GRID.mobile
+  const source = normalizePanelLayout(items, fromCols)
+  const ordered = [...source].sort((a, b) => (a.y - b.y) || (a.x - b.x))
+
+  const result: T[] = []
+  let cursorY = 0
+  let cursorX = 0
+  let rowH = 0
+  for (const item of ordered) {
+    const type = String(item.chartType || '')
+    // 电脑上宽度不超过三成的 KPI 卡（一排 4 张那种）→ 手机上两张一排；其余都整行宽
+    const w = type === 'kpi' && item.w / fromCols <= 0.3 ? 2 : mobile.colNum
+    const h = Math.max(MOBILE_MIN_ROWS[type] || 8, Math.round(item.h * fromRowHeight / mobile.rowHeight))
+    if (cursorX + w > mobile.colNum) {
+      cursorY += rowH
+      cursorX = 0
+      rowH = 0
+    }
+    result.push({ ...item, x: cursorX, y: cursorY, w, h })
+    cursorX += w
+    rowH = Math.max(rowH, h)
+  }
+  return normalizePanelLayout(result, mobile.colNum)
+}
+
+/**
+ * 某个展示端用的布局。电脑端用面板自己的布局；
+ * 手机端：面板类型本身就是"移动端"的，布局已经是 4 列、原样用；其余面板按电脑布局派生。
+ */
+export function layoutForDevice<T extends PanelLayoutItem>(
+  items: T[], panelType: string | null | undefined, device: PanelDevice
+): T[] {
+  if (device !== 'mobile') return items
+  const grid = getPanelGrid(panelType)
+  if (grid.colNum === PANEL_GRID.mobile.colNum) return items
+  return deriveMobileLayout(items, grid.colNum, grid.rowHeight)
+}
+
 /** 新加图表的默认尺寸：按图表类型给合适的宽高（以 12 列为基准，其它列数按比例换算） */
 export function defaultItemSize(chartType: string, colNum: number): { w: number; h: number } {
   if (colNum <= 4) return { w: colNum, h: 8 }

@@ -1,5 +1,5 @@
 <template>
-  <div v-if="roles.length > 0" class="param-filter-bar">
+  <div v-if="roles.length > 0" class="param-filter-bar" :class="{ 'is-stacked': stacked }">
     <template v-for="fr in roles" :key="fr.id">
       <div class="filter-item">
         <span class="filter-label">
@@ -112,10 +112,12 @@ import { getDatasetValues } from '@/api/dataset'
 /**
  * 参数筛选栏（阶段5 参数统一）：面板、报表、大屏共用的筛选器编辑控件。
  * 机构/科室选组织节点（取值是节点ID）；必填项带星号；多选按角色配置。
+ * stacked：手机上用——每个筛选器占一整行，标签在上、控件撑满宽度。
  */
 const props = defineProps<{
   roles: FilterRole[]
   modelValue: Record<string, any>
+  stacked?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -180,4 +182,12 @@ onMounted(async () => {
 .filter-item { display: flex; align-items: center; gap: 6px; }
 .filter-label { font-size: 13px; color: #606266; white-space: nowrap; }
 .required-mark { color: #f56c6c; margin-right: 2px; }
+
+/* 手机：一个筛选器一行，控件撑满 */
+.param-filter-bar.is-stacked { flex-direction: column; align-items: stretch; }
+.param-filter-bar.is-stacked .filter-item { flex-direction: column; align-items: stretch; gap: 4px; }
+.param-filter-bar.is-stacked .filter-label { font-size: 14px; }
+.param-filter-bar.is-stacked :deep(.el-select),
+.param-filter-bar.is-stacked :deep(.el-input),
+.param-filter-bar.is-stacked :deep(.el-date-editor) { width: 100% !important; }
 </style>

@@ -325,12 +325,30 @@ function tableHtml(): string {
   return html
 }
 
+/** 估算文字宽度（像素）：汉字和全角符号按 1 个字号，数字、字母、符号按 0.58 个字号 */
+function estimateTextWidth(text: string, fontSize: number): number {
+  let em = 0
+  for (const ch of text) em += /[\u3000-\u9fff\uff00-\uffef]/.test(ch) ? 1 : 0.58
+  return em * fontSize
+}
+
+/**
+ * 让文字在一行里放得下的字号：按可用宽度估算，窄就缩小。
+ * 电脑上的卡片都放得下，还是原来的字号；手机上一排两张的窄卡片里自动变小，数值不被裁掉。
+ */
+function fitFontSize(text: string, available: number, max: number, min: number): number {
+  const need = estimateTextWidth(text, max)
+  if (need <= available || need === 0) return max
+  return Math.max(min, Math.round(max * available / need))
+}
+
 function kpiHtml(): string {
   const r = props.result
   if (!r) return ''
   const series = r.series || []
   const kpi = r.kpi || null
   const colors = (props.spec?.style?.colors as string[] | undefined)?.length ? props.spec.style.colors : DEFAULT_COLORS
+  const width = containerRef.value?.clientWidth || 300
   if (kpi) {
     const fmt = (delta: number | null | undefined) => {
       if (delta === null || delta === undefined) return ''
@@ -340,21 +358,34 @@ function kpiHtml(): string {
     }
     const name = series[0]?.name || '指标'
     const cur = formatValue(kpi.current ?? series[0]?.data?.[0], series[0]?.name)
+    // 数值字号按卡片宽度算（去掉容器内边距）；环比、同比的箭头放不下时自动换到下一行
+    const font = fitFontSize(cur, Math.max(width - 30, 60), 36, 20)
     return `<div style="height:100%;display:flex;gap:16px;justify-content:center;align-items:center;padding:12px;flex-wrap:wrap;box-sizing:border-box">
-      <div style="text-align:center;min-width:170px">
-        <div style="font-size:36px;font-weight:bold;color:${props.dark ? '#fff' : '#303133'}">${cur}${fmt(kpi.momRate)}${fmt(kpi.yoyRate)}</div>
+      <div style="text-align:center;min-width:min(170px,100%)">
+        <div style="font-size:${font}px;font-weight:bold;color:${props.dark ? '#fff' : '#303133'}">${cur}${fmt(kpi.momRate)}${fmt(kpi.yoyRate)}</div>
         <div style="font-size:13px;color:${textColor()};margin-top:8px">${name}</div>
         <div style="font-size:12px;color:${textColor()};margin-top:10px">环比 ${formatValue(kpi.previous ?? '-', series[0]?.name)} / 同比 ${formatValue(kpi.yoy ?? '-', series[0]?.name)}</div>
       </div>
     </div>`
   }
   if (series.length === 0) return '<div style="text-align:center;color:#999;padding:40px">暂无数据</div>'
+  // 多个指标各一张渐变小卡。按"一行放得下就并排、放不下就换行"估每张卡的宽度，再按卡宽定内边距和数值字号
+  const n = series.length
+  const rowWidth = width - 24
+  const cardWidth = n * 120 + (n - 1) * 16 <= rowWidth
+    ? (rowWidth - (n - 1) * 16) / n
+    : Math.max(120, Math.min(rowWidth, 180))
+  const pad = cardWidth < 170 ? 12 : 22
   return `<div style="height:100%;display:flex;flex-wrap:wrap;gap:16px;justify-content:center;align-items:center;padding:12px;box-sizing:border-box;overflow:auto">
-    ${series.map((s, i) => `
-      <div style="text-align:center;min-width:120px;padding:14px 22px;background:linear-gradient(135deg,${colors[i % colors.length]},${colors[(i + 2) % colors.length]});border-radius:8px;color:#fff">
-        <div style="font-size:28px;font-weight:bold">${formatValue(s.data[0], s.name)}</div>
+    ${series.map((s, i) => {
+      const text = formatValue(s.data[0], s.name)
+      const font = fitFontSize(text, Math.max(cardWidth - pad * 2, 50), 28, 16)
+      return `
+      <div style="text-align:center;min-width:min(120px,100%);padding:14px ${pad}px;background:linear-gradient(135deg,${colors[i % colors.length]},${colors[(i + 2) % colors.length]});border-radius:8px;color:#fff">
+        <div style="font-size:${font}px;font-weight:bold;white-space:nowrap">${text}</div>
         <div style="font-size:13px;margin-top:4px;opacity:.9">${s.name}</div>
-      </div>`).join('')}
+      </div>`
+    }).join('')}
   </div>`
 }
 
@@ -365,6 +396,13 @@ function kpiHtml(): string {
 let lastResult: ChartQueryResult | null = null
 let lastType = ''
 let lastCategories: string[] = []
+/** KPI 是 HTML 画的，没有 ECharts 的 ResizeObserver；字号按容器宽度算，容器变了要重画 */
+let kpiResizeObserver: ResizeObserver | null = null
+
+function stopKpiObserver() {
+  kpiResizeObserver?.disconnect()
+  kpiResizeObserver = null
+}
 
 function render() {
   const el = containerRef.value
@@ -380,9 +418,20 @@ function render() {
       resizeObserver = null
       lastResult = null
     }
+    if (type === 'kpi') {
+      // 窗口或卡片变宽变窄（手机横竖屏切换）后按新宽度重算字号
+      if (!kpiResizeObserver) {
+        kpiResizeObserver = new ResizeObserver(scheduleRender)
+        kpiResizeObserver.observe(el)
+      }
+    } else {
+      stopKpiObserver()
+    }
     el.innerHTML = type === 'kpi' ? kpiHtml() : tableHtml()
     return
   }
+
+  stopKpiObserver()
 
   const option = buildOption()
   if (!option) return
@@ -435,6 +484,7 @@ function scheduleRender() {
 onBeforeUnmount(() => {
   resizeObserver?.disconnect()
   resizeObserver = null
+  stopKpiObserver()
   chart?.dispose()
   chart = null
 })
