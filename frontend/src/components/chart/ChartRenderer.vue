@@ -446,7 +446,7 @@ defineExpose({
 </script>
 
 <template>
-  <div class="chart-renderer" :class="{ 'is-table': String(type) === 'table' }" :style="{ height: typeof height === 'number' ? height + 'px' : height }">
+  <div class="chart-renderer" :class="{ 'is-table': String(type) === 'table', 'is-dark': dark }" :style="{ height: typeof height === 'number' ? height + 'px' : height }">
     <div ref="containerRef" class="cr-container"></div>
   </div>
 </template>
@@ -487,5 +487,18 @@ defineExpose({
 .cr-container :deep(table.cr-table tr.summary td) {
   font-weight: 600;
   background: #f5f7fa;
+}
+/* 深色（大屏）：表格是 HTML 画的，不跟 ECharts 的深色主题走，要单独换成浅色文字和表头 */
+.chart-renderer.is-dark :deep(table.cr-table th) {
+  background: rgba(0, 212, 255, 0.1);
+  color: #cfe9ff;
+  border-bottom-color: rgba(0, 212, 255, 0.3);
+}
+.chart-renderer.is-dark :deep(table.cr-table td) {
+  color: #dfe9f5;
+  border-bottom-color: rgba(255, 255, 255, 0.1);
+}
+.chart-renderer.is-dark :deep(table.cr-table tr.summary td) {
+  background: rgba(0, 212, 255, 0.08);
 }
 </style>
