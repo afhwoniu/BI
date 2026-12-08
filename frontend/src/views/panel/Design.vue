@@ -2,13 +2,24 @@
 import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { useRoute, useRouter, onBeforeRouteLeave } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Close, DArrowLeft, DArrowRight, Delete, Lock, Plus, Rank, RefreshRight, Search, Setting, Unlock, View } from '@element-plus/icons-vue'
+import {
+  Close, DArrowLeft, DArrowRight, DataBoard, Delete, Hide, Iphone, Lock,
+  Monitor, Plus, Rank, RefreshLeft, RefreshRight, Search, Setting, Unlock, View, WarningFilled
+} from '@element-plus/icons-vue'
 import { GridLayout, GridItem } from 'grid-layout-plus'
 import { getChartList, getChartDetail, queryChart, type Chart, type ChartQueryResult } from '@/api/chart'
 import { getDatasetList, getDatasetDetail, type DatasetField } from '@/api/dataset'
-import { getPanelDetail, createPanel, updatePanel, parsePanelConfig, parseItemBindings, type PanelItem, type PanelItemUpdate, type FilterRole } from '@/api/panel'
+import {
+  getPanelDetail, createPanel, updatePanel, parsePanelConfig, parseItemBindings, defaultPanelDevices,
+  type PanelItem, type PanelItemUpdate, type FilterRole, type PanelDevicesConfig
+} from '@/api/panel'
 import PanelCard from '@/components/panel/PanelCard.vue'
-import { getPanelGrid, normalizePanelLayout, nextLayoutY, defaultItemSize, panelGridVars, type PanelLayoutItem } from '@/components/panel/panelLayout'
+import {
+  getPanelGrid, normalizePanelLayout, nextLayoutY, defaultItemSize, panelGridVars,
+  resolveAllDeviceLayouts, deriveScreenLayout, deriveMobileLayout, serializeLayoutBox,
+  screenContentHeight, isScreenOverflow, PANEL_GRID,
+  type PanelLayoutItem, type PanelDevice, type DeviceLayoutBox
+} from '@/components/panel/panelLayout'
 import ParamFilterBar from '@/components/params/ParamFilterBar.vue'
 import { buildChartParams, applyParamDefaults, describeActiveParams, hasValue } from '@/utils/chartParams'
 import { chartTypeLabel } from '@/utils/chartTypes'
@@ -16,10 +27,11 @@ import { useSplitLayout } from '@/composables/useSplitLayout'
 import { useUserStore } from '@/stores/user'
 
 /**
- * 面板编辑器（所见即所得）。
- * 画布里渲染的就是实际页面的卡片组件、网格参数和筛选栏：预览页、大屏页用的是同一套，
- * 在这里排成什么样，保存后实际页面就是什么样。
- * 编辑操作放在悬浮工具条和右侧设置区，不占用卡片的空间。
+ * 面板编辑器（所见即所得，一份内容 + 三端独立展示设置）。
+ * 顶部切换「电脑 / 大屏 / 手机」：
+ *  - 共用图表、筛选器和字段绑定；
+ *  - 大屏和手机默认按电脑布局自动派生，拖动/调尺寸/隐藏后成为该端独立布局，互不影响；
+ *  - 大屏画布按固定设计稿（1920x1080 或 3840x2160）等比缩小显示，拖动通过 transformScale 跟手。
  */
 const route = useRoute()
 const router = useRouter()
@@ -30,17 +42,60 @@ const panelId = ref<number | null>(null)
 const saving = ref(false)
 const refreshing = ref(false)
 const dirty = ref(false)
-/** 加载面板期间不记"未保存"，也不触发面板类型切换时的重新排布 */
+/** 加载面板或切换设备期间不记"未保存"，也不误把派生端标成独立布局 */
 let loadingPanel = false
+let suppressLayoutEvent = false
+
 function markDirty() {
   if (!loadingPanel) dirty.value = true
 }
 
 const form = ref({
   name: '',
-  panelType: 'pc_dashboard',
   remark: ''
 })
+
+/** 当前正在编辑的展示端 */
+const activeDevice = ref<PanelDevice>('pc')
+const devices = ref<PanelDevicesConfig>(defaultPanelDevices())
+/** 大屏 / 手机是否已脱离电脑版独立排布（false = 随电脑版自动派生，保存时写 null） */
+const customized = ref<{ screen: boolean; mobile: boolean }>({ screen: false, mobile: false })
+
+const deviceTabs: Array<{ key: PanelDevice; label: string }> = [
+  { key: 'pc', label: '电脑' },
+  { key: 'screen', label: '大屏' },
+  { key: 'mobile', label: '手机' }
+]
+const deviceLabel: Record<PanelDevice, string> = { pc: '电脑', screen: '大屏', mobile: '手机' }
+
+const screenPresets = [
+  { label: '1920 × 1080（标准 16:9，推荐）', value: '1920x1080', w: 1920, h: 1080 },
+  { label: '3840 × 2160（4K 16:9）', value: '3840x2160', w: 3840, h: 2160 }
+]
+
+const screenSizeKey = computed({
+  get: () => `${devices.value.screen.designWidth}x${devices.value.screen.designHeight}`,
+  set: (v: string) => {
+    const found = screenPresets.find(p => p.value === v)
+    if (!found) return
+    devices.value.screen.designWidth = found.w
+    devices.value.screen.designHeight = found.h
+    markDirty()
+  }
+})
+
+/** 切换某端是否启用（至少保留一个展示端） */
+function toggleDeviceEnabled(dev: PanelDevice, nextVal: boolean) {
+  if (!nextVal) {
+    const enabledCount = Number(devices.value.pc.enabled) + Number(devices.value.screen.enabled) + Number(devices.value.mobile.enabled)
+    if (enabledCount <= 1 && devices.value[dev].enabled) {
+      ElMessage.warning('至少保留一个启用的展示端')
+      return
+    }
+  }
+  devices.value[dev].enabled = nextVal
+  markDirty()
+}
 
 const { layout, resizing, startResize, resetLayout } = useSplitLayout({
   storageKey: 'bi.panel.designer.layout',
@@ -70,7 +125,6 @@ const defaultSourceOptions = [
   { label: '本月', value: 'currentMonth' }
 ]
 
-/** 某个默认值来源是否适用于该筛选器（时间类才能默认本月，机构/科室才能默认当前用户组织） */
 function filterDefaultApplies(filter: FilterRole, source: string): boolean {
   if (!source) return true
   if (source === 'currentMonth') return filter.type === 'date' || filter.type === 'daterange'
@@ -78,7 +132,6 @@ function filterDefaultApplies(filter: FilterRole, source: string): boolean {
   return true
 }
 
-// 下拉的选项来自"数据集字段去重值"时，要选数据集和字段
 const datasetOptions = ref<Array<{ id: number; name: string }>>([])
 const datasetFieldCache = ref<Map<number, DatasetField[]>>(new Map())
 const optionsFieldLoading = ref(false)
@@ -111,7 +164,6 @@ async function onOptionsDatasetChange(filter: FilterRole, datasetId: number | un
 const datasetFieldsOf = (filter: FilterRole): DatasetField[] =>
   filter.optionsDatasetId ? (datasetFieldCache.value.get(filter.optionsDatasetId) || []) : []
 
-// 右侧"筛选器"页：上面是清单，点一条在下面编辑
 const editingFilterId = ref('')
 const editingFilter = computed(() => filterRoles.value.find(f => f.id === editingFilterId.value) || null)
 
@@ -134,53 +186,192 @@ function removeGlobalFilter(index: number) {
   if (removed) {
     if (editingFilterId.value === removed.id) editingFilterId.value = ''
     delete filterValues.value[removed.id]
-    // 清理各图表上对这个筛选器的绑定
-    for (const item of canvasItems.value) {
-      if (item.bindings[removed.id]) delete item.bindings[removed.id]
+    for (const c of panelCharts.value) {
+      if (c.bindings[removed.id]) delete c.bindings[removed.id]
     }
   }
   markDirty()
   applyFilters()
 }
 
-/** 角色/控件类型变了，参数的含义跟着变：重新套默认值并重新取数 */
 function onFilterStructChanged() {
   applyParamDefaults(filterRoles.value, filterValues.value, userStore.orgId || undefined)
   markDirty()
   applyFilters()
 }
 
-/** 当前生效的参数（画布上的筛选标签，与实际页面一致） */
 const activeParams = computed(() => describeActiveParams(filterRoles.value, filterValues.value))
-
-/** 必填但还没选值的筛选器。设计器里不强制必填（没选也照常出图，方便排布），所以单独提示一下 */
 const missingRequired = computed(() => filterRoles.value.filter(fr => fr.required && !hasValue(filterValues.value[fr.id], fr)).map(fr => fr.label))
 
-// ---------- 画布上的图表 ----------
+// ---------- 面板图表清单（三端共享） + 三端独立布局 ----------
+interface PanelChartMeta {
+  i: string
+  chartId: number
+  chartName: string
+  chartType: string
+  bindings: Record<string, string>
+  spec: any | null
+}
+
 interface CanvasItem extends PanelLayoutItem {
   chartId: number
   chartName: string
   chartType: string
-  /** 筛选角色 → 物理字段 绑定 */
   bindings: Record<string, string>
-  /** 该图表的 v2 定义（渲染器读取样式、排序等） */
   spec: any | null
 }
+
+const panelCharts = ref<PanelChartMeta[]>([])
+const deviceLayouts = reactive<Record<PanelDevice, Map<string, DeviceLayoutBox>>>({
+  pc: new Map(),
+  screen: new Map(),
+  mobile: new Map()
+})
+/** 当前端正在网格中编辑的可见卡片列表 */
 const canvasItems = ref<CanvasItem[]>([])
 const results = ref<Map<string, ChartQueryResult>>(new Map())
-/** 取数失败 / 筛选器未绑定等提示，显示在卡片标题右侧 */
 const itemHints = ref<Map<string, string[]>>(new Map())
 
-/** 网格参数：与实际页面共用同一份 */
-const grid = computed(() => getPanelGrid(form.value.panelType))
-const pageClass = computed(() => ({ pc_dashboard: 'is-pc', big_screen: 'is-screen', mobile: 'is-mobile' }[form.value.panelType] || 'is-pc'))
-
+const grid = computed(() => getPanelGrid(activeDevice.value))
+const pageClass = computed(() => ({ pc: 'is-pc', screen: 'is-screen', mobile: 'is-mobile' }[activeDevice.value]))
 const canvasEditable = reactive({ isDraggable: true, isResizable: true })
 
 const selectedKey = ref('')
 const selectedItem = computed(() => canvasItems.value.find(i => i.i === selectedKey.value) || null)
+const chartsOnCanvas = computed(() => new Set(panelCharts.value.map(c => c.chartId)))
 
-const chartsOnCanvas = computed(() => new Set(canvasItems.value.map(i => i.chartId)))
+/** 当前端被隐藏的图表清单 */
+const hiddenOnDevice = computed(() =>
+  panelCharts.value.filter(c => deviceLayouts[activeDevice.value].get(c.i)?.hidden === true)
+)
+
+/** 从电脑布局重新派生未独立排布的大屏 / 手机端 */
+function refreshDerivedFromPc(target?: 'screen' | 'mobile') {
+  const pcList: PanelLayoutItem[] = panelCharts.value.map(c => {
+    const b = deviceLayouts.pc.get(c.i) || { x: 0, y: 0, w: 6, h: 8 }
+    return { i: c.i, chartType: c.chartType, ...b }
+  })
+  const toMap = (list: PanelLayoutItem[]) => {
+    const m = new Map<string, DeviceLayoutBox>()
+    for (const it of list) m.set(it.i, { x: it.x, y: it.y, w: it.w, h: it.h })
+    return m
+  }
+  if ((!target || target === 'screen') && !customized.value.screen) {
+    deviceLayouts.screen = toMap(deriveScreenLayout(pcList))
+  }
+  if ((!target || target === 'mobile') && !customized.value.mobile) {
+    deviceLayouts.mobile = toMap(deriveMobileLayout(pcList, PANEL_GRID.pc_dashboard.colNum, PANEL_GRID.pc_dashboard.rowHeight))
+  }
+}
+
+/** 把当前端的布局 Map 同步到网格列表（只含未隐藏项） */
+function rebuildActiveCanvas() {
+  suppressLayoutEvent = true
+  const map = deviceLayouts[activeDevice.value]
+  const visible: CanvasItem[] = []
+  for (const c of panelCharts.value) {
+    const box = map.get(c.i)
+    if (!box || box.hidden) continue
+    visible.push({
+      ...c,
+      x: box.x,
+      y: box.y,
+      w: box.w,
+      h: box.h,
+      static: box.static === true
+    })
+  }
+  canvasItems.value = normalizePanelLayout(visible, grid.value.colNum)
+  if (selectedKey.value && !canvasItems.value.some(x => x.i === selectedKey.value)) {
+    selectedKey.value = ''
+  }
+  nextTick(() => {
+    suppressLayoutEvent = false
+  })
+}
+
+/** 把画布当前可见项的坐标写回当前端 Map，返回是否真的有坐标变化 */
+function commitCanvasToMap(): boolean {
+  const map = deviceLayouts[activeDevice.value]
+  let changed = false
+  for (const it of canvasItems.value) {
+    const prev = map.get(it.i)
+    if (!prev || prev.x !== it.x || prev.y !== it.y || prev.w !== it.w || prev.h !== it.h || !!prev.static !== !!it.static) {
+      changed = true
+    }
+    map.set(it.i, {
+      x: it.x,
+      y: it.y,
+      w: it.w,
+      h: it.h,
+      ...(it.static ? { static: true } : {})
+    })
+  }
+  return changed
+}
+
+function markCurrentDeviceEdited() {
+  if (activeDevice.value === 'pc') {
+    refreshDerivedFromPc()
+  } else {
+    customized.value[activeDevice.value] = true
+  }
+  markDirty()
+}
+
+function switchDevice(dev: PanelDevice) {
+  if (activeDevice.value === dev) return
+  commitCanvasToMap()
+  activeDevice.value = dev
+  rebuildActiveCanvas()
+}
+
+function resetDeviceFromPc(dev: 'screen' | 'mobile') {
+  customized.value[dev] = false
+  refreshDerivedFromPc(dev)
+  if (activeDevice.value === dev) rebuildActiveCanvas()
+  markDirty()
+  ElMessage.success(`已按电脑版重新生成${deviceLabel[dev]}布局`)
+}
+
+// ---------- 大屏等比缩放与超屏提示 ----------
+const canvasScrollRef = ref<HTMLDivElement>()
+const scrollWidth = ref(1000)
+let scrollResizeObserver: ResizeObserver | null = null
+
+const screenScale = computed(() => {
+  if (activeDevice.value !== 'screen') return 1
+  const avail = Math.max(320, scrollWidth.value - 32)
+  return Math.min(1, Math.max(0.2, avail / devices.value.screen.designWidth))
+})
+
+const screenPageHeight = computed(() => {
+  const designH = devices.value.screen.designHeight
+  const contentH = screenContentHeight(canvasItems.value)
+  return Math.max(designH, contentH)
+})
+
+const screenOverflow = computed(() =>
+  activeDevice.value === 'screen' && isScreenOverflow(canvasItems.value, devices.value.screen.designHeight)
+)
+
+const screenStageStyle = computed(() => {
+  if (activeDevice.value !== 'screen') return undefined
+  return {
+    width: `${Math.round(devices.value.screen.designWidth * screenScale.value)}px`,
+    height: `${Math.round(screenPageHeight.value * screenScale.value)}px`
+  }
+})
+
+const screenPageStyle = computed(() => {
+  if (activeDevice.value !== 'screen') return undefined
+  return {
+    width: `${devices.value.screen.designWidth}px`,
+    minHeight: `${devices.value.screen.designHeight}px`,
+    transform: `scale(${screenScale.value})`,
+    transformOrigin: 'top left'
+  }
+})
 
 /** 大屏页头的时钟（与实际大屏页面一致） */
 const nowText = ref('')
@@ -188,46 +379,98 @@ let clockTimer: any = null
 
 function toggleLock(item: CanvasItem) {
   item.static = !item.static
+  commitCanvasToMap()
+  markCurrentDeviceEdited()
 }
 
 function toggleSelectedLock() {
   if (selectedItem.value) toggleLock(selectedItem.value)
 }
 
+/** 在当前端隐藏一张图（不影响其它端，也不删除图表本身） */
+function hideOnCurrentDevice(itemKey: string) {
+  commitCanvasToMap()
+  const map = deviceLayouts[activeDevice.value]
+  const prev = map.get(itemKey) || { x: 0, y: 0, w: 6, h: 8 }
+  map.set(itemKey, { ...prev, hidden: true })
+  markCurrentDeviceEdited()
+  rebuildActiveCanvas()
+}
+
+/** 重新在当前端显示某张被隐藏的图 */
+function showOnCurrentDevice(itemKey: string) {
+  commitCanvasToMap()
+  const map = deviceLayouts[activeDevice.value]
+  const prev = map.get(itemKey)
+  const meta = panelCharts.value.find(c => c.i === itemKey)
+  const def = defaultItemSize(meta?.chartType || 'bar', grid.value.colNum)
+  map.set(itemKey, {
+    x: prev?.x ?? 0,
+    y: prev?.y ?? nextLayoutY(canvasItems.value),
+    w: prev?.w ?? def.w,
+    h: prev?.h ?? def.h,
+    ...(prev?.static ? { static: true } : {})
+  })
+  markCurrentDeviceEdited()
+  rebuildActiveCanvas()
+  selectedKey.value = itemKey
+}
+
+/** 从面板彻底移除图表（三端同时移除） */
 function removeItem(itemKey: string) {
-  const index = canvasItems.value.findIndex(i => i.i === itemKey)
+  const index = panelCharts.value.findIndex(c => c.i === itemKey)
   if (index < 0) return
-  canvasItems.value.splice(index, 1)
+  panelCharts.value.splice(index, 1)
+  deviceLayouts.pc.delete(itemKey)
+  deviceLayouts.screen.delete(itemKey)
+  deviceLayouts.mobile.delete(itemKey)
   results.value.delete(itemKey)
   itemHints.value.delete(itemKey)
   if (selectedKey.value === itemKey) selectedKey.value = ''
+  refreshDerivedFromPc()
+  rebuildActiveCanvas()
   markDirty()
 }
 
-/** 新加的图表放在最下面一行 */
+/** 新加的图表加入全部三端，放在当前最下面一行 */
 function addChart(chart: Chart) {
   if (!chart.id) return
-  const size = defaultItemSize(chart.chartType, grid.value.colNum)
+  commitCanvasToMap()
   const key = `item-${chart.id}-${Date.now()}`
-  canvasItems.value.push({
+  const meta: PanelChartMeta = {
     i: key,
     chartId: chart.id,
     chartName: chart.name,
     chartType: chart.chartType || 'bar',
-    x: 0,
-    y: nextLayoutY(canvasItems.value),
-    w: size.w,
-    h: size.h,
     bindings: {},
     spec: null
-  })
+  }
+  panelCharts.value.push(meta)
+
+  // 电脑端始终放底部
+  const pcVisible = [...deviceLayouts.pc.values()].filter(b => !b.hidden)
+  const pcSize = defaultItemSize(meta.chartType, PANEL_GRID.pc_dashboard.colNum)
+  deviceLayouts.pc.set(key, { x: 0, y: nextLayoutY(pcVisible), w: pcSize.w, h: pcSize.h })
+
+  // 已独立排布的大屏 / 手机放底部，未独立排布的由电脑自动派生
+  if (customized.value.screen) {
+    const vis = [...deviceLayouts.screen.values()].filter(b => !b.hidden)
+    const sz = defaultItemSize(meta.chartType, PANEL_GRID.big_screen.colNum)
+    deviceLayouts.screen.set(key, { x: 0, y: nextLayoutY(vis), w: sz.w, h: sz.h })
+  }
+  if (customized.value.mobile) {
+    const vis = [...deviceLayouts.mobile.values()].filter(b => !b.hidden)
+    const sz = defaultItemSize(meta.chartType, PANEL_GRID.mobile.colNum)
+    deviceLayouts.mobile.set(key, { x: 0, y: nextLayoutY(vis), w: sz.w, h: sz.h })
+  }
+  refreshDerivedFromPc()
+  rebuildActiveCanvas()
+
   selectedKey.value = key
   markDirty()
   renderItem(key)
-  // 新图表在最下面，滚过去让它露出来
   nextTick(() => {
-    const scroller = document.querySelector('.canvas-scroll')
-    if (scroller) scroller.scrollTop = scroller.scrollHeight
+    if (canvasScrollRef.value) canvasScrollRef.value.scrollTop = canvasScrollRef.value.scrollHeight
   })
 }
 
@@ -235,9 +478,9 @@ function setItemSize(patch: { w?: number; h?: number }) {
   const item = selectedItem.value
   if (!item) return
   Object.assign(item, patch)
-  // 改宽度后可能越界或压到别的图表：按网格规则重新整理（与拖拽后的处理一致）
   canvasItems.value = normalizePanelLayout(canvasItems.value, grid.value.colNum)
-  markDirty()
+  commitCanvasToMap()
+  markCurrentDeviceEdited()
 }
 const setSelectedWidth = (w: number | undefined) => { if (w) setItemSize({ w }) }
 const setSelectedHeight = (h: number | undefined) => { if (h) setItemSize({ h }) }
@@ -256,54 +499,23 @@ const widthPresets = computed(() => {
 })
 
 function onLayoutUpdated() {
-  // 网格组件在挂载、拖动、缩放后都会触发；加载期间不算修改
-  markDirty()
+  if (loadingPanel || suppressLayoutEvent) return
+  // 只在坐标真正变化时才记改动（避免网格挂载或切设备触发假脏标记、误把派生端写成独立布局）
+  if (!commitCanvasToMap()) return
+  markCurrentDeviceEdited()
 }
-
-/** 面板类型变了，列数跟着变：把现有图表按比例换算到新的列数上，再按新列数整理 */
-function rescaleForColumns(items: CanvasItem[], from: number, to: number): CanvasItem[] {
-  if (from === to) return items
-  if (to <= 4) {
-    // 窄屏只有一列宽：每个图表占满一行，保持先后顺序
-    return normalizePanelLayout(items.map(it => ({ ...it, x: 0, w: to })), to)
-  }
-  const ratio = to / from
-  return normalizePanelLayout(
-    items.map(it => ({ ...it, x: Math.round(it.x * ratio), w: Math.max(1, Math.round(it.w * ratio)) })),
-    to
-  )
-}
-
-/** 切到移动端之前的那份宽屏布局：移动端每个图表占满一行，切回来时按它换算，不至于全部变成通栏 */
-let wideLayout: { colNum: number; items: CanvasItem[] } | null = null
-
-watch(() => form.value.panelType, (type, oldType) => {
-  if (loadingPanel || canvasItems.value.length === 0 || !oldType) return
-  const from = getPanelGrid(oldType).colNum
-  const to = getPanelGrid(type).colNum
-  if (from > 4 && to <= 4) {
-    wideLayout = { colNum: from, items: canvasItems.value.map(it => ({ ...it })) }
-    canvasItems.value = rescaleForColumns(canvasItems.value, from, to)
-  } else if (from <= 4 && to > 4 && wideLayout) {
-    canvasItems.value = rescaleForColumns(wideLayout.items.map(it => ({ ...it })), wideLayout.colNum, to)
-  } else {
-    canvasItems.value = rescaleForColumns(canvasItems.value, from, to)
-  }
-  markDirty()
-})
 
 // ---------- 取数 ----------
 async function renderItem(itemKey: string) {
-  const item = canvasItems.value.find(i => i.i === itemKey)
-  if (!item?.chartId) return
+  const meta = panelCharts.value.find(c => c.i === itemKey)
+  if (!meta?.chartId) return
 
-  const { params, unbound } = buildChartParams(filterRoles.value, filterValues.value, item.bindings)
-  // 设计器里不强制必填：没选值也照常出图，方便排布（实际页面会提示先选择）
+  const { params, unbound } = buildChartParams(filterRoles.value, filterValues.value, meta.bindings)
   const relaxed = params.map(p => ({ ...p, required: false }))
   const hints = unbound.length > 0 ? [`筛选器未绑定字段：${unbound.join('、')}，对该图表不生效`] : []
 
   try {
-    const res = await queryChart(item.chartId, { params: relaxed, skipCache: true })
+    const res = await queryChart(meta.chartId, { params: relaxed, skipCache: true })
     if (res.code === 0 && res.data) {
       if (res.data.pendingParams?.length) {
         results.value.delete(itemKey)
@@ -311,7 +523,9 @@ async function renderItem(itemKey: string) {
         return
       }
       results.value.set(itemKey, res.data)
-      item.spec = res.data.specJson ? JSON.parse(res.data.specJson) : null
+      meta.spec = res.data.specJson ? JSON.parse(res.data.specJson) : null
+      const ci = canvasItems.value.find(x => x.i === itemKey)
+      if (ci) ci.spec = meta.spec
       itemHints.value.set(itemKey, hints)
     } else {
       results.value.delete(itemKey)
@@ -327,13 +541,13 @@ async function renderItem(itemKey: string) {
 async function applyFilters() {
   refreshing.value = true
   try {
-    await Promise.all(canvasItems.value.map(item => renderItem(item.i)))
+    await Promise.all(panelCharts.value.map(c => renderItem(c.i)))
   } finally {
     refreshing.value = false
   }
 }
 
-// ---------- 选中图表的筛选绑定（要该图表数据集的字段） ----------
+// ---------- 选中图表的筛选绑定 ----------
 const itemFieldsCache = ref<Map<number, DatasetField[]>>(new Map())
 const selectedItemFields = computed<DatasetField[]>(() =>
   selectedItem.value ? (itemFieldsCache.value.get(selectedItem.value.chartId) || []) : []
@@ -358,8 +572,14 @@ watch(selectedItem, (item) => {
 function setSelectedBinding(roleId: string, field: string) {
   const item = selectedItem.value
   if (!item) return
-  if (field) item.bindings[roleId] = field
-  else delete item.bindings[roleId]
+  const meta = panelCharts.value.find(c => c.i === item.i)
+  if (field) {
+    item.bindings[roleId] = field
+    if (meta) meta.bindings[roleId] = field
+  } else {
+    delete item.bindings[roleId]
+    if (meta) delete meta.bindings[roleId]
+  }
   markDirty()
   renderItem(item.i)
 }
@@ -410,6 +630,14 @@ onMounted(async () => {
   clockTimer = setInterval(() => {
     nowText.value = new Date().toLocaleString('zh-CN')
   }, 1000)
+  if (canvasScrollRef.value) {
+    scrollWidth.value = canvasScrollRef.value.clientWidth || 1000
+    scrollResizeObserver = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect.width
+      if (w) scrollWidth.value = w
+    })
+    scrollResizeObserver.observe(canvasScrollRef.value)
+  }
   await loadCharts()
   if (route.params.id) {
     panelId.value = Number(route.params.id)
@@ -420,6 +648,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('beforeunload', onBeforeUnload)
+  scrollResizeObserver?.disconnect()
   if (clockTimer) clearInterval(clockTimer)
   results.value.clear()
 })
@@ -433,34 +662,51 @@ async function loadPanel(id: number) {
       ok = true
       form.value = {
         name: res.data.name,
-        panelType: res.data.panelType || 'pc_dashboard',
         remark: res.data.remark || ''
       }
-      // 面板配置 v2（v1 globalFilters 自动迁移）
       const cfg = parsePanelConfig(res.data.configJson || '{}')
       filterRoles.value = cfg.filterRoles
       linkageEnabled.value = cfg.linkageEnabled
+      devices.value = cfg.devices
       filterValues.value = {}
       applyParamDefaults(filterRoles.value, filterValues.value, userStore.orgId || undefined)
 
-      const colNum = getPanelGrid(form.value.panelType).colNum
-      // 按网格规则整理一次：旧数据缺 x/y、面板类型改过列数的也能正常排开（预览页用的是同一规则）
-      canvasItems.value = normalizePanelLayout(res.data.items.map((item: PanelItem, index: number) => {
-        const l = JSON.parse(item.layoutJson || '{}')
-        return {
-          i: `item-${item.chartId}-${index}`,
-          chartId: item.chartId || 0,
-          chartName: item.chartName || '',
-          chartType: item.chartType || 'bar',
-          x: l.x ?? 0,
-          y: l.y ?? index * 4,
-          w: l.w ?? 6,
-          h: l.h ?? 8,
-          static: l.static === true,
-          bindings: parseItemBindings(item.configJson),
-          spec: null
-        }
-      }), colNum)
+      // 兼容旧大屏/旧手机面板：按原本的面板类型进入对应端，或者保持默认电脑端
+      if (res.data.panelType === 'big_screen' && !res.data.items.some(x => x.screenLayoutJson)) {
+        activeDevice.value = 'screen'
+      } else if (res.data.panelType === 'mobile' && !res.data.items.some(x => x.mobileLayoutJson)) {
+        activeDevice.value = 'mobile'
+      } else {
+        activeDevice.value = devices.value.pc.enabled ? 'pc' : devices.value.screen.enabled ? 'screen' : 'mobile'
+      }
+
+      const rawItems = res.data.items.map((item: PanelItem, index: number) => ({
+        i: `item-${item.chartId}-${index}`,
+        chartId: item.chartId || 0,
+        chartName: item.chartName || '',
+        chartType: item.chartType || 'bar',
+        layoutJson: item.layoutJson,
+        screenLayoutJson: item.screenLayoutJson,
+        mobileLayoutJson: item.mobileLayoutJson,
+        bindings: parseItemBindings(item.configJson)
+      }))
+
+      panelCharts.value = rawItems.map(r => ({
+        i: r.i,
+        chartId: r.chartId,
+        chartName: r.chartName,
+        chartType: r.chartType,
+        bindings: r.bindings,
+        spec: null
+      }))
+
+      const resolved = resolveAllDeviceLayouts(rawItems, res.data.panelType)
+      deviceLayouts.pc = resolved.pc
+      deviceLayouts.screen = resolved.screen
+      deviceLayouts.mobile = resolved.mobile
+      customized.value = { ...resolved.customized }
+
+      rebuildActiveCanvas()
       await nextTick()
       await applyFilters()
       await nextTick()
@@ -482,23 +728,33 @@ async function handleSave(): Promise<boolean> {
     ElMessage.warning('请填写面板名称')
     return false
   }
+  commitCanvasToMap()
   saving.value = true
   try {
-    const items: PanelItemUpdate[] = canvasItems.value.map((item, i) => ({
-      chartId: item.chartId,
-      // 锁定状态跟着布局保存（只对编辑器有意义，展示页面不读它）
-      layoutJson: JSON.stringify({ x: item.x, y: item.y, w: item.w, h: item.h, ...(item.static ? { static: true } : {}) }),
-      configJson: JSON.stringify({ bindings: item.bindings }),
-      sortOrder: i + 1
-    }))
+    const items: PanelItemUpdate[] = panelCharts.value.map((c, i) => {
+      const pcBox = deviceLayouts.pc.get(c.i) || { x: 0, y: i * 4, w: 6, h: 8 }
+      const screenBox = customized.value.screen ? deviceLayouts.screen.get(c.i) : undefined
+      const mobileBox = customized.value.mobile ? deviceLayouts.mobile.get(c.i) : undefined
+      return {
+        chartId: c.chartId,
+        layoutJson: serializeLayoutBox(pcBox),
+        screenLayoutJson: screenBox ? serializeLayoutBox(screenBox) : null,
+        mobileLayoutJson: mobileBox ? serializeLayoutBox(mobileBox) : null,
+        configJson: JSON.stringify({ bindings: c.bindings }),
+        sortOrder: i + 1
+      }
+    })
     const configJson = JSON.stringify({
       version: 2,
       filterRoles: filterRoles.value,
-      linkageEnabled: linkageEnabled.value
+      linkageEnabled: linkageEnabled.value,
+      devices: devices.value
     })
+    // panelType 保留作旧代码兼容：以启用的第一个端为准
+    const panelType = devices.value.pc.enabled ? 'pc_dashboard' : devices.value.screen.enabled ? 'big_screen' : 'mobile'
     const payload = {
       name: form.value.name,
-      panelType: form.value.panelType,
+      panelType,
       configJson,
       remark: form.value.remark,
       items
@@ -510,7 +766,7 @@ async function handleSave(): Promise<boolean> {
       ok = res.code === 0
       message = res.message || ''
     } else {
-      const res = await createPanel({ name: form.value.name, panelType: form.value.panelType, remark: form.value.remark })
+      const res = await createPanel({ name: form.value.name, panelType, configJson, remark: form.value.remark })
       if (res.code !== 0 || !res.data) {
         message = res.message || ''
       } else {
@@ -518,7 +774,6 @@ async function handleSave(): Promise<boolean> {
         const saved = await updatePanel(panelId.value, payload)
         ok = saved.code === 0
         message = saved.message || ''
-        // 切到编辑模式的地址（不刷新页面）
         if (ok) router.replace({ name: 'PanelDesign', params: { id: panelId.value } })
       }
     }
@@ -538,7 +793,7 @@ async function handleSave(): Promise<boolean> {
   }
 }
 
-/** 新窗口打开实际页面：大屏类型打开大屏页，移动端类型打开手机面板页，其余打开预览页 */
+/** 按当前正在编辑的展示端，在新窗口打开对应实际页面 */
 async function openPreview() {
   if (!panelId.value || dirty.value) {
     try {
@@ -548,9 +803,9 @@ async function openPreview() {
     }
     if (!(await handleSave())) return
   }
-  const target = form.value.panelType === 'big_screen'
+  const target = activeDevice.value === 'screen'
     ? { name: 'Screen', params: { id: panelId.value } }
-    : form.value.panelType === 'mobile'
+    : activeDevice.value === 'mobile'
       ? { name: 'MobilePanel', params: { id: panelId.value } }
       : { name: 'PanelPreview', params: { id: panelId.value } }
   window.open(router.resolve(target).href, '_blank')
@@ -560,10 +815,8 @@ function goBack() {
   router.push({ name: 'Panel' })
 }
 
-// 名称/类型/备注、筛选器、联动开关变了都算修改（图表的拖动、缩放由网格事件标记）
-watch([form, filterRoles, linkageEnabled], () => markDirty(), { deep: true })
+watch([form, filterRoles, linkageEnabled, devices], () => markDirty(), { deep: true })
 
-/** 选中图表后按 Delete / Backspace 移除（光标在输入框里、或有弹窗打开时不处理） */
 function onKeydown(e: KeyboardEvent) {
   if (e.key !== 'Delete' && e.key !== 'Backspace') return
   const target = e.target
@@ -571,7 +824,6 @@ function onKeydown(e: KeyboardEvent) {
     if (['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName) || (target as HTMLElement).isContentEditable) return
     if (target.closest('.el-select, .el-input, .el-textarea')) return
   }
-  // 弹窗（确认框、对话框、抽屉）打开时按键不是冲着画布来的
   if ([...document.querySelectorAll('.el-overlay')].some(el => getComputedStyle(el).display !== 'none')) return
   if (!selectedKey.value) return
   e.preventDefault()
@@ -600,19 +852,39 @@ onBeforeRouteLeave(async () => {
     <div class="design-header">
       <el-button text @click="goBack">← 返回</el-button>
       <span class="title">{{ panelId ? '编辑面板' : '新建面板' }}{{ dirty ? ' *' : '' }}</span>
+
+      <!-- 顶部展示端切换：一份内容，电脑 / 大屏 / 手机独立排布 -->
+      <div class="device-switcher" role="tablist" aria-label="切换展示端">
+        <button
+          v-for="tab in deviceTabs"
+          :key="tab.key"
+          type="button"
+          class="device-tab"
+          :class="{ active: activeDevice === tab.key, disabled: !devices[tab.key].enabled }"
+          @click="switchDevice(tab.key)"
+        >
+          <el-icon>
+            <Monitor v-if="tab.key === 'pc'" />
+            <DataBoard v-else-if="tab.key === 'screen'" />
+            <Iphone v-else />
+          </el-icon>
+          <span>{{ tab.label }}</span>
+          <span v-if="!devices[tab.key].enabled" class="off-tag">未启用</span>
+        </button>
+      </div>
+
       <div class="actions">
-        <el-button :icon="View" @click="openPreview">预览</el-button>
+        <el-button :icon="View" @click="openPreview">预览{{ deviceLabel[activeDevice] }}</el-button>
         <el-button type="primary" :loading="saving" @click="handleSave">保存</el-button>
       </div>
     </div>
 
     <div class="design-body">
-      <!-- 左栏收起后留一条窄边，点一下展开 -->
       <div v-if="layout.hideLeft" class="side-bar" title="展开图表库" @click="layout.hideLeft = false">
         <el-icon><DArrowRight /></el-icon>
       </div>
 
-      <!-- 左：图表库（点击加入面板） -->
+      <!-- 左：图表库（点击加入面板，三端共享） -->
       <template v-if="!layout.hideLeft">
       <div class="left" :style="{ width: layout.left + 'px' }">
         <el-card shadow="never" class="lib-card">
@@ -634,7 +906,7 @@ onBeforeRouteLeave(async () => {
             <el-option label="未分类" value="__none__" />
             <el-option v-for="c in libraryCategories" :key="c" :label="c" :value="c" />
           </el-select>
-          <div class="hint line">点击图表加入面板</div>
+          <div class="hint line">点击图表加入面板（三端共用）</div>
           <div class="lib-list">
             <div v-if="libraryCharts.length === 0" class="hint block">没有匹配的图表</div>
             <div
@@ -661,91 +933,139 @@ onBeforeRouteLeave(async () => {
           <div class="tool-left">
             <el-switch v-model="canvasEditable.isDraggable" active-text="可拖拽" inline-prompt size="small" />
             <el-switch v-model="canvasEditable.isResizable" active-text="可调整" inline-prompt size="small" />
-            <span class="hint"><el-icon class="hint-icon"><Rank /></el-icon>拖卡片标题栏移动，拖右下角调整大小</span>
+            <span v-if="activeDevice === 'screen'" class="scale-badge">
+              {{ devices.screen.designWidth }}×{{ devices.screen.designHeight }} · {{ Math.round(screenScale * 100) }}%
+            </span>
+            <span v-else class="hint"><el-icon class="hint-icon"><Rank /></el-icon>拖卡片标题栏移动，拖右下角调整大小</span>
           </div>
           <div class="tool-right">
-            <!-- 大屏页面本身没有筛选栏：筛选值在这里给，用来出数据 -->
-            <ParamFilterBar v-if="form.panelType !== 'pc_dashboard' && filterRoles.length > 0" v-model="filterValues" :roles="filterRoles" @apply="applyFilters" />
+            <el-button
+              v-if="activeDevice !== 'pc' && customized[activeDevice]"
+              size="small"
+              :icon="RefreshLeft"
+              @click="resetDeviceFromPc(activeDevice)"
+            >按电脑版重新生成</el-button>
+            <ParamFilterBar v-if="activeDevice !== 'pc' && filterRoles.length > 0" v-model="filterValues" :roles="filterRoles" @apply="applyFilters" />
             <el-button size="small" :icon="RefreshRight" :loading="refreshing" @click="applyFilters">刷新数据</el-button>
           </div>
         </div>
 
-        <div class="canvas-scroll" @mousedown.self="selectedKey = ''">
-          <!-- 模拟实际页面：页头 + 网格；卡片组件和网格参数与预览页/大屏页相同 -->
-          <div class="panel-page" :class="pageClass" @mousedown.self="selectedKey = ''">
-            <div v-if="form.panelType === 'big_screen'" class="page-header screen-header">
-              <h2 class="screen-title">{{ form.name || '大屏标题' }}</h2>
-              <div class="screen-time">{{ nowText }}</div>
-            </div>
-            <div v-else class="page-header">
-              <h2>{{ form.name || '未命名面板' }}</h2>
-              <ParamFilterBar v-model="filterValues" :roles="filterRoles" @apply="applyFilters">
-                <el-button type="primary" size="small" :icon="RefreshRight" @click="applyFilters">查询</el-button>
-              </ParamFilterBar>
-              <div v-if="missingRequired.length" class="design-hint">
-                必填筛选器（{{ missingRequired.join('、') }}）还没选值：实际页面会提示先选择，设计器里照常显示数据
-              </div>
-              <div v-if="activeParams.length" class="active-params">
-                <el-tag v-for="p in activeParams" :key="p.id" size="small" type="info" effect="plain">{{ p.label }}：{{ p.text }}</el-tag>
-              </div>
-            </div>
+        <!-- 大屏超出一屏提示 -->
+        <div v-if="screenOverflow" class="canvas-banner is-warn">
+          <el-icon><WarningFilled /></el-icon>
+          <span>当前大屏布局超出一屏高度（{{ devices.screen.designWidth }}×{{ devices.screen.designHeight }}），建议在大屏端隐藏次要图表或精简到 6–9 张图。</span>
+        </div>
 
-            <div class="page-grid" :class="{ empty: canvasItems.length === 0 }" :style="panelGridVars(grid)">
-              <el-empty v-if="canvasItems.length === 0" class="canvas-empty" description="点击左侧图表库，把图表加到面板里" />
-              <GridLayout
-                v-else
-                v-model:layout="canvasItems"
-                :col-num="grid.colNum"
-                :row-height="grid.rowHeight"
-                :margin="grid.margin"
-                :is-draggable="canvasEditable.isDraggable"
-                :is-resizable="canvasEditable.isResizable"
-                :vertical-compact="true"
-                @layout-updated="onLayoutUpdated"
-              >
-                <GridItem
-                  v-for="item in canvasItems"
-                  :key="item.i"
-                  :i="item.i"
-                  :x="item.x"
-                  :y="item.y"
-                  :w="item.w"
-                  :h="item.h"
-                  :static="item.static"
-                  drag-allow-from=".panel-card__head"
-                  drag-ignore-from=".no-drag"
-                  resize-ignore-from=".no-drag"
+        <!-- 当前端已隐藏的图表，可一键恢复 -->
+        <div v-if="hiddenOnDevice.length > 0" class="canvas-banner is-info">
+          <span>{{ deviceLabel[activeDevice] }}端已隐藏 {{ hiddenOnDevice.length }} 张图：</span>
+          <el-tag
+            v-for="hc in hiddenOnDevice"
+            :key="hc.i"
+            size="small"
+            type="info"
+            effect="plain"
+            class="restore-tag"
+            @click="showOnCurrentDevice(hc.i)"
+          >+ 显示「{{ hc.chartName }}」</el-tag>
+        </div>
+
+        <div ref="canvasScrollRef" class="canvas-scroll" @mousedown.self="selectedKey = ''">
+          <div class="canvas-stage" :class="{ 'is-screen-stage': activeDevice === 'screen' }" :style="screenStageStyle">
+            <!-- 模拟实际页面：PC 流体宽度；大屏按固定设计稿缩放；手机 390 框 -->
+            <div class="panel-page" :class="pageClass" :style="screenPageStyle" @mousedown.self="selectedKey = ''">
+              <div v-if="activeDevice === 'screen'" class="page-header screen-header">
+                <h2 class="screen-title">{{ form.name || '大屏标题' }}</h2>
+                <div class="screen-time">{{ nowText }}</div>
+              </div>
+              <div v-else class="page-header">
+                <h2>{{ form.name || '未命名面板' }}</h2>
+                <ParamFilterBar v-if="activeDevice === 'pc'" v-model="filterValues" :roles="filterRoles" @apply="applyFilters">
+                  <el-button type="primary" size="small" :icon="RefreshRight" @click="applyFilters">查询</el-button>
+                </ParamFilterBar>
+                <div v-if="activeDevice === 'pc' && missingRequired.length" class="design-hint">
+                  必填筛选器（{{ missingRequired.join('、') }}）还没选值：实际页面会提示先选择，设计器里照常显示数据
+                </div>
+                <div v-if="activeParams.length" class="active-params">
+                  <el-tag v-for="p in activeParams" :key="p.id" size="small" type="info" effect="plain">{{ p.label }}：{{ p.text }}</el-tag>
+                </div>
+              </div>
+
+              <div class="page-grid" :class="{ empty: canvasItems.length === 0 }" :style="panelGridVars(grid)">
+                <el-empty
+                  v-if="canvasItems.length === 0"
+                  class="canvas-empty"
+                  :description="panelCharts.length === 0 ? '点击左侧图表库，把图表加到面板里' : `该端已隐藏全部图表，可在上方点击恢复`"
+                />
+                <GridLayout
+                  v-else
+                  :key="activeDevice"
+                  v-model:layout="canvasItems"
+                  :col-num="grid.colNum"
+                  :row-height="grid.rowHeight"
+                  :margin="grid.margin"
+                  :transform-scale="activeDevice === 'screen' ? screenScale : 1"
+                  :is-draggable="canvasEditable.isDraggable"
+                  :is-resizable="canvasEditable.isResizable"
+                  :vertical-compact="true"
+                  @layout-updated="onLayoutUpdated"
                 >
-                  <div class="canvas-item" :class="{ selected: selectedKey === item.i, locked: item.static }" @mousedown="selectedKey = item.i">
-                    <PanelCard
-                      editable
-                      :variant="form.panelType === 'big_screen' ? 'screen' : 'card'"
-                      :title="item.chartName"
-                      :chart-type="item.chartType"
-                      :result="results.get(item.i) || null"
-                      :spec="item.spec"
-                      :locked="!!item.static"
-                      :hints="itemHints.get(item.i) || []"
-                      @chart-click="selectedKey = item.i"
-                    >
-                      <template #overlay>
-                        <div class="item-toolbar no-drag">
-                          <span class="size-text">{{ item.w }}×{{ item.h }}</span>
-                          <el-button link size="small" :type="item.static ? 'warning' : 'info'" :title="item.static ? '解锁位置' : '锁定位置'" @click="toggleLock(item)">
-                            <el-icon><Lock v-if="item.static" /><Unlock v-else /></el-icon>
-                          </el-button>
-                          <el-button link size="small" type="primary" title="尺寸与筛选绑定" @click="openItemSettings(item)">
-                            <el-icon><Setting /></el-icon>
-                          </el-button>
-                          <el-button link size="small" type="danger" title="从面板移除" @click="removeItem(item.i)">
-                            <el-icon><Delete /></el-icon>
-                          </el-button>
-                        </div>
-                      </template>
-                    </PanelCard>
-                  </div>
-                </GridItem>
-              </GridLayout>
+                  <GridItem
+                    v-for="item in canvasItems"
+                    :key="item.i"
+                    :i="item.i"
+                    :x="item.x"
+                    :y="item.y"
+                    :w="item.w"
+                    :h="item.h"
+                    :static="item.static"
+                    drag-allow-from=".panel-card__head"
+                    drag-ignore-from=".no-drag"
+                    resize-ignore-from=".no-drag"
+                  >
+                    <div class="canvas-item" :class="{ selected: selectedKey === item.i, locked: item.static }" @mousedown="selectedKey = item.i">
+                      <PanelCard
+                        editable
+                        :variant="activeDevice === 'screen' ? 'screen' : 'card'"
+                        :title="item.chartName"
+                        :chart-type="item.chartType"
+                        :result="results.get(item.i) || null"
+                        :spec="item.spec"
+                        :locked="!!item.static"
+                        :hints="itemHints.get(item.i) || []"
+                        @chart-click="selectedKey = item.i"
+                      >
+                        <template #overlay>
+                          <div class="item-toolbar no-drag">
+                            <span class="size-text">{{ item.w }}×{{ item.h }}</span>
+                            <el-button link size="small" :type="item.static ? 'warning' : 'info'" :title="item.static ? '解锁位置' : '锁定位置'" @click="toggleLock(item)">
+                              <el-icon><Lock v-if="item.static" /><Unlock v-else /></el-icon>
+                            </el-button>
+                            <el-button link size="small" type="info" :title="`在${deviceLabel[activeDevice]}端隐藏`" @click="hideOnCurrentDevice(item.i)">
+                              <el-icon><Hide /></el-icon>
+                            </el-button>
+                            <el-button link size="small" type="primary" title="尺寸与筛选绑定" @click="openItemSettings(item)">
+                              <el-icon><Setting /></el-icon>
+                            </el-button>
+                            <el-button link size="small" type="danger" title="从面板移除（三端同步移除）" @click="removeItem(item.i)">
+                              <el-icon><Delete /></el-icon>
+                            </el-button>
+                          </div>
+                        </template>
+                      </PanelCard>
+                    </div>
+                  </GridItem>
+                </GridLayout>
+              </div>
+
+              <!-- 大屏一屏底线参考 -->
+              <div
+                v-if="activeDevice === 'screen' && screenOverflow"
+                class="screen-fold-line"
+                :style="{ top: `${devices.screen.designHeight}px` }"
+              >
+                <span>一屏底线（{{ devices.screen.designHeight }}px）</span>
+              </div>
             </div>
           </div>
         </div>
@@ -777,15 +1097,43 @@ onBeforeRouteLeave(async () => {
               <el-form-item label="面板名称" required>
                 <el-input v-model="form.name" placeholder="输入面板名称" />
               </el-form-item>
-              <el-form-item label="面板类型">
-                <el-select v-model="form.panelType" style="width: 100%">
-                  <el-option label="PC仪表盘" value="pc_dashboard" />
-                  <el-option label="大屏" value="big_screen" />
-                  <el-option label="移动端" value="mobile" />
-                </el-select>
-                <div class="hint">网格 {{ grid.colNum }} 列 × 行高 {{ grid.rowHeight }}px，按面板类型固定，与实际页面一致</div>
+
+              <el-form-item label="启用的展示端">
+                <div class="device-checks">
+                  <el-checkbox :model-value="devices.pc.enabled" @update:model-value="(v: any) => toggleDeviceEnabled('pc', !!v)">电脑</el-checkbox>
+                  <el-checkbox :model-value="devices.screen.enabled" @update:model-value="(v: any) => toggleDeviceEnabled('screen', !!v)">大屏</el-checkbox>
+                  <el-checkbox :model-value="devices.mobile.enabled" @update:model-value="(v: any) => toggleDeviceEnabled('mobile', !!v)">手机</el-checkbox>
+                </div>
+                <div class="hint">面板列表会按启用的端提供对应打开入口；顶部切换各端独立排布</div>
               </el-form-item>
-              <el-form-item label="点击图表联动其它图表">
+
+              <!-- 当前端设置 -->
+              <div class="device-box">
+                <div class="device-box-head">
+                  <span class="sub-title">当前端：{{ deviceLabel[activeDevice] }}</span>
+                  <el-tag v-if="activeDevice !== 'pc'" size="small" :type="customized[activeDevice] ? 'success' : 'info'" effect="plain">
+                    {{ customized[activeDevice] ? '已独立排布' : '随电脑自动生成' }}
+                  </el-tag>
+                </div>
+                <div class="hint">网格 {{ grid.colNum }} 列 × 行高 {{ grid.rowHeight }}px</div>
+
+                <el-form-item v-if="activeDevice === 'screen'" label="大屏设计尺寸" size="small" style="margin-top: 10px; margin-bottom: 6px">
+                  <el-select v-model="screenSizeKey" style="width: 100%">
+                    <el-option v-for="p in screenPresets" :key="p.value" :label="p.label" :value="p.value" />
+                  </el-select>
+                  <div class="hint">50–100 寸屏均为 16:9，默认 1920×1080 播放时等比高清缩放即可覆盖</div>
+                </el-form-item>
+
+                <el-button
+                  v-if="activeDevice !== 'pc' && customized[activeDevice]"
+                  size="small"
+                  :icon="RefreshLeft"
+                  style="width: 100%; margin-top: 8px"
+                  @click="resetDeviceFromPc(activeDevice)"
+                >按电脑版重新生成{{ deviceLabel[activeDevice] }}布局</el-button>
+              </div>
+
+              <el-form-item label="点击图表联动其它图表" style="margin-top: 12px">
                 <el-switch v-model="linkageEnabled" />
               </el-form-item>
               <el-form-item label="备注">
@@ -896,7 +1244,7 @@ onBeforeRouteLeave(async () => {
               </div>
 
               <el-form label-position="top" size="small" @submit.prevent>
-                <el-form-item label="宽度（占几列）">
+                <el-form-item :label="`宽度（${deviceLabel[activeDevice]}端，占几列）`">
                   <div class="preset-row">
                     <el-button
                       v-for="p in widthPresets"
@@ -908,17 +1256,20 @@ onBeforeRouteLeave(async () => {
                   </div>
                   <el-input-number :model-value="selectedItem.w" :min="1" :max="grid.colNum" @update:model-value="setSelectedWidth" />
                 </el-form-item>
-                <el-form-item label="高度（占几行）">
+                <el-form-item :label="`高度（${deviceLabel[activeDevice]}端，占几行）`">
                   <el-input-number :model-value="selectedItem.h" :min="2" :max="60" @update:model-value="setSelectedHeight" />
                 </el-form-item>
                 <el-form-item label="锁定位置（锁定后不能拖动和缩放）">
                   <el-switch :model-value="!!selectedItem.static" @update:model-value="toggleSelectedLock" />
                 </el-form-item>
+                <el-button size="small" :icon="Hide" style="width: 100%; margin-bottom: 6px" @click="hideOnCurrentDevice(selectedItem.i)">
+                  仅在{{ deviceLabel[activeDevice] }}端隐藏此图
+                </el-button>
               </el-form>
 
               <el-divider border-style="dashed" style="margin: 8px 0 14px" />
 
-              <div class="sub-title">筛选绑定</div>
+              <div class="sub-title">筛选绑定（三端共用）</div>
               <div class="hint">面板的每个筛选器对应这个图表数据集里的哪个字段；不绑定则按名称自动匹配</div>
               <el-empty v-if="filterRoles.length === 0" description="面板还没有筛选器" :image-size="50" />
               <el-form v-else label-position="top" size="small" @submit.prevent>
@@ -936,9 +1287,9 @@ onBeforeRouteLeave(async () => {
                 </el-form-item>
               </el-form>
 
-              <el-button type="danger" plain :icon="Delete" style="width: 100%; margin-top: 14px" @click="removeItem(selectedItem.i)">从面板移除</el-button>
+              <el-button type="danger" plain :icon="Delete" style="width: 100%; margin-top: 14px" @click="removeItem(selectedItem.i)">从面板移除（三端同步）</el-button>
             </template>
-            <div v-else class="hint block">点击画布中的图表，在这里设置它的尺寸和筛选绑定</div>
+            <div v-else class="hint block">点击画布中的图表，在这里设置它在当前端的尺寸、隐藏和筛选绑定</div>
           </div>
         </el-card>
       </div>
@@ -968,9 +1319,25 @@ onBeforeRouteLeave(async () => {
 .design-header {
   display: flex; align-items: center; gap: 12px; padding: 10px 20px;
   background: #fff; border-bottom: 1px solid #e4e7ed;
-  .title { font-weight: 600; font-size: 16px; color: #303133; flex: 1; }
-  .actions { display: flex; gap: 8px; }
+  .title { font-weight: 600; font-size: 16px; color: #303133; min-width: 100px; }
+  .actions { margin-left: auto; display: flex; gap: 8px; }
 }
+.device-switcher {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 3px; background: #f0f2f5; border-radius: 8px;
+  margin: 0 auto;
+}
+.device-tab {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 5px 14px; border: 0; border-radius: 6px;
+  background: transparent; color: #606266; font-size: 13px; cursor: pointer;
+  transition: all 0.15s;
+  &:hover { color: #409eff; }
+  &.active { background: #fff; color: #409eff; font-weight: 600; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1); }
+  &.disabled { opacity: 0.65; }
+  .off-tag { font-size: 10px; padding: 0 4px; border-radius: 3px; background: #ebeef5; color: #909399; }
+}
+
 .design-body { flex: 1; display: flex; padding: 12px; overflow: hidden; }
 
 .side-bar {
@@ -1016,15 +1383,30 @@ onBeforeRouteLeave(async () => {
   .tool-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .hint-icon { vertical-align: -2px; margin-right: 3px; }
 }
+.scale-badge {
+  font-size: 12px; color: #409eff; background: #ecf5ff; padding: 2px 8px; border-radius: 4px;
+}
+.canvas-banner {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+  padding: 6px 12px; font-size: 12px; border-left: 1px solid #e4e7ed; border-right: 1px solid #e4e7ed;
+  &.is-warn { background: #fdf6ec; color: #b88230; border-top: 1px solid #faecd8; }
+  &.is-info { background: #f4f4f5; color: #606266; border-top: 1px solid #e9e9eb; }
+}
+.restore-tag { cursor: pointer; &:hover { color: #409eff; border-color: #409eff; } }
 .canvas-scroll { flex: 1; min-height: 0; overflow: auto; background: #e9ecf1; border: 1px solid #e4e7ed; border-top: none; border-radius: 0 0 8px 8px; }
 
-// 模拟实际页面
+.canvas-stage.is-screen-stage {
+  margin: 14px auto;
+  overflow: visible;
+  position: relative;
+}
+
 .panel-page {
-  min-height: 100%; box-sizing: border-box; background: #f0f2f5;
-  &.is-screen { background: #0a1628; padding: 12px; }
+  min-height: 100%; box-sizing: border-box; background: #f0f2f5; position: relative;
+  &.is-screen { background: #0a1628; padding: 12px; box-shadow: 0 4px 20px rgba(0, 0, 0, 0.3); }
   &.is-mobile {
     width: 390px; margin: 16px auto; min-height: calc(100% - 32px); box-sizing: content-box;
-    border: 10px solid #1f2d3d; border-radius: 28px; background: #fff;
+    border: 10px solid #1f2d3d; border-radius: 28px; background: #f5f6f8;
   }
 }
 .page-header {
@@ -1033,23 +1415,28 @@ onBeforeRouteLeave(async () => {
   .design-hint { margin-top: 8px; font-size: 12px; color: #e6a23c; }
   .active-params { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px; }
 }
-.is-mobile .page-header { padding: 12px 12px 10px; }
+.is-mobile .page-header { padding: 12px 12px 10px; border-radius: 18px 18px 0 0; }
 .screen-header {
   text-align: center; padding: 8px 0 12px; background: transparent; margin-bottom: 0;
   .screen-title { margin: 0; color: #00d4ff; font-size: 24px; letter-spacing: 4px; }
   .screen-time { font-size: 13px; color: rgba(0, 212, 255, 0.5); margin-top: 4px; }
 }
+.screen-fold-line {
+  position: absolute; left: 0; right: 0; border-top: 2px dashed rgba(230, 162, 60, 0.85); pointer-events: none; z-index: 20;
+  span {
+    position: absolute; right: 16px; top: -22px; font-size: 12px;
+    background: rgba(230, 162, 60, 0.92); color: #fff; padding: 2px 8px; border-radius: 4px;
+  }
+}
 .page-grid {
   position: relative;
   &.empty { min-height: 420px; display: flex; align-items: center; justify-content: center; }
 }
-// 网格组件按"容器宽 − (列数+1)×间距"算列宽，四周各留一个间距（预览页、大屏页同一规则）：这里把间距补进水平内边距，列宽和位置就与实际页面一致
 .is-pc .page-grid { padding: 0 calc(12px - var(--gap-x)) 12px calc(12px + var(--gap-x)); }
 .is-screen .page-grid { padding: 0 calc(12px - var(--gap-x)) 0 calc(12px + var(--gap-x)); }
 .is-mobile .page-grid { padding: 0 8px 8px; }
 .canvas-empty { grid-column: 1 / -1; }
 
-// 网格组件：项目里没有引入它的样式表，定位靠组件的内联样式，交互细节在这里补
 :deep(.vgl-layout) { position: relative; transition: height 200ms ease; }
 :deep(.vgl-item) {
   touch-action: none;
@@ -1068,18 +1455,15 @@ onBeforeRouteLeave(async () => {
 .canvas-item.selected :deep(.panel-card) { outline: 2px solid #409eff; outline-offset: -2px; }
 .canvas-item.locked :deep(.panel-card) { outline: 2px dashed #e6a23c; outline-offset: -2px; }
 
-// 悬浮工具条：不占卡片空间，移上去或选中时出现
 .item-toolbar {
   position: absolute; top: 5px; right: 8px; z-index: 5; display: none; align-items: center; gap: 2px;
   padding: 0 2px; border-radius: 6px; background: rgba(255, 255, 255, 0.94); box-shadow: 0 1px 6px rgba(0, 0, 0, 0.14);
-  // 尺寸只在拖动缩放时显示（平时在右侧"图表设置"里看）
   .size-text { display: none; font-size: 11px; color: #606266; padding: 0 4px; }
 }
 .canvas-item:hover .item-toolbar, .canvas-item.selected .item-toolbar { display: inline-flex; }
 .page-grid :deep(.vgl-item--resizing) .item-toolbar .size-text { display: inline; }
-// 工具条出现时标题栏让出位置，避免盖住标题
-.canvas-item:hover :deep(.panel-card__head), .canvas-item.selected :deep(.panel-card__head) { padding-right: 84px; }
-.page-grid :deep(.vgl-item--resizing) .panel-card__head { padding-right: 124px; }
+.canvas-item:hover :deep(.panel-card__head), .canvas-item.selected :deep(.panel-card__head) { padding-right: 108px; }
+.page-grid :deep(.vgl-item--resizing) .panel-card__head { padding-right: 148px; }
 .canvas-item :deep(.panel-card--screen) .item-toolbar { background: rgba(4, 28, 58, 0.94); }
 
 // ---------- 右：设置 ----------
@@ -1096,6 +1480,11 @@ onBeforeRouteLeave(async () => {
   &:hover { color: #409eff; border-color: #c6e2ff; background: #ecf5ff; }
   &.active { color: #fff; background: #409eff; border-color: #409eff; font-weight: 600; }
 }
+.device-checks { display: flex; gap: 14px; }
+.device-box {
+  padding: 10px 12px; background: #f8f9fb; border: 1px solid #ebeef5; border-radius: 6px;
+}
+.device-box-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
 .filter-rows { margin-bottom: 4px; }
 .filter-row-item {
   display: flex; align-items: center; gap: 8px; padding: 7px 8px; margin-bottom: 4px;

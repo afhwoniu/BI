@@ -107,6 +107,9 @@ public class PanelItemBackup
 {
     public string? ChartName { get; set; }
     public string LayoutJson { get; set; } = "{}";
+    public string? ScreenLayoutJson { get; set; }
+    public string? MobileLayoutJson { get; set; }
+    public string? ConfigJson { get; set; }
     public int SortOrder { get; set; }
 }
 
@@ -212,6 +215,9 @@ public class BackupService : IBackupService
             {
                 ChartName = i.Chart?.Name,
                 LayoutJson = i.LayoutJson,
+                ScreenLayoutJson = i.ScreenLayoutJson,
+                MobileLayoutJson = i.MobileLayoutJson,
+                ConfigJson = i.ConfigJson,
                 SortOrder = i.SortOrder
             }).ToList()
         }).ToList();

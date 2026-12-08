@@ -2,7 +2,7 @@
 import { ref, computed, onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { getPanelList, deletePanel, type Panel } from '@/api/panel'
+import { getPanelList, deletePanel, parsePanelConfig, type Panel } from '@/api/panel'
 import { getDatasetList } from '@/api/dataset'
 import { aiDatasetPanel } from '@/api/ai'
 import { formatDateTime } from '@/utils/format'
@@ -53,10 +53,12 @@ const canDesign = computed(() => userStore.can('panel.design'))
 const loading = ref(false)
 const list = ref<Panel[]>([])
 
-const panelTypes: Record<string, string> = {
-  pc_dashboard: 'PC仪表盘',
-  big_screen: '大屏',
-  mobile: '移动端'
+function enabledDevicesOf(row: Panel) {
+  return parsePanelConfig(row.configJson).devices
+}
+
+function goScreen(id: number) {
+  window.open(router.resolve({ name: 'Screen', params: { id } }).href, '_blank')
 }
 
 onMounted(() => {
@@ -142,19 +144,26 @@ async function handleDelete(row: Panel) {
       </el-dialog>
 
       <el-table :data="list" v-loading="loading" stripe>
-        <el-table-column prop="name" label="名称" />
-        <el-table-column prop="panelType" label="类型" width="120">
-          <template #default="{ row }">{{ panelTypes[row.panelType] || row.panelType }}</template>
+        <el-table-column prop="name" label="名称" min-width="180" />
+        <el-table-column label="展示端" width="180">
+          <template #default="{ row }">
+            <div class="device-tags">
+              <el-tag v-if="enabledDevicesOf(row).pc.enabled" size="small" effect="plain">电脑</el-tag>
+              <el-tag v-if="enabledDevicesOf(row).screen.enabled" size="small" type="warning" effect="plain">大屏</el-tag>
+              <el-tag v-if="enabledDevicesOf(row).mobile.enabled" size="small" type="success" effect="plain">手机</el-tag>
+            </div>
+          </template>
         </el-table-column>
-        <el-table-column prop="remark" label="备注" />
+        <el-table-column prop="remark" label="备注" min-width="180" show-overflow-tooltip />
         <el-table-column prop="createdAt" label="创建时间" width="180">
           <template #default="{ row }">{{ formatDateTime(row.createdAt) }}</template>
         </el-table-column>
-        <el-table-column label="操作" width="240" fixed="right">
+        <el-table-column label="操作" width="280" fixed="right">
           <template #default="{ row }">
             <el-button v-if="canDesign" link type="primary" @click="goDesign(row.id)">设计</el-button>
-            <el-button link type="success" @click="goPreview(row.id)">预览</el-button>
-            <el-button link type="info" @click="openMobileQr(row)">手机</el-button>
+            <el-button v-if="enabledDevicesOf(row).pc.enabled" link type="success" @click="goPreview(row.id)">预览</el-button>
+            <el-button v-if="enabledDevicesOf(row).screen.enabled" link type="warning" @click="goScreen(row.id)">大屏</el-button>
+            <el-button v-if="enabledDevicesOf(row).mobile.enabled" link type="info" @click="openMobileQr(row)">手机</el-button>
             <el-button v-if="canDesign" link type="danger" @click="handleDelete(row)">删除</el-button>
           </template>
         </el-table-column>
@@ -172,5 +181,6 @@ async function handleDelete(row: Panel) {
 
 <style scoped>
 .card-header { display: flex; justify-content: space-between; align-items: center; }
+.device-tags { display: flex; flex-wrap: wrap; gap: 4px; }
 </style>
 

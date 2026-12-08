@@ -32,7 +32,7 @@ import { Back } from '@element-plus/icons-vue'
 import { getPanelDetail, parsePanelConfig, parseItemBindings, type PanelItem, type FilterRole } from '@/api/panel'
 import { queryChart, type ChartQueryResult } from '@/api/chart'
 import PanelCard from '@/components/panel/PanelCard.vue'
-import { PANEL_GRID, normalizePanelLayout, gridAreaStyle, panelGridVars } from '@/components/panel/panelLayout'
+import { PANEL_GRID, normalizePanelLayout, gridAreaStyle, panelGridVars, resolveDeviceItems } from '@/components/panel/panelLayout'
 import { parseParamUrlQuery, buildChartParams, applyParamDefaults } from '@/utils/chartParams'
 import { useUserStore } from '@/stores/user'
 
@@ -98,25 +98,33 @@ async function loadPanel() {
       filterValues.value = parsed.values
       applyParamDefaults(filterRoles.value, filterValues.value, userStore.orgId || undefined)
 
-      canvasItems.value = res.data.items.map((item: PanelItem, index: number) => {
-        const layout = JSON.parse(item.layoutJson || '{}')
-        return {
-          i: `item-${item.chartId}-${index}`,
-          chartId: item.chartId || 0,
-          chartName: item.chartName || '',
-          chartType: item.chartType || 'bar',
-          x: layout.x || 0,
-          y: layout.y || (index * 4),
-          w: layout.w || 6,
-          h: layout.h || 8,
-          bindings: parseItemBindings(item.configJson)
-        }
-      })
+      const rawItems = res.data.items.map((item: PanelItem, index: number) => ({
+        i: `item-${item.chartId}-${index}`,
+        chartId: item.chartId || 0,
+        chartName: item.chartName || '',
+        chartType: item.chartType || 'bar',
+        layoutJson: item.layoutJson,
+        screenLayoutJson: item.screenLayoutJson,
+        mobileLayoutJson: item.mobileLayoutJson,
+        bindings: parseItemBindings(item.configJson)
+      }))
+      const { visible } = resolveDeviceItems(rawItems, res.data.panelType, 'screen')
+      canvasItems.value = visible.map(v => ({
+        i: v.i,
+        chartId: v.chartId,
+        chartName: v.chartName,
+        chartType: v.chartType,
+        x: v.x,
+        y: v.y,
+        w: v.w,
+        h: v.h,
+        bindings: v.bindings
+      }))
       for (const item of canvasItems.value) {
         await renderItem(item.i)
       }
 
-      const sec = Number((cfg as any).refreshSeconds) || 0
+      const sec = Number(cfg.devices.screen.refreshSeconds) || 0
       if (sec >= 30) {
         refreshTimer = setInterval(() => {
           for (const item of canvasItems.value) renderItem(item.i)

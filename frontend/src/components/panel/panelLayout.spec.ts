@@ -1,8 +1,12 @@
 import { describe, it, expect } from 'vitest'
 import {
   PANEL_GRID, normalizePanelLayout, gridAreaStyle, panelGridVars, defaultItemSize,
-  deriveMobileLayout, layoutForDevice, type PanelLayoutItem
+  deriveMobileLayout, deriveScreenLayout, layoutForDevice,
+  parseLayoutBox, serializeLayoutBox, resolveAllDeviceLayouts, resolveDeviceItems,
+  screenContentHeight, isScreenOverflow,
+  type PanelLayoutItem
 } from './panelLayout'
+import { parsePanelConfig } from './panelConfig'
 
 /** 造一个布局项：默认 12 列网格里的位置 */
 function item(i: string, x: number, y: number, w: number, h: number, chartType = 'bar'): PanelLayoutItem {
@@ -110,9 +114,9 @@ describe('deriveMobileLayout：电脑布局派生手机布局', () => {
     expect(m.find(x => x.i === 'g')).toMatchObject({ x: 0, y: 5, w: 4, h: 8 })
   })
 
-  it('保留图表编号等其它属性（渲染时按它找图表）', () => {
-    const m = deriveMobileLayout([{ ...item('a', 0, 0, 12, 9), chartId: 15, chartName: '门诊人次', static: true }], 12)
-    expect(m[0]).toMatchObject({ i: 'a', chartId: 15, chartName: '门诊人次', static: true })
+  it('保留图表编号等其它属性，但不继承电脑端的锁定与隐藏状态', () => {
+    const m = deriveMobileLayout([{ ...item('a', 0, 0, 12, 9), chartId: 15, chartName: '门诊人次', static: true, hidden: true }], 12)
+    expect(m[0]).toMatchObject({ i: 'a', chartId: 15, chartName: '门诊人次', static: false, hidden: false })
   })
 
   it('空布局返回空', () => {
@@ -153,5 +157,88 @@ describe('layoutForDevice：按展示端取布局', () => {
   it('缺面板类型按电脑面板处理', () => {
     expect(layoutForDevice(pc, undefined, 'pc')).toBe(pc)
     expect(layoutForDevice([...pc, item('k', 0, 9, 3, 6, 'kpi')], null, 'mobile')[1]).toMatchObject({ w: 2 })
+  })
+})
+
+describe('三端独立布局解析与兼容（阶段2）', () => {
+  it('deriveScreenLayout：电脑 12 列乘 2 变成大屏 24 列，行数不变', () => {
+    const screen = deriveScreenLayout([item('a', 0, 0, 4, 8), item('b', 4, 0, 8, 8)])
+    expectValidLayout(screen, 24)
+    expect(screen[0]).toMatchObject({ i: 'a', x: 0, y: 0, w: 8, h: 8 })
+    expect(screen[1]).toMatchObject({ i: 'b', x: 8, y: 0, w: 16, h: 8 })
+  })
+
+  it('parseLayoutBox / serializeLayoutBox：支持仅写 hidden，序列化去掉 false 标记', () => {
+    expect(parseLayoutBox('')).toBeNull()
+    expect(parseLayoutBox('{"hidden":true}', { x: 1, y: 2, w: 4, h: 6 })).toEqual({ x: 1, y: 2, w: 4, h: 6, hidden: true })
+    expect(serializeLayoutBox({ x: 0, y: 0, w: 6, h: 8, static: false, hidden: false })).toBe('{"x":0,"y":0,"w":6,"h":8}')
+    expect(serializeLayoutBox({ x: 0, y: 0, w: 6, h: 8, static: true, hidden: true })).toBe('{"x":0,"y":0,"w":6,"h":8,"static":true,"hidden":true}')
+  })
+
+  it('常规面板未排过大屏/手机时自动派生，排过后各端独立且支持单端隐藏', () => {
+    const raw = [
+      { i: 'a', chartType: 'kpi', layoutJson: '{"x":0,"y":0,"w":3,"h":6}' },
+      { i: 'b', chartType: 'line', layoutJson: '{"x":3,"y":0,"w":9,"h":9}' }
+    ]
+    const auto = resolveAllDeviceLayouts(raw, 'pc_dashboard')
+    expect(auto.customized).toEqual({ screen: false, mobile: false })
+    expect(auto.screen.get('a')).toMatchObject({ x: 0, w: 6, h: 6 })
+    expect(auto.mobile.get('a')).toMatchObject({ x: 0, w: 2, h: 5 })
+
+    // 给大屏和手机独立布局，并在手机隐藏 b、新增一个尚未排大屏坐标的 c
+    const custom = [
+      { i: 'a', chartType: 'kpi', layoutJson: '{"x":0,"y":0,"w":3,"h":6}', screenLayoutJson: '{"x":0,"y":0,"w":8,"h":8}', mobileLayoutJson: '{"x":0,"y":0,"w":4,"h":5}' },
+      { i: 'b', chartType: 'line', layoutJson: '{"x":3,"y":0,"w":9,"h":9}', screenLayoutJson: '{"x":8,"y":0,"w":16,"h":8}', mobileLayoutJson: '{"hidden":true}' },
+      { i: 'c', chartType: 'bar', layoutJson: '{"x":0,"y":9,"w":12,"h":8}', screenLayoutJson: null, mobileLayoutJson: null }
+    ]
+    const mobileRes = resolveDeviceItems(custom, 'pc_dashboard', 'mobile')
+    expect(mobileRes.isDerived).toBe(false)
+    expect(mobileRes.hidden.map(x => x.i)).toEqual(['b'])
+    expect(mobileRes.visible.map(x => x.i)).toEqual(['a', 'c'])
+    expect(mobileRes.visible[1].y).toBe(5) // 新图表 c 追加在 a 的下面
+
+    const screenRes = resolveDeviceItems(custom, 'pc_dashboard', 'screen')
+    expect(screenRes.isDerived).toBe(false)
+    expect(screenRes.hidden).toEqual([])
+    expect(screenRes.visible.find(x => x.i === 'c')!.y).toBe(8)
+  })
+
+  it('旧大屏面板（无 screenLayoutJson）：原 layoutJson 归大屏，电脑与手机自动派生', () => {
+    const legacy = [
+      { i: 'a', chartType: 'kpi', layoutJson: '{"x":0,"y":0,"w":6,"h":6}' },
+      { i: 'b', chartType: 'line', layoutJson: '{"x":6,"y":0,"w":18,"h":10}' }
+    ]
+    const all = resolveAllDeviceLayouts(legacy, 'big_screen')
+    expect(all.customized).toEqual({ screen: true, mobile: false })
+    expect(all.screen.get('b')).toMatchObject({ x: 6, w: 18, h: 10 })
+    expect(all.pc.get('b')).toMatchObject({ x: 3, w: 9, h: 10 })
+    expect(all.mobile.get('a')).toMatchObject({ w: 2 })
+  })
+
+  it('旧手机面板（无 mobileLayoutJson）：原 layoutJson 归手机，电脑与大屏自动派生', () => {
+    const legacy = [{ i: 'a', chartType: 'bar', layoutJson: '{"x":0,"y":0,"w":4,"h":8}' }]
+    const all = resolveAllDeviceLayouts(legacy, 'mobile')
+    expect(all.customized).toEqual({ screen: false, mobile: true })
+    expect(all.mobile.get('a')).toMatchObject({ x: 0, w: 4, h: 8 })
+    expect(all.pc.get('a')).toMatchObject({ x: 0, w: 12, h: 8 })
+    expect(all.screen.get('a')).toMatchObject({ x: 0, w: 24, h: 8 })
+  })
+
+  it('大屏超出一屏判定：1080P 下约 30 行内放得下，40 行提示超屏', () => {
+    expect(screenContentHeight([{ y: 0, h: 28 }])).toBeLessThan(1080)
+    expect(isScreenOverflow([{ y: 0, h: 28 }], 1080)).toBe(false)
+    expect(isScreenOverflow([{ y: 0, h: 40 }], 1080)).toBe(true)
+    expect(isScreenOverflow([{ y: 0, h: 40 }], 2160)).toBe(false)
+  })
+
+  it('parsePanelConfig：旧配置自动补三端默认设置，继承旧 refreshSeconds', () => {
+    const legacy = parsePanelConfig('{"version":2,"refreshSeconds":60}')
+    expect(legacy.devices.pc).toMatchObject({ enabled: true, theme: 'light' })
+    expect(legacy.devices.screen).toMatchObject({ enabled: true, theme: 'dark', designWidth: 1920, designHeight: 1080, refreshSeconds: 60 })
+    expect(legacy.devices.mobile).toMatchObject({ enabled: true, theme: 'light' })
+
+    const custom = parsePanelConfig('{"version":2,"devices":{"mobile":{"enabled":false,"theme":"dark"},"screen":{"designWidth":3840,"designHeight":2160}}}')
+    expect(custom.devices.mobile).toMatchObject({ enabled: false, theme: 'dark' })
+    expect(custom.devices.screen).toMatchObject({ enabled: true, designWidth: 3840, designHeight: 2160 })
   })
 })

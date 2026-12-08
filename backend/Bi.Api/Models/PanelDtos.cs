@@ -8,6 +8,7 @@ public class PanelDto
     public long Id { get; set; }
     public string Name { get; set; } = string.Empty;
     public string PanelType { get; set; } = "pc_dashboard";
+    public string ConfigJson { get; set; } = "{}";
     public string? Remark { get; set; }
     public int ItemCount { get; set; }
     public DateTime CreatedAt { get; set; }
@@ -37,6 +38,10 @@ public class PanelItemDto
     public string? ChartName { get; set; }
     public string? ChartType { get; set; }
     public string LayoutJson { get; set; } = "{}";
+    /// <summary>大屏端布局JSON（空表示按电脑布局派生）</summary>
+    public string? ScreenLayoutJson { get; set; }
+    /// <summary>移动端布局JSON（空表示按电脑布局派生）</summary>
+    public string? MobileLayoutJson { get; set; }
 
     /// <summary>子项配置JSON：筛选角色绑定 {"bindings":{"角色ID":"物理字段名"}}</summary>
     public string? ConfigJson { get; set; }
@@ -74,6 +79,10 @@ public class PanelItemUpdateDto
 {
     public long? ChartId { get; set; }
     public string LayoutJson { get; set; } = "{}";
+    /// <summary>大屏端布局JSON（空/null 表示按电脑布局派生）</summary>
+    public string? ScreenLayoutJson { get; set; }
+    /// <summary>移动端布局JSON（空/null 表示按电脑布局派生）</summary>
+    public string? MobileLayoutJson { get; set; }
 
     /// <summary>子项配置JSON：筛选角色绑定</summary>
     public string? ConfigJson { get; set; }

@@ -42,6 +42,7 @@ public class PanelController : ControllerBase
                 Id = p.Id,
                 Name = p.Name,
                 PanelType = p.PanelType,
+                ConfigJson = p.ConfigJson,
                 Remark = p.Remark,
                 ItemCount = p.Items.Count,
                 CreatedAt = p.CreatedAt,
@@ -79,6 +80,8 @@ public class PanelController : ControllerBase
                 ChartName = i.Chart?.Name,
                 ChartType = i.Chart?.ChartType,
                 LayoutJson = i.LayoutJson,
+                ScreenLayoutJson = i.ScreenLayoutJson,
+                MobileLayoutJson = i.MobileLayoutJson,
                 ConfigJson = i.ConfigJson,
                 SortOrder = i.SortOrder
             }).ToList()
@@ -131,8 +134,11 @@ public class PanelController : ControllerBase
             {
                 PanelId = entity.Id,
                 ChartId = item.ChartId,
-                LayoutJson = item.LayoutJson,
-                ConfigJson = item.ConfigJson,
+                LayoutJson = string.IsNullOrWhiteSpace(item.LayoutJson) ? "{}" : item.LayoutJson,
+                // jsonb 列不接受空字符串：空白一律存 null（表示按电脑布局自动派生）
+                ScreenLayoutJson = string.IsNullOrWhiteSpace(item.ScreenLayoutJson) ? null : item.ScreenLayoutJson,
+                MobileLayoutJson = string.IsNullOrWhiteSpace(item.MobileLayoutJson) ? null : item.MobileLayoutJson,
+                ConfigJson = string.IsNullOrWhiteSpace(item.ConfigJson) ? null : item.ConfigJson,
                 SortOrder = item.SortOrder > 0 ? item.SortOrder : i,
                 CreatedAt = DateTime.UtcNow,
                 UpdatedAt = DateTime.UtcNow

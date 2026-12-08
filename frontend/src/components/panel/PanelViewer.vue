@@ -12,7 +12,7 @@ import { getPanelDetail, parsePanelConfig, parseItemBindings, type PanelItem, ty
 import { queryChart, type ChartQueryResult, type ChartParam, type FilterCondition } from '@/api/chart'
 import PanelCard from '@/components/panel/PanelCard.vue'
 import {
-  getPanelGrid, normalizePanelLayout, gridAreaStyle, panelGridVars, layoutForDevice, type PanelDevice
+  getPanelGrid, normalizePanelLayout, gridAreaStyle, panelGridVars, resolveDeviceItems, type PanelDevice
 } from '@/components/panel/panelLayout'
 import ChartDetailDialog from '@/components/chart/ChartDetailDialog.vue'
 import ParamFilterBar from '@/components/params/ParamFilterBar.vue'
@@ -73,17 +73,16 @@ const skipHints = ref<Map<string, string[]>>(new Map())
 /** 必填参数没给值时服务端不执行查询（pendingParams），按图表提示"请选择" */
 const pendingHints = ref<Map<string, string[]>>(new Map())
 
-/** 网格参数与面板编辑器共用同一份（列数、行高、间距）；手机固定用 4 列的手机网格 */
-const gridConfig = computed(() => getPanelGrid(props.device === 'mobile' ? 'mobile' : panelType.value))
+/** 网格参数与面板编辑器共用同一份（列数、行高、间距） */
+const gridConfig = computed(() => getPanelGrid(props.device))
 
 /**
- * 每个图表在页面上的位置：按设计时拖好的位置定位（整理规则与编辑器加载时完全相同），
+ * 每个图表在页面上的位置：按当前展示端自己的布局定位（整理规则与编辑器加载时完全相同），
  * 所以展示页看到的就是编辑器里排的样子
  */
 const placed = computed(() => {
   const map = new Map<string, { x: number; y: number; w: number; h: number }>()
-  const layout = layoutForDevice(canvasItems.value, panelType.value, props.device)
-  for (const item of normalizePanelLayout(layout, gridConfig.value.colNum)) map.set(item.i, item)
+  for (const item of normalizePanelLayout(canvasItems.value, gridConfig.value.colNum)) map.set(item.i, item)
   return map
 })
 
@@ -309,21 +308,31 @@ async function loadPanel() {
       linkageEnabled.value = cfg.linkageEnabled
       parseUrlParams()
 
-      canvasItems.value = res.data.items.map((item: PanelItem, index: number) => {
-        const layout = JSON.parse(item.layoutJson || '{}')
-        return {
-          i: `item-${item.chartId}-${index}`,
-          chartId: item.chartId || 0,
-          chartName: item.chartName || '',
-          chartType: item.chartType || 'bar',
-          x: layout.x || 0,
-          y: layout.y || (index * 4),
-          w: layout.w || 6,
-          h: layout.h || 8,
-          bindings: parseItemBindings(item.configJson),
-          spec: null
-        }
-      })
+      // 按当前端解析三端独立布局（无独立布局时自动派生；该端隐藏的图表直接过滤、不发查询）
+      const rawItems = res.data.items.map((item: PanelItem, index: number) => ({
+        i: `item-${item.chartId}-${index}`,
+        chartId: item.chartId || 0,
+        chartName: item.chartName || '',
+        chartType: item.chartType || 'bar',
+        layoutJson: item.layoutJson,
+        screenLayoutJson: item.screenLayoutJson,
+        mobileLayoutJson: item.mobileLayoutJson,
+        bindings: parseItemBindings(item.configJson),
+        spec: null
+      }))
+      const { visible } = resolveDeviceItems(rawItems, res.data.panelType, props.device)
+      canvasItems.value = visible.map(v => ({
+        i: v.i,
+        chartId: v.chartId,
+        chartName: v.chartName,
+        chartType: v.chartType,
+        x: v.x,
+        y: v.y,
+        w: v.w,
+        h: v.h,
+        bindings: v.bindings,
+        spec: null
+      }))
       emit('loaded', { id: res.data.id, name: res.data.name, panelType: res.data.panelType })
       await nextTick()
       for (const item of canvasItems.value) {

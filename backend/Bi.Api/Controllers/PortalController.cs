@@ -222,7 +222,7 @@ public class PortalController : ControllerBase
             panel.Id, panel.Name, panel.PanelType, panel.ConfigJson,
             Items = panel.Items.OrderBy(i => i.SortOrder).Select(i => new
             {
-                i.Id, i.ChartId, i.LayoutJson,
+                i.Id, i.ChartId, i.LayoutJson, i.ScreenLayoutJson, i.MobileLayoutJson, i.ConfigJson,
                 ChartName = i.Chart?.Name,
                 ChartType = i.Chart?.ChartType
             })

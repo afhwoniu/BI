@@ -63,7 +63,7 @@ import { ref, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Search, DataBoard, ArrowRight, TrendCharts, ChatDotRound } from '@element-plus/icons-vue'
-import { getPanelList, type Panel } from '@/api/panel'
+import { getPanelList, parsePanelConfig, type Panel } from '@/api/panel'
 import { useUserStore } from '@/stores/user'
 
 /** 手机端首页：登录后的面板列表（挂在公众号菜单 / 企业微信工作台里的入口） */
@@ -76,7 +76,8 @@ const keyword = ref('')
 
 const filteredPanels = computed(() => {
   const kw = keyword.value.trim().toLowerCase()
-  const list = kw ? panels.value.filter(p => (p.name || '').toLowerCase().includes(kw)) : panels.value
+  const enabled = panels.value.filter(p => parsePanelConfig(p.configJson).devices.mobile.enabled)
+  const list = kw ? enabled.filter(p => (p.name || '').toLowerCase().includes(kw)) : enabled
   // 专门为手机设计的面板排在前面
   return [...list].sort((a, b) => Number(b.panelType === 'mobile') - Number(a.panelType === 'mobile'))
 })
