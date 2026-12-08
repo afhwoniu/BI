@@ -310,7 +310,12 @@ public class AiDatasetController : ControllerBase
         warnings = new List<string>();
         try
         {
-            var spec = ChartSpecV2Parser.Parse(ExtractJson(llmText));
+            // 定义里的字段类型不对（如小数位写成非数字）时给出具体原因，不笼统报"没有可用配置"
+            if (!ChartSpecV2Parser.TryParse(ExtractJson(llmText), out var spec, out var parseError))
+            {
+                warnings.Add($"AI 返回的定义无法使用：{parseError}");
+                return spec;
+            }
             if (spec.Dimensions.Count == 0 && spec.Measures.Count == 0 && spec.Filters.Count == 0)
                 warnings.Add("AI 返回的定义里没有可用配置");
             return spec;

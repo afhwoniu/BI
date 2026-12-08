@@ -218,7 +218,9 @@ public class ChartController : ControllerBase
         try
         {
             // 阶段6 下钻：前端把行维度换成下钻路径的下一级并覆盖查询定义；字段白名单与行级权限照常生效
-            var spec = ChartSpecV2Parser.Parse(string.IsNullOrWhiteSpace(dto?.SpecJson) ? chart.ConfigJson : dto.SpecJson);
+            var specJson = string.IsNullOrWhiteSpace(dto?.SpecJson) ? chart.ConfigJson : dto.SpecJson;
+            if (!ChartSpecV2Parser.TryParse(specJson, out var spec, out var parseError))
+                return Ok(ApiResponse<ChartQueryResult>.Fail(parseError!));
             var ds = chart.Dataset;
             var datasource = ds.Datasource;
             var allowedFields = BuildAllowedFields(ds.Fields);
@@ -376,7 +378,9 @@ public class ChartController : ControllerBase
         var userId = CurrentUser.Id(HttpContext);
         try
         {
-            var spec = ChartSpecV2Parser.Parse(string.IsNullOrWhiteSpace(dto.SpecJson) ? "{}" : dto.SpecJson);
+            // 定义写坏了直接报错，不退化成"基础数据预览"
+            if (!ChartSpecV2Parser.TryParse(string.IsNullOrWhiteSpace(dto.SpecJson) ? "{}" : dto.SpecJson, out var spec, out var parseError))
+                return Ok(ApiResponse<ChartQueryResult>.Fail(parseError!));
             var allowedFields = BuildAllowedFields(dataset.Fields);
             var calcBase = DatasetCalcFields.Prepare(dataset, dataset.Datasource.Type);
             var baseSql = calcBase.Sql;

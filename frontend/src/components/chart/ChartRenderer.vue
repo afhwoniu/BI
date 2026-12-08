@@ -73,9 +73,10 @@ function autoRotate(categories: string[]): number {
 }
 
 /**
- * 类别顺序兜底，规则与后端一致：未指定排序时，日期粒度维度按时间升序（趋势图）、其余按第一个度量降序
+ * 类别顺序兜底，规则与后端 SortRows 一致：未指定排序时，日期粒度维度按时间升序（趋势图）、其余按第一个度量降序
  * （有系列维度时按各系列合计）；指定了排序则按维度或按对应度量，"其他"固定在最后，空值排最后。
- * 后端已排序时这里不改顺序；旧后端或外部数据源返回乱序时，图上顺序仍然正确。
+ * 度量相同的类别按类别名排（方向同主排序），否则并列项每次查询的先后都可能不同（Doris 不保证并列顺序）。
+ * 后端已排序时结果相同；旧后端或外部数据源返回乱序时，图上顺序仍然正确、稳定。
  */
 function orderedResult(r: ChartQueryResult, type: string): Pick<ChartQueryResult, 'categories' | 'series' | 'yoySeries' | 'momSeries'> {
   const categories = r.categories || []
@@ -89,6 +90,12 @@ function orderedResult(r: ChartQueryResult, type: string): Pick<ChartQueryResult
   const desc: boolean = (props.spec?.sort?.dir || 'desc').toLowerCase() !== 'asc'
   const byMeasure = !sortField || sortField === 'measure'
   const cmp = (a: any, b: any) => String(a).localeCompare(String(b))
+  // 并列时的次序键按字符编码比较（与后端一致），不用 localeCompare：它随浏览器语言变，和后端、导出的顺序会对不上
+  const cmpOrdinal = (a: any, b: any) => {
+    const x = String(a)
+    const y = String(b)
+    return x < y ? -1 : x > y ? 1 : 0
+  }
   const positions = categories.map((_, i) => i)
 
   let order: number[]
@@ -107,8 +114,9 @@ function orderedResult(r: ChartQueryResult, type: string): Pick<ChartQueryResult
     }
     const empty = (i: number) => source.length > 0 && source.every(s => s.data[i] === null || s.data[i] === undefined)
     const isOther = (i: number) => categories[i] === '其他'
+    const byCat = (a: number, b: number) => (desc ? cmpOrdinal(categories[b], categories[a]) : cmpOrdinal(categories[a], categories[b]))
     order = positions.filter(i => !isOther(i))
-      .sort((a, b) => (Number(empty(a)) - Number(empty(b))) || (desc ? value(b) - value(a) : value(a) - value(b)))
+      .sort((a, b) => (Number(empty(a)) - Number(empty(b))) || (desc ? value(b) - value(a) : value(a) - value(b)) || byCat(a, b))
     order.push(...positions.filter(isOther))
   } else {
     return keep()
@@ -143,6 +151,8 @@ function buildOption(): echarts.EChartsOption | null {
   }
 
   const { categories, series, yoySeries, momSeries } = orderedResult(r, type)
+  // 点击回调用的是图上的下标：类别的顺序以这里排好的为准（可能与后端返回的顺序不同）
+  lastCategories = categories
   // X 轴标签旋转：配置了大于 0 的角度则用它；否则自动——标签多或很长、会互相遮挡时才旋转
   const rotate = Number(style.xAxisRotate) > 0 ? Number(style.xAxisRotate) : autoRotate(categories)
   const isPieLike = type === 'pie' || type === 'donut'
@@ -197,7 +207,8 @@ function buildOption(): echarts.EChartsOption | null {
     })
   } else {
     // bar / hbar / stacked_bar / line / area
-    const stack = type === 'stacked_bar' ? 'total' : undefined
+    // 堆叠：样式里的开关，或图表类型选了"堆叠柱"。各系列的值叠在一根柱/一条线上，总高 = 该类别的合计
+    const stack = type === 'stacked_bar' || style.stack === true ? 'total' : null
     for (const s of series) {
       echartsSeries.push({
         name: s.name,
@@ -205,8 +216,9 @@ function buildOption(): echarts.EChartsOption | null {
         stack,
         areaStyle: type === 'area' ? { opacity: 0.3 } : undefined,
         barMaxWidth: 40,
-        // 数值标签：柱图放柱顶，条形图放条右侧（放顶部会和上一根条重叠）
-        label: style.showLabel ? { show: true, position: type === 'hbar' ? 'right' : 'top' } : undefined,
+        // 数值标签：柱图放柱顶，条形图放条右侧（放顶部会和上一根条重叠）。
+        // 关闭时也要显式传 show:false——同一份数据只改样式时走合并更新，不传会保留上一次的标签
+        label: { show: style.showLabel === true, position: type === 'hbar' ? 'right' : 'top' },
         data: s.data
       })
     }
@@ -224,8 +236,15 @@ function buildOption(): echarts.EChartsOption | null {
     }
   }
 
+  // 动效：默认开启（数据变化时 1 秒入场）；样式里可以关闭或改时长，关闭后直接到位（大屏、截图、性能敏感时用）
+  const animationMs = Number(style.animationDuration) > 0 ? Number(style.animationDuration) : 1000
   const option: any = {
     color: colors,
+    animation: style.animation !== false,
+    animationDuration: animationMs,
+    animationDurationUpdate: Math.min(animationMs, 300),
+    // 标签互相遮挡时自动隐藏被盖住的（柱多、堆叠时段很小的时候）
+    ...(style.showLabel && !isPieLike && type !== 'gauge' && type !== 'funnel' && type !== 'heatmap' ? { labelLayout: { hideOverlap: true } } : {}),
     tooltip: {
       trigger: isPieLike || type === 'funnel' || type === 'gauge' ? 'item' : 'axis',
       valueFormatter: (v: any) => formatValue(v)
@@ -323,27 +342,41 @@ function kpiHtml(): string {
 
 // ---------- 渲染 ----------
 
+// 上一次绘制用的数据、类型与类别顺序：同一份数据只是样式变了（标签/堆叠/图例/动效…）时走合并更新，
+// 不重建图表——否则每次改样式都会重新播放入场动画
+let lastResult: ChartQueryResult | null = null
+let lastType = ''
+let lastCategories: string[] = []
+
 function render() {
   const el = containerRef.value
   if (!el) return
   const type = String(props.type)
 
-  if (type === 'kpi') {
-    el.innerHTML = kpiHtml()
-    return
-  }
-  if (type === 'table') {
-    el.innerHTML = tableHtml()
+  if (type === 'kpi' || type === 'table') {
+    // 切到 HTML 渲染的类型：释放 ECharts 实例，否则它还挂在被重写的容器上
+    if (chart) {
+      chart.dispose()
+      chart = null
+      resizeObserver?.disconnect()
+      resizeObserver = null
+      lastResult = null
+    }
+    el.innerHTML = type === 'kpi' ? kpiHtml() : tableHtml()
     return
   }
 
   const option = buildOption()
   if (!option) return
 
+  const styleOnly = !!chart && lastResult === props.result && lastType === type
+  lastResult = props.result
+  lastType = type
+
   if (!chart) {
     chart = echarts.init(el, props.dark ? 'dark' : undefined)
     chart.on('click', (params: any) => {
-      const category = props.result?.categories?.[params.dataIndex] ?? params.name ?? ''
+      const category = lastCategories[params.dataIndex] ?? props.result?.categories?.[params.dataIndex] ?? params.name ?? ''
       emit('chart-click', {
         category,
         seriesName: params.seriesName ?? '',
@@ -354,7 +387,8 @@ function render() {
     resizeObserver = new ResizeObserver(() => chart?.resize())
     resizeObserver.observe(el)
   }
-  chart.setOption(option, true)
+  if (styleOnly) chart.setOption(option)
+  else chart.setOption(option, true)
 }
 
 onMounted(async () => {
@@ -362,19 +396,19 @@ onMounted(async () => {
   render()
 })
 
-watch(() => [props.result, props.type, props.spec, props.dark], async () => {
-  await nextTick()
-  // 类型切换到/离开 HTML 渲染时需要清理 ECharts 实例
-  const type = String(props.type)
-  if ((type === 'kpi' || type === 'table') && chart) {
-    chart.dispose()
-    chart = null
-    resizeObserver?.disconnect()
-    resizeObserver = null
-    if (containerRef.value) containerRef.value.innerHTML = ''
-  }
-  render()
-})
+// result/type/dark 引用变化，或 spec 内部字段被改（设计器里直接改 spec.style），都要重绘
+watch([() => props.result, () => props.type, () => props.dark], scheduleRender)
+watch(() => props.spec, scheduleRender, { deep: true })
+
+let renderScheduled = false
+function scheduleRender() {
+  if (renderScheduled) return
+  renderScheduled = true
+  nextTick(() => {
+    renderScheduled = false
+    render()
+  })
+}
 
 onBeforeUnmount(() => {
   resizeObserver?.disconnect()

@@ -328,8 +328,9 @@ public static class ChartQueryEngine
         plan.SortOrdinal = ordinal;
         plan.SortDir = dir;
 
+        var orderBy = BuildOrderBy(ordinal, dir, seriesDim != null);
         var orderedInner = ordinal > 0
-            ? $"{innerWithGroup} ORDER BY {ordinal} {dir}"
+            ? $"{innerWithGroup} {orderBy}"
             : innerWithGroup;
 
         var topN = spec.TopN;
@@ -339,7 +340,7 @@ public static class ChartQueryEngine
             plan.TopNRows = n;
             plan.MainSql = dialect switch
             {
-                "sqlserver" => $"SELECT TOP {n} * FROM ({innerWithGroup}) __gw ORDER BY {ordinal} {dir}",
+                "sqlserver" => $"SELECT TOP {n} * FROM ({innerWithGroup}) __gw {orderBy}",
                 _ => $"{orderedInner} LIMIT {n}"
             };
 
@@ -796,13 +797,26 @@ public static class ChartQueryEngine
         return firstMeasure; // 缺省按第一个度量
     }
 
+    /// <summary>
+    /// ORDER BY 子句。只按度量排序时数值相同的类别没有确定的先后（数据库每次返回的并列顺序可能不同，
+    /// TOP N 截断与"其他"合并都会跟着变），所以补上维度列、系列列作为次序键，方向与主排序一致。
+    /// </summary>
+    private static string BuildOrderBy(int ordinal, string dir, bool hasSeries)
+    {
+        var parts = new List<string> { $"{ordinal} {dir}" };
+        if (ordinal != 1) parts.Add($"1 {dir}");
+        if (hasSeries && ordinal != 2) parts.Add($"2 {dir}");
+        return "ORDER BY " + string.Join(", ", parts);
+    }
+
     /// <summary>维度是否带有效的日期粒度</summary>
     private static bool HasGrain(ChartSpecDimension dim)
         => !string.IsNullOrWhiteSpace(dim.Granularity) && !string.Equals(dim.Granularity.Trim(), "none", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// 取回后的结果排序，规则与 BuildPlan 一致：指定按维度 → 按维度值；指定度量 → 按该度量；
-    /// 缺省 → 日期粒度维度按时间升序，其余按第一个度量降序。空值始终排在最后。
+    /// 缺省 → 日期粒度维度按时间升序，其余按第一个度量降序。空值始终排在最后；
+    /// 数值并列的类别按维度值排（方向同主排序），与 SQL 里的次序键一致，保证每次查询顺序相同。
     /// </summary>
     private static List<Dictionary<string, object?>> SortRows(
         ChartSpecV2 spec, List<Dictionary<string, object?>> rows, ChartSpecDimension dim, ChartSpecDimension? seriesDim)
@@ -833,42 +847,60 @@ public static class ChartQueryEngine
         decimal? MeasureValue(Dictionary<string, object?> r)
             => measureAlias != null && r.TryGetValue(measureAlias, out var v) ? ToDecimal(v) : null;
 
+        // TOP N 合并出来的"其他"行不参与排序，固定在最后（它的合计通常最大，按数值排会跑到最前面）
+        var otherRows = rows.Where(r => string.Equals(DimValue(r, dim.Field), OtherLabel, StringComparison.Ordinal)).ToList();
+        if (otherRows.Count > 0) rows = rows.Where(r => !otherRows.Contains(r)).ToList();
+        if (rows.Count < 2)
+        {
+            rows.AddRange(otherRows);
+            return rows;
+        }
+
+        List<Dictionary<string, object?>> sorted;
         if (seriesDim == null)
         {
             // 一行一个类别
             if (byDim)
             {
-                return (ascending
+                sorted = (ascending
                         ? rows.OrderBy(r => DimValue(r, dim.Field), StringComparer.Ordinal)
                         : rows.OrderByDescending(r => DimValue(r, dim.Field), StringComparer.Ordinal))
                     .ToList();
             }
-            return (ascending
-                    ? rows.OrderBy(r => MeasureValue(r).HasValue ? 0 : 1).ThenBy(r => MeasureValue(r))
-                    : rows.OrderBy(r => MeasureValue(r).HasValue ? 0 : 1).ThenByDescending(r => MeasureValue(r)))
-                .ToList();
-        }
-
-        // 系列拆分：类别按维度值（或该类别各系列的合计）排序，类别内按系列值排序
-        var groups = rows.GroupBy(r => DimValue(r, dim.Field)).ToList();
-        IOrderedEnumerable<IGrouping<string, Dictionary<string, object?>>> orderedGroups;
-        if (byDim)
-        {
-            orderedGroups = ascending
-                ? groups.OrderBy(g => g.Key, StringComparer.Ordinal)
-                : groups.OrderByDescending(g => g.Key, StringComparer.Ordinal);
+            else
+            {
+                var nonNullFirst = rows.OrderBy(r => MeasureValue(r).HasValue ? 0 : 1);
+                sorted = (ascending
+                        ? nonNullFirst.ThenBy(r => MeasureValue(r)).ThenBy(r => DimValue(r, dim.Field), StringComparer.Ordinal)
+                        : nonNullFirst.ThenByDescending(r => MeasureValue(r)).ThenByDescending(r => DimValue(r, dim.Field), StringComparer.Ordinal))
+                    .ToList();
+            }
         }
         else
         {
-            // 全空的类别排最后
-            var nonEmptyFirst = groups.OrderBy(g => g.Any(r => MeasureValue(r).HasValue) ? 0 : 1);
-            orderedGroups = ascending
-                ? nonEmptyFirst.ThenBy(g => g.Sum(r => MeasureValue(r) ?? 0))
-                : nonEmptyFirst.ThenByDescending(g => g.Sum(r => MeasureValue(r) ?? 0));
+            // 系列拆分：类别按维度值（或该类别各系列的合计）排序，类别内按系列值排序
+            var groups = rows.GroupBy(r => DimValue(r, dim.Field)).ToList();
+            IOrderedEnumerable<IGrouping<string, Dictionary<string, object?>>> orderedGroups;
+            if (byDim)
+            {
+                orderedGroups = ascending
+                    ? groups.OrderBy(g => g.Key, StringComparer.Ordinal)
+                    : groups.OrderByDescending(g => g.Key, StringComparer.Ordinal);
+            }
+            else
+            {
+                // 全空的类别排最后；合计相同的类别按类别名排
+                var nonEmptyFirst = groups.OrderBy(g => g.Any(r => MeasureValue(r).HasValue) ? 0 : 1);
+                orderedGroups = ascending
+                    ? nonEmptyFirst.ThenBy(g => g.Sum(r => MeasureValue(r) ?? 0)).ThenBy(g => g.Key, StringComparer.Ordinal)
+                    : nonEmptyFirst.ThenByDescending(g => g.Sum(r => MeasureValue(r) ?? 0)).ThenByDescending(g => g.Key, StringComparer.Ordinal);
+            }
+            sorted = orderedGroups
+                .SelectMany(g => g.OrderBy(r => DimValue(r, seriesDim.Field), StringComparer.Ordinal))
+                .ToList();
         }
-        return orderedGroups
-            .SelectMany(g => g.OrderBy(r => DimValue(r, seriesDim.Field), StringComparer.Ordinal))
-            .ToList();
+        sorted.AddRange(otherRows);
+        return sorted;
     }
 
     /// <summary>把筛选参数值解析为日期（JsonElement 传入时多为字符串）</summary>

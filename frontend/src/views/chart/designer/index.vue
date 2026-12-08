@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { ref, computed, watch, onMounted } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { useRoute, useRouter, onBeforeRouteLeave } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Close, Delete, Edit as EditIcon, Plus, Rank, Search, MagicStick } from '@element-plus/icons-vue'
+import { Close, Delete, Edit as EditIcon, Plus, Rank, Search, MagicStick, DArrowLeft, DArrowRight } from '@element-plus/icons-vue'
 import {
   getDatasetList, getDatasetDetail, syncDatasetFields, updateDatasetField, updateDataset, createDataset, previewDataset,
   type Dataset, type DatasetDetail, type DatasetField, type PreviewResult
@@ -40,6 +40,12 @@ const form = ref({
   remark: ''
 })
 
+// 样式的缺省值：老定义、AI 生成的定义里缺哪些键就补哪些（normalizeSpec 用同一份）
+const DEFAULT_STYLE = () => ({
+  showLegend: true, showLabel: false, stack: false, colors: [], xAxisRotate: 0, yAxisName: '', gaugeMax: null,
+  animation: true, animationDuration: 1000
+})
+
 const spec = ref<any>({
   version: 2,
   title: '',
@@ -50,7 +56,7 @@ const spec = ref<any>({
   sort: { field: '', dir: 'desc' },
   topN: { enabled: false, count: 10, showOther: true },
   compare: null,
-  style: { showLegend: true, showLabel: false, stack: false, colors: [], xAxisRotate: 0, yAxisName: '', gaugeMax: null },
+  style: DEFAULT_STYLE(),
   click: null
 })
 
@@ -99,7 +105,7 @@ async function aiApply() {
   aiLoading.value = true
   aiHint.value = ''
   try {
-    const currentSpec = spec.value.measures.length > 0 ? JSON.stringify(spec.value) : undefined
+    const currentSpec = spec.value.measures.length > 0 ? specToJson() : undefined
     const res = await aiDatasetChat(form.value.datasetId, aiQuestion.value.trim(), currentSpec)
     if (res.code === 0 && res.data) {
       const applied = normalizeSpec(JSON.parse(res.data.specJson))
@@ -263,6 +269,15 @@ const shownFields = computed(() => {
   })
 })
 
+// 列表按角色分组显示（日期 / 维度 / 度量，与上面的筛选按钮同序），组内保持数据集的字段顺序；
+// 不分组的话维度、度量、日期混在一起，字段多时不好找
+const roleGroupOrder: FieldRole[] = ['date', 'dim', 'measure']
+const fieldGroups = computed(() => {
+  const groups = roleGroupOrder.map(role => ({ role, label: roleLabel[role], items: [] as DatasetField[] }))
+  for (const f of shownFields.value) groups[roleGroupOrder.indexOf(roleOf(f))].items.push(f)
+  return groups
+})
+
 // 默认聚合：数据集里已为度量配了聚合则沿用；数值列求和；非数值列计数
 const defaultAgg = (f: DatasetField) => {
   if (f.role === 'measure' && f.aggType && AGG_VALUES.includes(f.aggType)) return f.aggType
@@ -346,7 +361,7 @@ async function addFormulaMeasure() {
       inputValidator: (v: string) => (v && v.trim() ? true : '请输入名称')
     })
     const alias = aliasRes.value.trim()
-    spec.value.measures.push({ field: '', alias, agg: 'formula', formula, format: null })
+    spec.value.measures.push({ field: '', alias, agg: 'formula', formula, format: DEFAULT_MEASURE_FORMAT() })
     markDirty()
     schedulePreview()
   } catch { /* 取消 */ }
@@ -414,7 +429,7 @@ function parseSpec(configJson: string): any {
             granularity: obj.compare.dateGranularity || 'month'
           }
         : null,
-      style: { showLegend: true, showLabel: false, stack: false, colors: [], xAxisRotate: 0, yAxisName: '', gaugeMax: null }
+      style: DEFAULT_STYLE()
     }
     return v2
   } catch {
@@ -422,18 +437,44 @@ function parseSpec(configJson: string): any {
   }
 }
 
+// 度量数值格式的缺省值：不带 decimals 键 = 自动（显示时最多 2 位）
+const DEFAULT_MEASURE_FORMAT = () => ({ type: 'number', unit: '' })
+
+/**
+ * 发给后端 / 存库的定义。小数位留空（自动）时去掉 decimals 键：
+ * 旧后端把它当非空整数，遇到 null 会整份定义解析失败（预览退化成"无可用维度/度量"）
+ */
+function specToJson(): string {
+  const s = spec.value
+  return JSON.stringify({
+    ...s,
+    measures: (s.measures || []).map((m: any) =>
+      (m.format && m.format.decimals == null ? { ...m, format: { ...m.format, decimals: undefined } } : m))
+  })
+}
+
 // 补齐旧定义里缺的节点，保证 v-model 绑定到存在的属性
 function normalizeSpec(s: any) {
   s.dimensions = s.dimensions || []
   s.seriesDimension = s.seriesDimension || null
-  s.measures = (s.measures || []).map((m: any) => ({ format: null, ...m }))
+  // 旧版图表、AI 生成的定义里度量没有 format（或为 null），槽位上的"小数位"输入框要读写它，必须补成对象
+  s.measures = (s.measures || []).map((m: any) => ({ ...m, format: { ...DEFAULT_MEASURE_FORMAT(), ...(m.format || {}) } }))
   s.filters = s.filters || []
   s.sort = { field: '', dir: 'desc', ...(s.sort || {}) }
   s.topN = { enabled: false, count: 10, showOther: true, ...(s.topN || {}) }
   if (s.click && !s.click.action) s.click = null
-  s.style = { showLegend: true, showLabel: false, stack: false, colors: [], xAxisRotate: 0, yAxisName: '', gaugeMax: null, ...(s.style || {}) }
+  s.style = { ...DEFAULT_STYLE(), ...(s.style || {}) }
   return s
 }
+
+// 堆叠：样式开关；图表类型选了"堆叠柱"也算开着（老定义用的是类型，渲染器两者都认）
+const stackOn = computed({
+  get: () => spec.value.style.stack === true || form.value.chartType === 'stacked_bar',
+  set: (v: boolean) => {
+    spec.value.style.stack = v
+    if (!v && form.value.chartType === 'stacked_bar') form.value.chartType = 'bar'
+  }
+})
 
 // ---------- 字段操作 ----------
 
@@ -451,7 +492,7 @@ function addToSlot(f: DatasetField | undefined, slot: SlotKind) {
       ElMessage.info('该字段已在度量中，可在度量标签上切换聚合方式')
       return
     }
-    spec.value.measures.push({ field: f.fieldName, alias, agg, format: { type: 'number', decimals: 0, unit: '' } })
+    spec.value.measures.push({ field: f.fieldName, alias, agg, format: DEFAULT_MEASURE_FORMAT() })
   }
   markDirty()
   schedulePreview()
@@ -828,6 +869,21 @@ function schedulePreview() {
   previewTimer = setTimeout(() => doPreview(), 400)
 }
 
+// 只有影响取数的定义才需要重新查询。纯样式（数值标签/堆叠/图例/旋转/动效）只重绘：每次重新取数，
+// 数值并列的类别返回顺序可能不同（Doris 不保证并列顺序），看起来就像"一改样式排序就变"
+function querySignature(s: any): string {
+  return JSON.stringify({
+    d: s.dimensions,
+    sd: s.seriesDimension,
+    m: (s.measures || []).map((x: any) => [x.field, x.alias, x.agg, x.formula]),
+    f: s.filters,
+    s: s.sort,
+    t: s.topN,
+    c: s.compare
+  })
+}
+let queriedSignature = ''
+
 async function doPreview() {
   if (!form.value.datasetId) return
   if (spec.value.measures.length === 0 && spec.value.dimensions.length === 0) {
@@ -835,11 +891,12 @@ async function doPreview() {
     return
   }
   const seq = ++previewSeq
+  const signature = querySignature(spec.value)
   previewing.value = true
   try {
     const res = await previewChart({
       datasetId: form.value.datasetId,
-      specJson: JSON.stringify(spec.value),
+      specJson: specToJson(),
       params: urlParamInputs()
     })
     if (seq !== previewSeq) return // 过期响应丢弃
@@ -851,6 +908,7 @@ async function doPreview() {
         return
       }
       result.value = res.data
+      queriedSignature = signature
       skippedHints.value = res.data.skipped || []
     } else {
       result.value = null
@@ -864,8 +922,10 @@ async function doPreview() {
 }
 
 watch(() => JSON.stringify(spec.value), () => {
-  if (!form.value.datasetId) return
   markDirty()
+  if (!form.value.datasetId) return
+  // 数据没变、只是样式变了：不重新取数（渲染器监听 spec，自己会重绘）
+  if (result.value && querySignature(spec.value) === queriedSignature) return
   schedulePreview()
 })
 
@@ -881,9 +941,8 @@ watch(() => form.value.datasetId, (nv) => {
 // ---------- 保存 ----------
 
 function buildSpecJson(): string {
-  // 保存时把 name 写进 spec.title
-  spec.value.title = form.value.name
-  return JSON.stringify(spec.value)
+  // 保存时把 name 写进 spec.title（不改内存里的定义）
+  return JSON.stringify({ ...JSON.parse(specToJson()), title: form.value.name })
 }
 
 function markDirty() { dirty.value = true }
@@ -947,7 +1006,7 @@ async function showSqlDialog() {
   sqlLoading.value = true
   showSqlVisible.value = true
   try {
-    const res = await previewChart({ datasetId: form.value.datasetId, specJson: JSON.stringify(spec.value) })
+    const res = await previewChart({ datasetId: form.value.datasetId, specJson: specToJson() })
     // 预览接口不直接返回 SQL；通过 skipped/spec 展示定义。SQL 调试走"数据表"页签。
     sqlText.value = res.code === 0 ? JSON.stringify(JSON.parse(res.data?.specJson || '{}'), null, 2) : (res.message || '')
   } finally {
@@ -955,7 +1014,74 @@ async function showSqlDialog() {
   }
 }
 
+// 右侧配置区：按钮式导航（原来用页签，300px 宽里 8 个页签挤成一行还溢出）。
+// "数据表""定义"不在这里：数据表在预览区切换（更宽），定义用预览区右上角的"查看定义"
+const configSections = [
+  { key: 'style', label: '样式' },
+  { key: 'sort', label: '排序 / TOP N' },
+  { key: 'filters', label: '筛选' },
+  { key: 'compare', label: '同环比' },
+  { key: 'aicfg', label: 'AI 配图' },
+  { key: 'click', label: '点击行为' }
+]
 const activeTab = ref('style')
+
+/** 预览区显示图表还是查询结果的数据表 */
+const previewMode = ref<'chart' | 'data'>('chart')
+
+// ---------- 三栏布局：宽度可拖、左右栏可收起（记在浏览器本地，下次进来保持） ----------
+const LAYOUT_KEY = 'bi.chart.designer.layout'
+const LAYOUT_DEFAULT = { left: 300, right: 360, hideLeft: false, hideRight: false }
+const LAYOUT_LIMIT = { left: { min: 220, max: 640 }, right: { min: 300, max: 760 } }
+const layout = ref({ ...LAYOUT_DEFAULT })
+try {
+  const saved = JSON.parse(localStorage.getItem(LAYOUT_KEY) || '{}')
+  for (const side of ['left', 'right'] as const) {
+    if (typeof saved[side] === 'number') layout.value[side] = Math.min(LAYOUT_LIMIT[side].max, Math.max(LAYOUT_LIMIT[side].min, saved[side]))
+  }
+  layout.value.hideLeft = saved.hideLeft === true
+  layout.value.hideRight = saved.hideRight === true
+} catch { /* 本地存储坏了就用默认值 */ }
+watch(layout, (v) => localStorage.setItem(LAYOUT_KEY, JSON.stringify(v)), { deep: true })
+
+const resizing = ref<'' | 'left' | 'right'>('')
+let stopResizing: (() => void) | null = null
+
+// 拖动分隔条：左栏往右拖变宽，右栏往左拖变宽；中间预览区至少留 420px
+function startResize(side: 'left' | 'right', e: MouseEvent) {
+  e.preventDefault()
+  stopResizing?.()
+  const body = (e.currentTarget as HTMLElement).parentElement
+  const bodyWidth = body?.clientWidth || 1200
+  const otherWidth = side === 'left'
+    ? (layout.value.hideRight ? 0 : layout.value.right)
+    : (layout.value.hideLeft ? 0 : layout.value.left)
+  const maxByScreen = bodyWidth - otherWidth - 420 - 60
+  const { min, max } = LAYOUT_LIMIT[side]
+  const upper = Math.max(min, Math.min(max, maxByScreen))
+  const startX = e.clientX
+  const startWidth = layout.value[side]
+  const onMove = (ev: MouseEvent) => {
+    const delta = side === 'left' ? ev.clientX - startX : startX - ev.clientX
+    layout.value[side] = Math.round(Math.min(upper, Math.max(min, startWidth + delta)))
+  }
+  const onUp = () => {
+    resizing.value = ''
+    stopResizing = null
+    document.removeEventListener('mousemove', onMove)
+    document.removeEventListener('mouseup', onUp)
+  }
+  resizing.value = side
+  document.addEventListener('mousemove', onMove)
+  document.addEventListener('mouseup', onUp)
+  stopResizing = onUp
+}
+
+function resetLayout() {
+  layout.value = { ...LAYOUT_DEFAULT, hideLeft: layout.value.hideLeft, hideRight: layout.value.hideRight }
+}
+
+onBeforeUnmount(() => stopResizing?.())
 
 const enableCompare = computed({
   get: () => !!spec.value.compare,
@@ -985,14 +1111,23 @@ const enableCompare = computed({
       </div>
     </div>
 
-    <div class="designer-body">
+    <div class="designer-body" :class="{ 'is-resizing': !!resizing }">
+      <!-- 左栏收起后留一条窄边，点一下展开 -->
+      <div v-if="layout.hideLeft" class="side-bar" title="展开字段区" @click="layout.hideLeft = false">
+        <el-icon><DArrowRight /></el-icon>
+      </div>
+
       <!-- 左：数据集与全部字段（拖拽 / 双击 / 点按钮加入槽位） -->
-      <div class="left">
+      <template v-if="!layout.hideLeft">
+      <div class="left" :style="{ width: layout.left + 'px' }">
         <el-card shadow="never" class="fields-card">
           <template #header>
             <div class="card-head">
               <span class="pt">数据集与字段</span>
-              <el-button v-if="form.datasetId && fields.length" link type="primary" size="small" :loading="syncing" @click="reinferFields">重新识别</el-button>
+              <div class="head-ops">
+                <el-button v-if="form.datasetId && fields.length" link type="primary" size="small" :loading="syncing" @click="reinferFields">重新识别</el-button>
+                <el-icon class="panel-toggle" title="收起字段区" @click="layout.hideLeft = true"><DArrowLeft /></el-icon>
+              </div>
             </div>
           </template>
           <el-select v-model="datasetIdModel" placeholder="选择数据集" filterable style="width:100%" @change="onDatasetChange">
@@ -1023,40 +1158,50 @@ const enableCompare = computed({
           <div v-else-if="shownFields.length === 0" class="hint block">没有匹配的字段</div>
 
           <div v-else class="field-list">
-            <div v-for="f in shownFields" :key="f.id ?? f.fieldName" class="field-row" draggable="true"
-                 :title="`${fieldLabel(f)} · ${f.dataType}`"
-                 @dragstart="onDragStart(f, $event)" @dragend="onDragEnd" @dblclick="quickAdd(f)">
-              <div class="row1">
-                <el-icon class="drag-handle"><Rank /></el-icon>
-                <span class="fname">{{ f.fieldAlias && f.fieldAlias !== f.fieldName ? f.fieldAlias : f.fieldName }}</span>
-                <el-dropdown trigger="click" placement="bottom-end" @command="(cmd: string) => changeRole(f, cmd)">
-                  <span class="role-tag" :class="roleOf(f)" title="点击切换字段角色">{{ roleLabel[roleOf(f)] }} ▾</span>
-                  <template #dropdown>
-                    <el-dropdown-menu>
-                      <el-dropdown-item v-for="r in roleKinds" :key="r" :command="r" :disabled="roleOf(f) === r">{{ roleLabel[r] }}</el-dropdown-item>
-                    </el-dropdown-menu>
-                  </template>
-                </el-dropdown>
+            <template v-for="g in fieldGroups" :key="g.role">
+              <div v-if="g.items.length > 0 && roleFilter === 'all'" class="field-group-title" :class="g.role">
+                {{ g.label }}<span class="cnt">{{ g.items.length }}</span>
               </div>
-              <div class="row2">
-                <span class="fmeta">{{ f.fieldAlias && f.fieldAlias !== f.fieldName ? f.fieldName + ' · ' : '' }}{{ f.dataType }}</span>
-                <span class="ops">
-                  <span class="op" :class="{ active: usageOf(f).includes('dim') }" title="加入行维度" @click="addToSlot(f, 'dim')">行</span>
-                  <span class="op" :class="{ active: usageOf(f).includes('series') }" title="加入系列维度" @click="addToSlot(f, 'series')">系列</span>
-                  <span class="op" :class="{ active: usageOf(f).includes('measure') }" title="加入度量" @click="addToSlot(f, 'measure')">＋</span>
-                </span>
+              <div v-for="f in g.items" :key="f.id ?? f.fieldName" class="field-row" draggable="true"
+                   :title="`${fieldLabel(f)} · ${f.dataType}`"
+                   @dragstart="onDragStart(f, $event)" @dragend="onDragEnd" @dblclick="quickAdd(f)">
+                <div class="row1">
+                  <el-icon class="drag-handle"><Rank /></el-icon>
+                  <span class="fname">{{ f.fieldAlias && f.fieldAlias !== f.fieldName ? f.fieldAlias : f.fieldName }}</span>
+                  <el-dropdown trigger="click" placement="bottom-end" @command="(cmd: string) => changeRole(f, cmd)">
+                    <span class="role-tag" :class="roleOf(f)" title="点击切换字段角色">{{ roleLabel[roleOf(f)] }} ▾</span>
+                    <template #dropdown>
+                      <el-dropdown-menu>
+                        <el-dropdown-item v-for="r in roleKinds" :key="r" :command="r" :disabled="roleOf(f) === r">{{ roleLabel[r] }}</el-dropdown-item>
+                      </el-dropdown-menu>
+                    </template>
+                  </el-dropdown>
+                </div>
+                <div class="row2">
+                  <span class="fmeta">{{ f.fieldAlias && f.fieldAlias !== f.fieldName ? f.fieldName + ' · ' : '' }}{{ f.dataType }}</span>
+                  <span class="ops">
+                    <span class="op" :class="{ active: usageOf(f).includes('dim') }" title="加入行维度" @click="addToSlot(f, 'dim')">行</span>
+                    <span class="op" :class="{ active: usageOf(f).includes('series') }" title="加入系列维度" @click="addToSlot(f, 'series')">系列</span>
+                    <span class="op" :class="{ active: usageOf(f).includes('measure') }" title="加入度量" @click="addToSlot(f, 'measure')">＋</span>
+                  </span>
+                </div>
               </div>
-            </div>
+            </template>
           </div>
         </el-card>
       </div>
+      <div class="splitter" title="拖动调整宽度，双击恢复默认" @mousedown="startResize('left', $event)" @dblclick="resetLayout"></div>
+      </template>
 
       <!-- 中：槽位 + 预览 -->
       <div class="center">
         <el-card shadow="never" class="preview-card">
           <template #header>
             <div class="preview-head">
-              <span class="pt">预览</span>
+              <el-radio-group v-model="previewMode" size="small">
+                <el-radio-button value="chart">图表</el-radio-button>
+                <el-radio-button value="data">数据表</el-radio-button>
+              </el-radio-group>
               <div>
                 <el-button size="small" :loading="previewing" @click="doPreview()">刷新</el-button>
                 <el-button size="small" @click="showSqlDialog">查看定义</el-button>
@@ -1119,7 +1264,10 @@ const enableCompare = computed({
                   </el-select>
                   <span class="mname" :title="m.agg === 'formula' ? m.formula : ''">{{ m.alias || m.field }}</span>
                   <el-icon v-if="m.agg === 'formula'" class="rm" title="编辑公式" @click="editFormula(Number(i))"><EditIcon /></el-icon>
-                  <el-input-number v-model="m.format!.decimals" size="small" style="width:70px" :min="0" :max="4" placeholder="小数位" controls-position="right" />
+                  <!-- 数值格式：标签/提示里保留几位小数，留空 = 自动（最多 2 位） -->
+                  <span class="fmt-label" title="数值保留几位小数，留空 = 自动（最多 2 位）">小数位</span>
+                  <el-input-number v-model="m.format.decimals" size="small" style="width:58px" :min="0" :max="4" placeholder="自动"
+                                   controls-position="right" title="数值保留几位小数，留空 = 自动（最多 2 位）" />
                   <el-icon class="rm" title="移除" @click="removeMeasure(Number(i))"><Close /></el-icon>
                 </div>
                 <el-button link type="primary" size="small" style="margin-top:4px" @click="addFormulaMeasure">添加计算度量</el-button>
@@ -1132,7 +1280,15 @@ const enableCompare = computed({
             <div v-for="(s, i) in skippedHints" :key="i">{{ s }}</div>
           </el-alert>
 
-          <div class="chart-area" :class="{ 'drop-over': hoverSlot === 'chart' }"
+          <!-- 数据表：查询返回的原始行（类别顺序与图上一致）；核对数值时用，比挤在右侧配置区里宽得多 -->
+          <div v-if="previewMode === 'data'" class="data-area">
+            <el-table v-if="result && result.rawData.length > 0" :data="result.rawData" size="small" height="100%" border>
+              <el-table-column v-for="k in Object.keys(result.rawData[0] || {})" :key="k" :prop="k" :label="k" min-width="110" show-overflow-tooltip />
+            </el-table>
+            <div v-else class="empty">暂无数据</div>
+          </div>
+
+          <div v-else class="chart-area" :class="{ 'drop-over': hoverSlot === 'chart' }"
                @dragover.prevent="hoverSlot = 'chart'" @dragleave="onDragLeave('chart', $event)" @drop.prevent="onDrop('auto')">
             <div v-if="!result" class="empty">配置维度与度量后自动预览</div>
             <ChartRenderer
@@ -1140,16 +1296,23 @@ const enableCompare = computed({
               :type="form.chartType"
               :result="result"
               :spec="spec"
-              :height="360"
+              height="100%"
             />
           </div>
         </el-card>
       </div>
 
       <!-- 右：类型/样式/高级 -->
-      <div class="right">
+      <template v-if="!layout.hideRight">
+      <div class="splitter" title="拖动调整宽度，双击恢复默认" @mousedown="startResize('right', $event)" @dblclick="resetLayout"></div>
+      <div class="right" :style="{ width: layout.right + 'px' }">
         <el-card shadow="never">
-          <template #header><span class="pt">图表配置</span></template>
+          <template #header>
+            <div class="card-head">
+              <span class="pt">图表配置</span>
+              <el-icon class="panel-toggle" title="收起配置区" @click="layout.hideRight = true"><DArrowRight /></el-icon>
+            </div>
+          </template>
           <el-form label-position="top" size="default">
             <el-form-item label="* 图表名称">
               <el-input v-model="form.name" @input="markDirty" />
@@ -1163,45 +1326,65 @@ const enableCompare = computed({
               </el-select>
             </el-form-item>
 
-            <el-tabs v-model="activeTab">
-              <el-tab-pane label="样式" name="style">
-                <el-form-item label="图例"><el-switch v-model="spec.style.showLegend" /></el-form-item>
-                <el-form-item label="数值标签"><el-switch v-model="spec.style.showLabel" /></el-form-item>
-                <el-form-item label="堆叠（柱类）"><el-switch v-model="spec.style.stack" /></el-form-item>
-                <el-form-item v-if="form.chartType === 'gauge'" label="仪表盘最大值">
-                  <el-input-number v-model="spec.style.gaugeMax" :min="0" :step="10" placeholder="默认 100" style="width:100%" />
-                </el-form-item>
-                <el-form-item label="X轴标签旋转（度）">
-                  <el-input-number v-model="spec.style.xAxisRotate" :min="0" :max="90" :step="15" />
-                </el-form-item>
-                <el-form-item label="Y轴名称">
-                  <el-input v-model="spec.style.yAxisName" placeholder="可空" />
-                </el-form-item>
-              </el-tab-pane>
+            <div class="config-nav">
+              <button v-for="s in configSections" :key="s.key" type="button" class="config-nav-btn"
+                      :class="{ active: activeTab === s.key }" @click="activeTab = s.key">{{ s.label }}</button>
+            </div>
 
-              <el-tab-pane label="排序与TOP N" name="sort">
-                <el-form-item label="排序依据">
-                  <el-select v-model="spec.sort.field" style="width:100%" clearable placeholder="缺省按第一个度量">
-                    <el-option label="行维度" value="dimension" />
-                    <el-option v-for="m in spec.measures" :key="m.alias || m.field" :label="m.alias || m.field" :value="m.alias || m.field" />
-                  </el-select>
-                </el-form-item>
-                <el-form-item label="方向">
-                  <el-radio-group v-model="spec.sort.dir">
-                    <el-radio-button value="desc">降序</el-radio-button>
-                    <el-radio-button value="asc">升序</el-radio-button>
-                  </el-radio-group>
-                </el-form-item>
-                <el-form-item label="TOP N">
-                  <el-switch v-model="spec.topN.enabled" />
-                </el-form-item>
-                <el-form-item v-if="spec.topN.enabled" label="保留前">
-                  <el-input-number v-model="spec.topN.count" :min="1" :max="100" />
-                  <el-checkbox v-model="spec.topN.showOther" style="margin-left:12px">其余合并为"其他"</el-checkbox>
-                </el-form-item>
-              </el-tab-pane>
+            <div v-show="activeTab === 'style'" class="config-pane">
+              <el-form-item label="图例"><el-switch v-model="spec.style.showLegend" /></el-form-item>
+              <el-form-item label="数值标签"><el-switch v-model="spec.style.showLabel" /></el-form-item>
+              <el-form-item label="堆叠">
+                <el-switch v-model="stackOn" />
+                <div class="hint">各系列的值叠在同一根柱（或同一条线）上，总高 = 该类别的合计；关闭则各系列并排</div>
+              </el-form-item>
+              <el-form-item v-if="form.chartType === 'gauge'" label="仪表盘最大值">
+                <el-input-number v-model="spec.style.gaugeMax" :min="0" :step="10" placeholder="默认 100" style="width:100%" />
+              </el-form-item>
+              <el-form-item label="X轴标签旋转（度）">
+                <el-input-number v-model="spec.style.xAxisRotate" :min="0" :max="90" :step="15" />
+              </el-form-item>
+              <el-form-item label="Y轴名称">
+                <el-input v-model="spec.style.yAxisName" placeholder="可空" />
+              </el-form-item>
+              <el-form-item label="动效">
+                <el-switch v-model="spec.style.animation" />
+                <span class="hint" style="margin-left:8px">数据变化时的入场动画；面板、报表、大屏里同样生效</span>
+              </el-form-item>
+              <el-form-item v-if="spec.style.animation !== false" label="动效时长（毫秒）">
+                <el-input-number v-model="spec.style.animationDuration" :min="0" :max="5000" :step="100" />
+              </el-form-item>
+            </div>
 
-              <el-tab-pane label="筛选" name="filters">
+            <div v-show="activeTab === 'sort'" class="config-pane">
+              <el-form-item label="排序依据">
+                <el-select v-model="spec.sort.field" style="width:100%" clearable placeholder="不选 = 按度量">
+                  <el-option label="行维度（按名称）" value="dimension" />
+                  <el-option v-for="m in spec.measures" :key="m.alias || m.field" :label="'度量：' + (m.alias || m.field)" :value="m.alias || m.field" />
+                </el-select>
+                <div class="hint" style="line-height:1.7">
+                  <template v-if="!spec.sort.field">
+                    日期粒度的维度按时间先后排；其余按第一个度量{{ spec.seriesDimension ? '（各系列相加的合计）' : '' }}排。
+                  </template>
+                  数值相同的类别按名称排，方向与下面一致，所以每次查询的顺序都相同。
+                </div>
+              </el-form-item>
+              <el-form-item label="方向">
+                <el-radio-group v-model="spec.sort.dir">
+                  <el-radio-button value="desc">降序</el-radio-button>
+                  <el-radio-button value="asc">升序</el-radio-button>
+                </el-radio-group>
+              </el-form-item>
+              <el-form-item label="TOP N">
+                <el-switch v-model="spec.topN.enabled" />
+              </el-form-item>
+              <el-form-item v-if="spec.topN.enabled" label="保留前">
+                <el-input-number v-model="spec.topN.count" :min="1" :max="100" />
+                <el-checkbox v-model="spec.topN.showOther" style="margin-left:12px">其余合并为"其他"</el-checkbox>
+              </el-form-item>
+            </div>
+
+            <div v-show="activeTab === 'filters'" class="config-pane">
                 <div v-for="(f, i) in spec.filters" :key="i" class="filter-item">
                   <el-select v-model="f.field" size="small" placeholder="字段" style="width:100%;margin-bottom:4px">
                     <el-option v-for="ff in fields" :key="ff.id" :label="fieldLabel(ff)" :value="ff.fieldName" />
@@ -1216,9 +1399,9 @@ const enableCompare = computed({
                   </div>
                 </div>
                 <el-button type="primary" link size="small" :icon="Plus" @click="addFilter">添加筛选</el-button>
-              </el-tab-pane>
+            </div>
 
-              <el-tab-pane label="同环比" name="compare">
+            <div v-show="activeTab === 'compare'" class="config-pane">
                 <el-form-item label="启用同环比">
                   <el-switch v-model="enableCompare" />
                 </el-form-item>
@@ -1239,9 +1422,9 @@ const enableCompare = computed({
                   <div class="hint" style="margin-top:6px">需要在面板/查询中给出该日期字段的范围筛选后，同环比才会计算。</div>
                 </template>
                 <div v-else class="hint">启用后，KPI 卡显示本期值与环比/同比箭头，趋势图叠加同比/环比虚线。</div>
-              </el-tab-pane>
+            </div>
 
-              <el-tab-pane label="AI 配图" name="aicfg">
+            <div v-show="activeTab === 'aicfg'" class="config-pane">
                 <el-form-item label="描述想要的图表">
                   <el-input
                     v-model="aiQuestion"
@@ -1256,9 +1439,9 @@ const enableCompare = computed({
                 </el-button>
                 <div v-if="aiHint" class="hint" style="margin-top:6px">{{ aiHint }}</div>
                 <div class="hint">AI 只产出图表定义（字段/聚合/筛选），查询与数据权限和手工图表完全一致；生成后可继续手动微调并保存。</div>
-              </el-tab-pane>
+            </div>
 
-              <el-tab-pane label="点击行为" name="click">
+            <div v-show="activeTab === 'click'" class="config-pane">
                 <el-form-item label="点击类目时">
                   <el-select v-model="clickAction" style="width:100%">
                     <el-option label="跟随面板（联动其他图表）" value="" />
@@ -1320,28 +1503,19 @@ const enableCompare = computed({
                 <div v-if="!clickAction || clickAction === 'linkage'" class="hint">
                   默认联动：面板里点击类目，其他图表按数据集的角色映射（机构/科室/时间/医生）自动联动，跨数据集也能联动。
                 </div>
-              </el-tab-pane>
+            </div>
 
-              <el-tab-pane label="数据" name="data">
-                <div v-if="result" style="max-height:420px;overflow:auto">
-                  <el-table :data="result.rawData" size="small" max-height="380">
-                    <el-table-column v-for="k in Object.keys(result.rawData[0] || {})" :key="k" :prop="k" :label="k" min-width="100" />
-                  </el-table>
-                </div>
-                <div v-else class="hint">暂无数据</div>
-              </el-tab-pane>
-
-              <el-tab-pane label="定义" name="spec">
-                <el-button size="small" :loading="sqlLoading" @click="showSqlDialog">刷新定义 JSON</el-button>
-                <pre class="spec-json">{{ sqlText }}</pre>
-              </el-tab-pane>
-            </el-tabs>
+            <el-divider border-style="dashed" style="margin:12px 0 16px" />
 
             <el-form-item label="备注">
               <el-input v-model="form.remark" type="textarea" :rows="2" @input="markDirty" />
             </el-form-item>
           </el-form>
         </el-card>
+      </div>
+      </template>
+      <div v-else class="side-bar" title="展开配置区" @click="layout.hideRight = false">
+        <el-icon><DArrowLeft /></el-icon>
       </div>
     </div>
 
@@ -1422,16 +1596,32 @@ const enableCompare = computed({
 .designer-body {
   flex: 1;
   display: flex;
-  gap: 12px;
   padding: 12px;
   overflow: hidden;
+  // 拖分隔条时整页不选中文字
+  &.is-resizing { cursor: col-resize; user-select: none; }
 }
 .pt { font-weight: 600; font-size: 14px; }
 .hint { color: #909399; font-size: 12px; }
 .hint.block { padding: 14px 4px; text-align: center; }
 .hint.line { margin-top: 6px; }
 
-.left { width: 300px; display: flex; }
+// 左右栏收起后留的窄边
+.side-bar {
+  flex: 0 0 18px; margin: 0 2px; display: flex; align-items: center; justify-content: center;
+  color: #909399; background: #fff; border-radius: 6px; cursor: pointer;
+  &:hover { color: #409eff; background: #ecf5ff; }
+}
+// 栏间分隔条：拖动调宽，双击恢复默认
+.splitter {
+  flex: 0 0 6px; margin: 0 3px; position: relative; cursor: col-resize; border-radius: 3px;
+  &::after { content: ''; position: absolute; left: 2px; top: 0; bottom: 0; width: 2px; border-radius: 1px; background: #dcdfe6; }
+  &:hover::after, .is-resizing &::after { background: #409eff; }
+}
+.panel-toggle { cursor: pointer; color: #909399; font-size: 16px; vertical-align: middle; &:hover { color: #409eff; } }
+.head-ops { display: flex; align-items: center; gap: 8px; }
+
+.left { flex: 0 0 auto; min-width: 0; display: flex; }
 .fields-card { width: 100%; display: flex; flex-direction: column;
   :deep(.el-card__header) { padding: 10px 12px; }
   :deep(.el-card__body) { flex: 1; padding: 12px; overflow-y: auto; }
@@ -1442,6 +1632,15 @@ const enableCompare = computed({
   margin: 10px 0 8px;
   .role-filter { margin-top: 8px; display: flex; }
   :deep(.el-radio-button__inner) { padding: 5px 11px; }
+}
+
+.field-group-title {
+  display: flex; align-items: center; gap: 6px; margin: 10px 2px 3px; font-size: 12px; font-weight: 600; color: #606266;
+  &:first-child { margin-top: 2px; }
+  .cnt { font-weight: 400; color: #a8abb2; }
+  &.date { color: #e6a23c; }
+  &.dim { color: #409eff; }
+  &.measure { color: #67c23a; }
 }
 
 .field-row {
@@ -1476,10 +1675,22 @@ const enableCompare = computed({
 
 .center { flex: 1; min-width: 0; display: flex; }
 .preview-card { width: 100%; display: flex; flex-direction: column;
-  :deep(.el-card__body) { flex: 1; padding: 12px; display: flex; flex-direction: column; }
+  :deep(.el-card__body) { flex: 1; min-height: 0; padding: 12px; display: flex; flex-direction: column; }
 }
 .preview-head { display: flex; justify-content: space-between; align-items: center; }
-.right { width: 300px; overflow-y: auto; :deep(.el-card__body) { padding: 12px; } }
+// 右栏宽度由内联样式给（可拖动）；内容超出时整栏滚动
+.right { flex: 0 0 auto; display: flex; flex-direction: column; overflow-y: auto;
+  :deep(.el-card) { width: 100%; }
+  :deep(.el-card__body) { padding: 12px; }
+}
+// 配置导航：按钮平铺成两行，不用页签（窄栏里页签会溢出成一行箭头）
+.config-nav { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin: 2px 0 14px; }
+.config-nav-btn {
+  padding: 6px 4px; font-size: 12px; line-height: 18px; border: 1px solid #dcdfe6; background: #fff; color: #606266;
+  border-radius: 6px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  &:hover { color: #409eff; border-color: #c6e2ff; background: #ecf5ff; }
+  &.active { color: #fff; background: #409eff; border-color: #409eff; font-weight: 600; }
+}
 
 .slots {
   background: #fafafa; border-radius: 8px; padding: 8px 14px 6px; margin-bottom: 12px;
@@ -1502,6 +1713,7 @@ const enableCompare = computed({
   &.missing { background: #fef0f0; color: #f56c6c; text-decoration: line-through; }
   .rm { cursor: pointer; color: #909399; &:hover { color: #f56c6c; } }
   .mname { margin: 0 4px; }
+  .fmt-label { font-size: 11px; color: #909399; margin-left: 2px; }
 }
 .ds-actions {
   display: flex; gap: 10px; margin-top: 4px;
@@ -1512,12 +1724,14 @@ const enableCompare = computed({
 .ds-result-empty { padding: 20px 0; text-align: center; }
 .col-type { font-weight: 400; font-size: 11px; color: #a8abb2; }
 :deep(.sql-input textarea) { font-family: Consolas, "Courier New", monospace; font-size: 12px; line-height: 1.6; }
+// 图表区占满预览卡片的剩余高度（原来固定 360px，屏幕高时下面空一大块）
 .chart-area {
-  min-height: 360px; flex: 1; border-radius: 8px; transition: box-shadow .15s;
+  min-height: 360px; flex: 1; display: flex; flex-direction: column; border-radius: 8px; transition: box-shadow .15s;
   .is-dragging & { box-shadow: inset 0 0 0 2px #b1d2ff; }
   &.drop-over { box-shadow: inset 0 0 0 2px #409eff; }
 }
-.empty { display: flex; align-items: center; justify-content: center; height: 360px; color: #909399; }
+.data-area { min-height: 360px; flex: 1; }
+.empty { display: flex; align-items: center; justify-content: center; height: 100%; min-height: 360px; color: #909399; }
 .filter-item { background: #f5f7fa; padding: 8px; border-radius: 6px; margin-bottom: 8px; }
 .filter-row { display: flex; align-items: center; gap: 4px; }
 .drill-step { position: relative; padding-right: 22px; margin-bottom: 8px; }

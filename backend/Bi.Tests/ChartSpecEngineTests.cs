@@ -20,6 +20,26 @@ public class ChartSpecAndEngineTests
         return spec;
     }
 
+    [Fact]
+    public void Parse_Should_Accept_Null_Decimals_And_Report_Invalid_Json()
+    {
+        // 设计器里"小数位"留空 = 自动。以前这里反序列化失败，整份定义被悄悄当成空的，预览退化成基础数据
+        var spec = ChartSpecV2Parser.Parse("""{"version":2,"dimensions":[{"field":"科室"}],"measures":[{"field":"费用","agg":"sum","format":{"type":"number","decimals":null,"unit":""}}]}""");
+        Assert.Single(spec.Dimensions);
+        var measure = Assert.Single(spec.Measures);
+        Assert.NotNull(measure.Format);
+        Assert.Null(measure.Format!.Decimals);
+
+        // 真正非法的定义给出原因，调用方直接报错
+        Assert.False(ChartSpecV2Parser.TryParse("""{"version":2,"measures":[{"field":"费用","format":{"decimals":"abc"}}]}""", out var broken, out var error));
+        Assert.Contains("图表定义无法解析", error);
+        Assert.Empty(broken.Measures);
+
+        Assert.True(ChartSpecV2Parser.TryParse("{}", out var empty, out var noError));
+        Assert.Null(noError);
+        Assert.Empty(empty.Measures);
+    }
+
     // ---------- v1 → v2 迁移 ----------
 
     [Fact]
@@ -219,7 +239,8 @@ public class ChartSpecAndEngineTests
 
         var plan = ChartQueryEngine.BuildPlan(spec, "SELECT 1", "mysql", null, Allowed);
 
-        Assert.Contains("ORDER BY 2 DESC LIMIT 10", plan.MainSql);
+        // 度量相同时按维度列定先后，TOP N 截取的行才固定
+        Assert.Contains("ORDER BY 2 DESC, 1 DESC LIMIT 10", plan.MainSql);
         Assert.NotNull(plan.OtherSql);
         Assert.Contains("'其他' AS 科室", plan.OtherSql!);
         Assert.Contains("LIMIT 10, 100000", plan.OtherSql); // 偏移后的行数上限取网关硬上限（ulong.MaxValue 在 Doris 上语法报错）
@@ -254,7 +275,7 @@ public class ChartSpecAndEngineTests
 
         var plan = ChartQueryEngine.BuildPlan(spec, "SELECT 1", "postgres", null, Allowed);
 
-        Assert.Contains("ORDER BY 2 DESC LIMIT 10", plan.MainSql);
+        Assert.Contains("ORDER BY 2 DESC, 1 DESC LIMIT 10", plan.MainSql);
         Assert.Contains("OFFSET 10", plan.OtherSql);
     }
 
@@ -462,6 +483,29 @@ public class ChartSpecAndEngineTests
     }
 
     [Fact]
+    public void Reshape_Should_Keep_Other_Row_Last_When_Merged_Into_Rows()
+    {
+        // 预览/查询接口把 TOP N 的"其他"行并进 rows 再整形：它的合计通常最大，不能被排序带到最前面
+        var spec = NewSpec(s =>
+        {
+            s.Dimensions.Add(new ChartSpecDimension { Field = "科室" });
+            s.Measures.Add(new ChartSpecMeasure { Field = "费用", Alias = "费用" });
+            s.TopN = new ChartSpecTopN { Enabled = true, Count = 2, ShowOther = true };
+        });
+        var rows = new List<Dictionary<string, object?>>
+        {
+            new() { ["科室"] = "其他", ["费用"] = 500m },
+            new() { ["科室"] = "内科", ["费用"] = 100m },
+            new() { ["科室"] = "外科", ["费用"] = 80m }
+        };
+
+        var result = ChartQueryEngine.Reshape(spec, "mysql", rows, null, null, null);
+
+        Assert.Equal(new[] { "内科", "外科", "其他" }, result.Categories);
+        Assert.Equal(new List<object?> { 100m, 80m, 500m }, result.Series[0].Data);
+    }
+
+    [Fact]
     public void Reshape_Should_Split_Series()
     {
         var spec = NewSpec(s =>
@@ -475,7 +519,7 @@ public class ChartSpecAndEngineTests
         {
             new() { ["月份"] = "2026-01", ["科室"] = "内科", ["费用"] = 10m },
             new() { ["月份"] = "2026-01", ["科室"] = "外科", ["费用"] = 20m },
-            new() { ["月份"] = "2026-02", ["科室"] = "内科", ["费用"] = 30m }
+            new() { ["月份"] = "2026-02", ["科室"] = "内科", ["费用"] = 25m } // 两个月合计不同（30 / 25），类别顺序不依赖并列规则
         };
 
         var result = ChartQueryEngine.Reshape(spec, "mysql", rows, null, null, null);
@@ -484,7 +528,7 @@ public class ChartSpecAndEngineTests
         Assert.Equal(2, result.Series.Count);
 
         var neike = result.Series.First(s => s.Name == "内科");
-        Assert.Equal(new List<object?> { 10m, 30m }, neike.Data);
+        Assert.Equal(new List<object?> { 10m, 25m }, neike.Data);
         var waike = result.Series.First(s => s.Name == "外科");
         Assert.Equal(new List<object?> { 20m, null }, waike.Data);
     }
@@ -722,5 +766,96 @@ public class ChartSpecAndEngineTests
         spec.Sort = new ChartSpecSort { Field = "费用", Dir = "asc" };
         plan = ChartQueryEngine.BuildPlan(spec, "SELECT 1", "mysql", null, Allowed);
         Assert.Contains("ORDER BY 2 ASC", plan.MainSql);
+    }
+
+    // ---------- 并列值的次序键（Doris 上同一查询每次返回的并列顺序不同） ----------
+
+    [Fact]
+    public void Build_Should_Add_Dimension_And_Series_As_Tiebreaker()
+    {
+        // 按度量排：维度(、系列)作次序键，方向与主排序一致
+        var plain = NewSpec(s =>
+        {
+            s.Dimensions.Add(new ChartSpecDimension { Field = "科室" });
+            s.Measures.Add(new ChartSpecMeasure { Field = "费用" });
+        });
+        Assert.Contains("ORDER BY 2 DESC, 1 DESC", ChartQueryEngine.BuildPlan(plain, "SELECT 1", "mysql", null, Allowed).MainSql);
+
+        var withSeries = NewSpec(s =>
+        {
+            s.Dimensions.Add(new ChartSpecDimension { Field = "月份" });
+            s.SeriesDimension = new ChartSpecDimension { Field = "科室" };
+            s.Measures.Add(new ChartSpecMeasure { Field = "费用" });
+            s.Sort = new ChartSpecSort { Field = "", Dir = "asc" };
+        });
+        Assert.Contains("ORDER BY 3 ASC, 1 ASC, 2 ASC", ChartQueryEngine.BuildPlan(withSeries, "SELECT 1", "postgres", null, Allowed).MainSql);
+
+        // 按维度排：只补系列列
+        withSeries.Sort = new ChartSpecSort { Field = "dimension", Dir = "desc" };
+        Assert.Contains("ORDER BY 1 DESC, 2 DESC", ChartQueryEngine.BuildPlan(withSeries, "SELECT 1", "postgres", null, Allowed).MainSql);
+
+        // SQL Server 的 TOP N 也带次序键
+        var top = NewSpec(s =>
+        {
+            s.Dimensions.Add(new ChartSpecDimension { Field = "科室" });
+            s.Measures.Add(new ChartSpecMeasure { Field = "费用" });
+            s.TopN = new ChartSpecTopN { Enabled = true, Count = 5, ShowOther = false };
+        });
+        Assert.Contains("SELECT TOP 5 * FROM (", ChartQueryEngine.BuildPlan(top, "SELECT 1", "sqlserver", null, Allowed).MainSql);
+        Assert.Contains("ORDER BY 2 DESC, 1 DESC", ChartQueryEngine.BuildPlan(top, "SELECT 1", "sqlserver", null, Allowed).MainSql);
+    }
+
+    [Fact]
+    public void Reshape_Should_Order_Tied_Categories_The_Same_Way_Regardless_Of_Row_Order()
+    {
+        var spec = NewSpec(s =>
+        {
+            s.Dimensions.Add(new ChartSpecDimension { Field = "病区" });
+            s.SeriesDimension = new ChartSpecDimension { Field = "性别" };
+            s.Measures.Add(new ChartSpecMeasure { Field = "人次", Alias = "人次" });
+        });
+        var rows = new List<Dictionary<string, object?>>
+        {
+            new() { ["病区"] = "康复病区", ["性别"] = "男", ["人次"] = 4m },
+            new() { ["病区"] = "ICU病区", ["性别"] = "女", ["人次"] = 7m },
+            new() { ["病区"] = "骨科病区", ["性别"] = "男", ["人次"] = 2m },
+            new() { ["病区"] = "内科病区", ["性别"] = "女", ["人次"] = 4m },
+            new() { ["病区"] = "康复病区", ["性别"] = "女", ["人次"] = 3m },
+            new() { ["病区"] = "ICU病区", ["性别"] = "男", ["人次"] = 4m },
+            new() { ["病区"] = "骨科病区", ["性别"] = "女", ["人次"] = 4m },
+            new() { ["病区"] = "内科病区", ["性别"] = "男", ["人次"] = 3m }
+        };
+        // ICU 11；康复 7、内科 7、骨科 6 并列附近，数据库每次返回的先后不同
+        var shuffled = new List<Dictionary<string, object?>>(new[] { rows[3], rows[0], rows[7], rows[6], rows[1], rows[4], rows[2], rows[5] });
+
+        var a = ChartQueryEngine.Reshape(spec, "mysql", rows, null, null, null);
+        var b = ChartQueryEngine.Reshape(spec, "mysql", shuffled, null, null, null);
+
+        // 合计相同的类别按类别名倒序（方向同主排序：康 U+5EB7 在 内 U+5185 之后）
+        var expected = new[] { "ICU病区", "康复病区", "内科病区", "骨科病区" };
+        Assert.Equal(expected, a.Categories);
+        Assert.Equal(expected, b.Categories);
+        Assert.Equal(a.Series.Select(s => s.Name), b.Series.Select(s => s.Name));
+        Assert.Equal(a.Series.SelectMany(s => s.Data).ToList(), b.Series.SelectMany(s => s.Data).ToList());
+
+        // 无系列拆分时同理
+        var plain = NewSpec(s =>
+        {
+            s.Dimensions.Add(new ChartSpecDimension { Field = "病区" });
+            s.Measures.Add(new ChartSpecMeasure { Field = "人次", Alias = "人次" });
+        });
+        var flat = new List<Dictionary<string, object?>>
+        {
+            new() { ["病区"] = "康复病区", ["人次"] = 7m },
+            new() { ["病区"] = "ICU病区", ["人次"] = 11m },
+            new() { ["病区"] = "内科病区", ["人次"] = 7m }
+        };
+        var expectedFlat = new[] { "ICU病区", "康复病区", "内科病区" };
+        Assert.Equal(expectedFlat, ChartQueryEngine.Reshape(plain, "mysql", flat, null, null, null).Categories);
+        Assert.Equal(expectedFlat, ChartQueryEngine.Reshape(plain, "mysql", new List<Dictionary<string, object?>>(new[] { flat[2], flat[0], flat[1] }), null, null, null).Categories);
+
+        // 升序时次序键也升序：并列的 内科(7)、康复(7) 按名称升序
+        plain.Sort = new ChartSpecSort { Field = "", Dir = "asc" };
+        Assert.Equal(new[] { "内科病区", "康复病区", "ICU病区" }, ChartQueryEngine.Reshape(plain, "mysql", flat, null, null, null).Categories);
     }
 }

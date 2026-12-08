@@ -128,8 +128,8 @@ public class ChartSpecFormat
     /// <summary>number=数值, percent=百分比</summary>
     public string Type { get; set; } = "number";
 
-    /// <summary>小数位（0-4）</summary>
-    public int Decimals { get; set; }
+    /// <summary>小数位（0-4）；空 = 自动（显示时最多 2 位）</summary>
+    public int? Decimals { get; set; }
 
     /// <summary>单位后缀（如 "万元"）</summary>
     public string? Unit { get; set; }
@@ -206,8 +206,21 @@ public class ChartSpecStyle
 /// </summary>
 public static class ChartSpecV2Parser
 {
-    public static ChartSpecV2 Parse(string? configJson)
+    public static ChartSpecV2 Parse(string? configJson) => ParseCore(configJson, out _);
+
+    /// <summary>
+    /// 解析图表定义；定义非法（不是 JSON、字段类型不对等）时返回 false 并给出原因，调用方据此直接报错。
+    /// 不能悄悄当成空定义去查——预览会退化成"无可用维度/度量"的基础数据，看不出是定义写坏了。
+    /// </summary>
+    public static bool TryParse(string? configJson, out ChartSpecV2 spec, out string? error)
     {
+        spec = ParseCore(configJson, out error);
+        return error == null;
+    }
+
+    private static ChartSpecV2 ParseCore(string? configJson, out string? error)
+    {
+        error = null;
         if (string.IsNullOrWhiteSpace(configJson) || configJson == "{}")
             return new ChartSpecV2();
 
@@ -225,9 +238,9 @@ public static class ChartSpecV2Parser
             }
             return ChartSpecMigrator.MigrateFromV1(doc.RootElement);
         }
-        catch (JsonException)
+        catch (JsonException ex)
         {
-            // 配置非法时返回空定义，避免整页报错
+            error = $"图表定义无法解析：{ex.Message}";
             return new ChartSpecV2();
         }
     }
