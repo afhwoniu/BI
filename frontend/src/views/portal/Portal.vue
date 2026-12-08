@@ -34,14 +34,32 @@
     <div class="portal-main">
       <div class="portal-header">
         <h3>{{ currentTitle }}</h3>
-      </div>
-      <div class="portal-content" v-loading="loading">
-        <div v-if="!currentContent" class="welcome">
-          <el-empty description="请从左侧菜单选择内容" />
+        <div class="header-right">
+          <el-tag v-if="mergedUserMenus" size="small" type="success" effect="plain">已登录（公开 + 角色菜单）</el-tag>
+          <el-button v-if="userStore.token" size="small" @click="router.push('/')">进入工作台</el-button>
+          <el-button v-else size="small" type="primary" plain @click="goLogin">登录查看授权内容</el-button>
         </div>
-        <div v-else>
+      </div>
+
+      <div class="portal-content" :class="{ 'is-panel': currentType === 'panel' }" v-loading="loading">
+        <div v-if="!currentContent" class="welcome">
+          <el-empty :description="menuTree.length ? '请从左侧菜单选择内容' : '当前暂无可访问的门户菜单'" />
+        </div>
+        <template v-else>
+          <!-- 面板内容：复用 PanelViewer（令牌模式，完整还原电脑端网格布局、主题配色、筛选栏与点击联动） -->
+          <PanelViewer
+            v-if="currentType === 'panel' && activeToken"
+            :key="`${activeToken}-${accessPassword}`"
+            :token="activeToken"
+            :access-password="accessPassword"
+            :initial-panel="panelInitialData"
+            device="pc"
+            header="page"
+            embedded
+          />
+
           <!-- 报表内容 -->
-          <div v-if="currentType === 'report'" class="report-view">
+          <div v-else-if="currentType === 'report'" class="report-view">
             <div v-for="page in currentContent.pages" :key="page.id" class="report-page">
               <h4>{{ page.title }}</h4>
               <div class="page-items">
@@ -60,21 +78,8 @@
               </div>
             </div>
           </div>
-          <!-- 面板内容 -->
-          <div v-else-if="currentType === 'panel'" class="panel-view">
-            <div v-for="item in currentContent.items" :key="item.id" class="panel-item">
-              <el-card>
-                <template #header>{{ item.chartName }}</template>
-                <ChartRenderer
-                  :type="item.chartType || 'bar'"
-                  :result="chartData.get(item.chartId) || null"
-                  :spec="chartSpec.get(item.chartId) || null"
-                  :height="260"
-                />
-              </el-card>
-            </div>
-          </div>
-          <!-- 图表内容 -->
+
+          <!-- 单图表内容 -->
           <div v-else-if="currentType === 'chart'" class="chart-view">
             <el-card>
               <template #header>{{ currentContent.name }}</template>
@@ -86,34 +91,50 @@
               />
             </el-card>
           </div>
-        </div>
+        </template>
       </div>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
-import { ElMessage } from 'element-plus'
-import { getPortalMenus, viewByToken, queryByToken, type MenuItem } from '@/api/menu'
+import { ref, computed, onMounted } from 'vue'
+import { useRouter } from 'vue-router'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { getPortalMenus, getPortalUserMenus, viewByToken, queryByToken, type MenuItem } from '@/api/menu'
 import type { ChartQueryResult } from '@/api/chart'
 import ChartRenderer from '@/components/chart/ChartRenderer.vue'
+import PanelViewer from '@/components/panel/PanelViewer.vue'
+import { useUserStore } from '@/stores/user'
+
+const router = useRouter()
+const userStore = useUserStore()
 
 const menuTree = ref<MenuItem[]>([])
+const mergedUserMenus = ref(false)
 const activeMenu = ref('')
+const activeToken = ref('')
 const currentTitle = ref('欢迎')
 const currentType = ref('')
 const currentContent = ref<any>(null)
+const currentPublishTitle = ref('')
 const loading = ref(false)
 /** 当前发布内容的访问密码（查看与取数都要带） */
 const accessPassword = ref('')
 
-/** 图表查询结果缓存（chartId → result/spec/type） */
+const panelInitialData = computed(() => {
+  if (currentType.value !== 'panel' || !currentContent.value) return null
+  return {
+    ...currentContent.value,
+    name: currentPublishTitle.value || currentContent.value.name
+  }
+})
+
+/** 报表 / 单图表查询结果缓存（面板改由 PanelViewer 自行管理并发查询与筛选） */
 const chartData = ref<Map<number, ChartQueryResult>>(new Map())
 const chartSpec = ref<Map<number, any>>(new Map())
 const chartTypeById = ref<Map<number, string>>(new Map())
 
-/** 用发布 token 拉取某图表数据（匿名通道） */
 async function fetchChartData(token: string, chartId: number, chartType?: string) {
   if (chartData.value.has(chartId)) return
   try {
@@ -131,11 +152,7 @@ async function fetchChartData(token: string, chartId: number, chartType?: string
 function prefetchCharts(token: string, data: any) {
   chartData.value = new Map()
   chartSpec.value = new Map()
-  if (data.objectType === 'panel' && data.content?.items) {
-    for (const item of data.content.items) {
-      if (item.chartId) fetchChartData(token, item.chartId, item.chartType)
-    }
-  } else if (data.objectType === 'chart' && data.content?.id) {
+  if (data.objectType === 'chart' && data.content?.id) {
     fetchChartData(token, data.content.id, data.content.chartType)
   } else if (data.objectType === 'report' && data.content?.pages) {
     for (const page of data.content.pages) {
@@ -146,20 +163,43 @@ function prefetchCharts(token: string, data: any) {
   }
 }
 
-// 扁平化菜单用于查找
 const menuMap = ref<Map<number, MenuItem>>(new Map())
 
 onMounted(async () => {
+  await loadMenus()
+})
+
+async function loadMenus() {
+  mergedUserMenus.value = false
+  if (userStore.token) {
+    try {
+      const res = await getPortalUserMenus()
+      if (res.code === 0) {
+        menuTree.value = res.data || []
+        mergedUserMenus.value = true
+        menuMap.value = new Map()
+        buildMenuMap(menuTree.value)
+        return
+      }
+    } catch {
+      // 登录令牌过期或无 portal.view 权限时自动降级到公开菜单，不影响公开浏览
+    }
+  }
   const res = await getPortalMenus()
   menuTree.value = res.data || []
+  menuMap.value = new Map()
   buildMenuMap(menuTree.value)
-})
+}
 
 function buildMenuMap(menus: MenuItem[]) {
   for (const m of menus) {
     menuMap.value.set(m.id, m)
     if (m.children) buildMenuMap(m.children)
   }
+}
+
+function goLogin() {
+  router.push({ name: 'Login', query: { redirect: '/portal' } })
 }
 
 async function handleMenuSelect(index: string) {
@@ -174,10 +214,10 @@ async function handleMenuSelect(index: string) {
     return
   }
 
-  if (menu.menuType === 'publish' && (menu as any).publishToken) {
+  if (menu.menuType === 'publish' && menu.publishToken) {
     loading.value = true
     try {
-      await openPublish((menu as any).publishToken)
+      await openPublish(menu.publishToken)
     } finally {
       loading.value = false
     }
@@ -190,9 +230,13 @@ async function openPublish(token: string) {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const res = await viewByToken(token, accessPassword.value || undefined)
+      activeToken.value = token
       currentType.value = res.data.objectType
+      currentPublishTitle.value = res.data.title || ''
       currentContent.value = res.data.content
-      prefetchCharts(token, res.data)
+      if (res.data.objectType !== 'panel') {
+        prefetchCharts(token, res.data)
+      }
       return
     } catch (e: any) {
       if (!e.response?.data?.needPassword || attempt > 0) {
@@ -208,7 +252,7 @@ async function openPublish(token: string) {
         })
         accessPassword.value = value
       } catch {
-        return // 取消输入
+        return
       }
     }
   }
@@ -224,18 +268,20 @@ function getItemStyle(item: any): Record<string, string> {
 
 <style scoped>
 .portal-layout { display: flex; height: 100vh; }
-.portal-sidebar { width: 240px; background: #1f2d3d; }
+.portal-sidebar { width: 240px; background: #1f2d3d; flex-shrink: 0; overflow-y: auto; }
 .portal-logo { height: 60px; display: flex; align-items: center; justify-content: center; color: #fff; border-bottom: 1px solid #304156; }
 .portal-logo h2 { margin: 0; font-size: 18px; }
-.portal-main { flex: 1; display: flex; flex-direction: column; background: #f5f7fa; }
-.portal-header { height: 50px; background: #fff; border-bottom: 1px solid #e6e6e6; display: flex; align-items: center; padding: 0 20px; }
+.portal-main { flex: 1; min-width: 0; display: flex; flex-direction: column; background: #f5f7fa; }
+.portal-header {
+  height: 50px; background: #fff; border-bottom: 1px solid #e6e6e6;
+  display: flex; align-items: center; justify-content: space-between; padding: 0 20px; flex-shrink: 0;
+}
 .portal-header h3 { margin: 0; font-size: 16px; }
-.portal-content { flex: 1; padding: 20px; overflow: auto; }
+.header-right { display: flex; align-items: center; gap: 10px; }
+.portal-content { flex: 1; min-height: 0; padding: 20px; overflow: auto; }
+.portal-content.is-panel { padding: 0; }
 .welcome { height: 100%; display: flex; align-items: center; justify-content: center; }
 .report-page { margin-bottom: 20px; }
 .page-items { position: relative; min-height: 400px; background: #fff; border: 1px solid #e0e0e0; }
 .report-item { background: #fafafa; border: 1px solid #ddd; }
-.panel-view { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 16px; }
-.chart-placeholder { height: 200px; display: flex; align-items: center; justify-content: center; color: #999; background: #f5f5f5; }
 </style>
-

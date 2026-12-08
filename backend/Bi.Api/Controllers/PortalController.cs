@@ -35,7 +35,7 @@ public class PortalController : ControllerBase
     }
 
     /// <summary>
-    /// 获取公开菜单树
+    /// 获取公开菜单树（仅公开已启用的发布项与外部链接，自动保留其父级目录并裁剪空目录）
     /// </summary>
     [HttpGet("menus")]
     public async Task<IActionResult> GetPublicMenus()
@@ -46,47 +46,106 @@ public class PortalController : ControllerBase
             .OrderBy(m => m.SortOrder)
             .ToListAsync();
 
-        // 过滤掉关联了已禁用发布的菜单
-        var validMenus = allMenus.Where(m =>
-            m.PublishId == null ||
-            (m.Publish != null && m.Publish.IsEnabled && m.Publish.AccessScope == "public")
-        ).ToList();
+        var keepIds = new HashSet<long>();
+        foreach (var m in allMenus)
+        {
+            if (IsPublicAccessibleLeaf(m))
+                keepIds.Add(m.Id);
+        }
 
+        IncludeAncestors(allMenus, keepIds);
+        var validMenus = allMenus.Where(m => keepIds.Contains(m.Id)).ToList();
         var tree = BuildTree(validMenus, 0);
         return Ok(new { code = 0, message = "success", data = tree });
     }
 
     /// <summary>
-    /// 获取当前用户可访问的菜单树（基于角色权限）
+    /// 获取当前登录用户可访问的门户菜单树：公开项 ∪ 当前用户角色授权项（保留父级目录）。
+    /// 避免登录用户反而丢失公开菜单，也避免只勾选子菜单时父级目录缺失导致菜单不显示。
     /// </summary>
     [HasPermission(PermissionCodes.PortalView)]
     [HttpGet("user-menus")]
     [Authorize]
     public async Task<IActionResult> GetUserMenus()
     {
-        var userId = long.Parse(User.FindFirst(ClaimTypes.NameIdentifier)?.Value ?? "0");
+        var userId = CurrentUser.Id(HttpContext) ?? 0;
 
-        // 获取用户角色
-        var roleIds = await _db.UserRoles.Where(ur => ur.UserId == userId).Select(ur => ur.RoleId).ToListAsync();
+        var roleIds = (await _db.UserRoles
+            .Where(ur => ur.UserId == userId)
+            .Select(ur => ur.RoleId)
+            .ToListAsync()).ToHashSet();
 
-        // 获取角色对应的菜单ID
-        var menuIds = await _db.RoleMenus.Where(rm => roleIds.Contains(rm.RoleId)).Select(rm => rm.MenuId).Distinct().ToListAsync();
+        var roleMenuIds = roleIds.Count == 0
+            ? new HashSet<long>()
+            : (await _db.RoleMenus
+                .Where(rm => roleIds.Contains(rm.RoleId))
+                .Select(rm => rm.MenuId)
+                .Distinct()
+                .ToListAsync()).ToHashSet();
 
-        // 获取菜单
         var allMenus = await _db.Menus
             .Include(m => m.Publish)
-            .Where(m => m.IsVisible && menuIds.Contains(m.Id))
+            .Where(m => m.IsVisible)
             .OrderBy(m => m.SortOrder)
             .ToListAsync();
 
-        // 过滤掉关联了已禁用发布的菜单
-        var validMenus = allMenus.Where(m =>
-            m.PublishId == null ||
-            (m.Publish != null && m.Publish.IsEnabled)
-        ).ToList();
+        var keepIds = new HashSet<long>();
+        foreach (var m in allMenus)
+        {
+            if (IsPublicAccessibleLeaf(m))
+            {
+                keepIds.Add(m.Id);
+                continue;
+            }
+            if (!roleMenuIds.Contains(m.Id)) continue;
+            if (CanUserAccessMenuPublish(m, userId, roleIds))
+                keepIds.Add(m.Id);
+        }
 
+        IncludeAncestors(allMenus, keepIds);
+        var validMenus = allMenus.Where(m => keepIds.Contains(m.Id)).ToList();
         var tree = BuildTree(validMenus, 0);
         return Ok(new { code = 0, message = "success", data = tree });
+    }
+
+    private static bool IsPublicAccessibleLeaf(Bi.Domain.Entities.SysMenu m)
+    {
+        if (m.PublishId != null)
+            return m.Publish != null && m.Publish.IsEnabled && m.Publish.AccessScope == "public";
+        return string.Equals(m.MenuType, "link", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(m.LinkUrl);
+    }
+
+    private static bool CanUserAccessMenuPublish(Bi.Domain.Entities.SysMenu m, long userId, HashSet<long> roleIds)
+    {
+        if (m.PublishId == null)
+            return !string.Equals(m.MenuType, "folder", StringComparison.OrdinalIgnoreCase);
+        if (m.Publish == null || !m.Publish.IsEnabled)
+            return false;
+        var scope = m.Publish.AccessScope ?? "private";
+        if (scope == "public") return true;
+        if (scope == "private") return m.Publish.PublishedBy == userId;
+        if (scope == "role")
+        {
+            var allowed = ParseAllowedRoles(m.Publish.AllowedRoles);
+            return allowed.Any(roleIds.Contains);
+        }
+        return false;
+    }
+
+    private static void IncludeAncestors(List<Bi.Domain.Entities.SysMenu> allMenus, HashSet<long> keepIds)
+    {
+        var byId = allMenus.ToDictionary(m => m.Id);
+        foreach (var id in keepIds.ToList())
+        {
+            var cur = byId.GetValueOrDefault(id);
+            var guard = 0;
+            while (cur != null && cur.ParentId > 0 && guard++ < 32)
+            {
+                if (!byId.TryGetValue(cur.ParentId, out var parent)) break;
+                keepIds.Add(parent.Id);
+                cur = parent;
+            }
+        }
     }
 
     /// <summary>
@@ -195,14 +254,14 @@ public class PortalController : ControllerBase
 
         return new
         {
-            report.Id, report.Name, report.ReportType, report.CoverImage,
+            report.Id, report.Name, report.ReportType, report.CoverImage, report.ConfigJson,
             Pages = report.Pages.OrderBy(p => p.SortOrder).Select(p => new
             {
-                p.Id, p.Title, p.SortOrder,
+                p.Id, p.Title, p.SortOrder, p.ConfigJson,
                 Items = p.Items.OrderBy(i => i.SortOrder).Select(i => new
                 {
                     i.Id, i.ItemType, i.ChartId, i.PanelId, i.TextContent,
-                    i.ImageUrl, i.LayoutJson, i.StyleJson
+                    i.ImageUrl, i.LayoutJson, i.StyleJson, i.ConfigJson
                 })
             })
         };

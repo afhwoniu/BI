@@ -45,8 +45,8 @@ instance.interceptors.response.use(
     }
     if (error.response?.status === 401) {
       const url: string = error.config?.url || ''
-      // 门户发布访问的业务 401（需登录/密码错误/无权限）：由页面自行展示，不触发登出跳转
-      if (url.startsWith('/portal/view') || url.startsWith('/portal/query')) {
+      // 门户发布访问与菜单试探的 401（需登录/密码错误/令牌过期）：由门户自行降级或提示，不触发全局跳登录
+      if (url.startsWith('/portal/view') || url.startsWith('/portal/query') || url.startsWith('/portal/user-menus')) {
         return Promise.reject(error)
       }
       const userStore = useUserStore()

@@ -10,6 +10,8 @@ export interface MenuItem {
   icon?: string
   linkUrl?: string
   publishId?: number
+  publishToken?: string
+  objectType?: string
   sortOrder: number
   isVisible: boolean
   remark?: string
@@ -25,6 +27,8 @@ export interface PublishItem {
   objectId: number
   accessScope: string
   accessToken?: string
+  allowedRoles?: string | null
+  hasPassword?: boolean
   isEnabled: boolean
   viewCount: number
   lastViewedAt?: string
@@ -53,6 +57,7 @@ export interface PublishCreate {
   objectId: number
   accessScope?: string
   accessPassword?: string
+  clearPassword?: boolean
   expireAt?: string
   allowedRoles?: string
   remark?: string
@@ -114,9 +119,14 @@ export function regenerateToken(id: number) {
   return request.post<{ token: string }>(`/publishes/${id}/regenerate-token`)
 }
 
-// 获取公开菜单（门户）
+// 获取公开菜单（门户匿名访问）
 export function getPortalMenus() {
   return request.get<MenuItem[]>('/portal/menus')
+}
+
+// 获取当前登录用户可访问的门户菜单（公开项 ∪ 角色授权项，保留父级目录）
+export function getPortalUserMenus() {
+  return request.get<MenuItem[]>('/portal/user-menus', { skipErrorToast: true })
 }
 
 // 通过Token访问发布内容。访问密码放在请求头里：写进 URL 会留在浏览器历史和服务端访问日志中

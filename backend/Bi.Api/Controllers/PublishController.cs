@@ -40,7 +40,9 @@ public class PublishController : ControllerBase
             .Select(p => new
             {
                 p.Id, p.Title, p.ObjectType, p.ObjectId, p.AccessScope,
-                p.AccessToken, p.IsEnabled, p.ViewCount, p.LastViewedAt,
+                p.AccessToken, p.AllowedRoles,
+                HasPassword = !string.IsNullOrEmpty(p.AccessPassword),
+                p.IsEnabled, p.ViewCount, p.LastViewedAt,
                 p.ExpireAt, p.CreatedAt, p.Remark
             })
             .ToListAsync();
@@ -70,18 +72,19 @@ public class PublishController : ControllerBase
     {
         var userId = long.Parse(User.FindFirst(ClaimTypes.NameIdentifier)?.Value ?? "0");
 
+        var scope = string.IsNullOrWhiteSpace(dto.AccessScope) ? "private" : dto.AccessScope.Trim();
         var publish = new BiPublish
         {
             Title = dto.Title,
             ObjectType = dto.ObjectType,
             ObjectId = dto.ObjectId,
-            AccessScope = dto.AccessScope ?? "private",
+            AccessScope = scope,
             AccessToken = GenerateToken(),
-            AccessPassword = dto.AccessPassword,
+            AccessPassword = string.IsNullOrWhiteSpace(dto.AccessPassword) ? null : dto.AccessPassword.Trim(),
             ExpireAt = dto.ExpireAt,
             IsEnabled = true,
             PublishedBy = userId,
-            AllowedRoles = dto.AllowedRoles,
+            AllowedRoles = scope == "role" && !string.IsNullOrWhiteSpace(dto.AllowedRoles) ? dto.AllowedRoles.Trim() : null,
             Remark = dto.Remark,
             CreatedAt = DateTime.UtcNow
         };
@@ -103,11 +106,15 @@ public class PublishController : ControllerBase
         if (publish == null)
             return NotFound(new { code = 404, message = "发布记录不存在" });
 
+        var scope = string.IsNullOrWhiteSpace(dto.AccessScope) ? publish.AccessScope : dto.AccessScope.Trim();
         publish.Title = dto.Title;
-        publish.AccessScope = dto.AccessScope ?? publish.AccessScope;
-        publish.AccessPassword = dto.AccessPassword;
+        publish.AccessScope = scope;
+        if (dto.ClearPassword)
+            publish.AccessPassword = null;
+        else if (!string.IsNullOrWhiteSpace(dto.AccessPassword))
+            publish.AccessPassword = dto.AccessPassword.Trim();
         publish.ExpireAt = dto.ExpireAt;
-        publish.AllowedRoles = dto.AllowedRoles;
+        publish.AllowedRoles = scope == "role" && !string.IsNullOrWhiteSpace(dto.AllowedRoles) ? dto.AllowedRoles.Trim() : null;
         publish.Remark = dto.Remark;
         publish.UpdatedAt = DateTime.UtcNow;
 
@@ -177,6 +184,7 @@ public class PublishCreateDto
     public long ObjectId { get; set; }
     public string? AccessScope { get; set; }
     public string? AccessPassword { get; set; }
+    public bool ClearPassword { get; set; }
     public DateTime? ExpireAt { get; set; }
     public string? AllowedRoles { get; set; }
     public string? Remark { get; set; }

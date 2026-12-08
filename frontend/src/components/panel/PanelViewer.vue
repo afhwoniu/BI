@@ -31,6 +31,8 @@ const props = withDefaults(defineProps<{
   token?: string
   /** 发布访问密码（token 模式下需要密码时传入） */
   accessPassword?: string
+  /** 外部已通过 viewByToken 取到的面板数据，传入后不再重复请求 viewByToken（门户页复用） */
+  initialPanel?: { id: number; name: string; panelType?: string; configJson?: string; items?: PanelItem[] } | null
   /** 展示端：决定网格列数、布局与默认主题 */
   device?: PanelDevice
   /** 卡片风格：默认大屏用 screen，其余用 card */
@@ -49,6 +51,7 @@ const props = withDefaults(defineProps<{
   panelId: 0,
   token: '',
   accessPassword: '',
+  initialPanel: null,
   device: 'pc',
   variant: undefined,
   header: 'page',
@@ -339,7 +342,9 @@ async function loadPanel() {
   const seq = ++loadSeq
   loading.value = true
   try {
-    if (props.token) {
+    if (props.token && props.initialPanel) {
+      applyLoadedPanel(props.initialPanel)
+    } else if (props.token) {
       const res = await viewByToken(props.token, props.accessPassword || undefined)
       if (seq !== loadSeq) return
       if (res.code === 0 && res.data?.objectType === 'panel' && res.data.content) {
@@ -474,7 +479,7 @@ watch(() => route.query, async () => {
   loadPanel()
 })
 
-watch([() => props.panelId, () => props.token, () => props.accessPassword], () => {
+watch([() => props.panelId, () => props.token, () => props.accessPassword, () => props.initialPanel], () => {
   results.value = new Map()
   skipHints.value = new Map()
   pendingHints.value = new Map()
