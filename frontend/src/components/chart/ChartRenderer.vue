@@ -14,10 +14,16 @@ const props = withDefaults(defineProps<{
   /** 图表定义 v2 对象（读取样式与数值格式） */
   spec?: any | null
   dark?: boolean
+  /** 面板配色预设（图表自己手动指定的 style.colors 优先） */
+  palette?: string[] | null
+  /** ECharts 绘制清晰度倍率（大屏放大到 4K 屏时传入防止发虚） */
+  pixelRatio?: number
   height?: number | string
 }>(), {
   spec: null,
   dark: false,
+  palette: null,
+  pixelRatio: 0,
   height: 300
 })
 
@@ -30,6 +36,13 @@ let chart: echarts.ECharts | null = null
 let resizeObserver: ResizeObserver | null = null
 
 const DEFAULT_COLORS = ['#5470c6', '#91cc75', '#fac858', '#ee6666', '#73c0de', '#3ba272', '#fc8452', '#9a60b4']
+
+function resolveColors(): string[] {
+  const manual = props.spec?.style?.colors
+  if (Array.isArray(manual) && manual.length > 0) return manual
+  if (Array.isArray(props.palette) && props.palette.length > 0) return props.palette
+  return DEFAULT_COLORS
+}
 
 const textColor = () => (props.dark ? '#ccc' : '#606266')
 const axisColor = () => (props.dark ? '#666' : '#dcdfe6')
@@ -138,7 +151,7 @@ function buildOption(): echarts.EChartsOption | null {
   if (!r) return null
   const type = String(props.type)
   const style = props.spec?.style ?? {}
-  const colors = Array.isArray(style.colors) && style.colors.length > 0 ? style.colors : DEFAULT_COLORS
+  const colors = resolveColors()
 
   // KPI：数值卡片（HTML 分支，模板处直接用 kpiHtml()，这里仅用于触发空数据时的空 option 判定）
   if (type === 'kpi') {
@@ -257,6 +270,7 @@ function buildOption(): echarts.EChartsOption | null {
   // 动效：默认开启（数据变化时 1 秒入场）；样式里可以关闭或改时长，关闭后直接到位（大屏、截图、性能敏感时用）
   const animationMs = Number(style.animationDuration) > 0 ? Number(style.animationDuration) : 1000
   const option: any = {
+    backgroundColor: 'transparent',
     color: colors,
     animation: style.animation !== false,
     animationDuration: animationMs,
@@ -347,7 +361,7 @@ function kpiHtml(): string {
   if (!r) return ''
   const series = r.series || []
   const kpi = r.kpi || null
-  const colors = (props.spec?.style?.colors as string[] | undefined)?.length ? props.spec.style.colors : DEFAULT_COLORS
+  const colors = resolveColors()
   const width = containerRef.value?.clientWidth || 300
   if (kpi) {
     const fmt = (delta: number | null | undefined) => {
@@ -369,21 +383,34 @@ function kpiHtml(): string {
     </div>`
   }
   if (series.length === 0) return '<div style="text-align:center;color:#999;padding:40px">暂无数据</div>'
-  // 多个指标各一张渐变小卡。按"一行放得下就并排、放不下就换行"估每张卡的宽度，再按卡宽定内边距和数值字号
+  // 多个指标各一张渐变小卡。按容器宽高自动收敛内边距与字号，短卡片（如大屏 2 行 KPI）不出多余滚动条
   const n = series.length
-  const rowWidth = width - 24
+  const height = containerRef.value?.clientHeight || 160
+  const compact = height < 115
+  const outerPad = compact ? 4 : 12
+  const rowWidth = width - outerPad * 2
   const cardWidth = n * 120 + (n - 1) * 16 <= rowWidth
     ? (rowWidth - (n - 1) * 16) / n
     : Math.max(120, Math.min(rowWidth, 180))
-  const pad = cardWidth < 170 ? 12 : 22
-  return `<div style="height:100%;display:flex;flex-wrap:wrap;gap:16px;justify-content:center;align-items:center;padding:12px;box-sizing:border-box;overflow:auto">
+  const padX = cardWidth < 170 ? 12 : 22
+  const padY = compact ? 6 : 14
+  const maxFont = compact ? Math.max(16, Math.min(26, Math.floor(height * 0.32))) : 28
+  return `<div style="height:100%;display:flex;flex-wrap:wrap;gap:${compact ? 10 : 16}px;justify-content:center;align-items:center;align-content:center;padding:${outerPad}px;box-sizing:border-box;overflow:auto">
     ${series.map((s, i) => {
       const text = formatValue(s.data[0], s.name)
-      const font = fitFontSize(text, Math.max(cardWidth - pad * 2, 50), 28, 16)
+      const font = fitFontSize(text, Math.max(cardWidth - padX * 2, 50), maxFont, 16)
+      const c1 = colors[i % colors.length]
+      const c2 = colors[(i + 2) % colors.length]
+      const tileBg = props.dark
+        ? `linear-gradient(135deg,color-mix(in srgb,${c1} 28%,#0b1e3b),color-mix(in srgb,${c2} 22%,#081428))`
+        : `linear-gradient(135deg,${c1},${c2})`
+      const tileBorder = props.dark ? `border:1px solid color-mix(in srgb,${c1} 55%,transparent);` : ''
+      const valColor = props.dark ? c1 : '#fff'
+      const labelColor = props.dark ? '#cbd5e1' : 'rgba(255,255,255,0.92)'
       return `
-      <div style="text-align:center;min-width:min(120px,100%);padding:14px ${pad}px;background:linear-gradient(135deg,${colors[i % colors.length]},${colors[(i + 2) % colors.length]});border-radius:8px;color:#fff">
-        <div style="font-size:${font}px;font-weight:bold;white-space:nowrap">${text}</div>
-        <div style="font-size:13px;margin-top:4px;opacity:.9">${s.name}</div>
+      <div style="text-align:center;min-width:min(120px,100%);padding:${padY}px ${padX}px;background:${tileBg};${tileBorder}border-radius:8px;color:#fff">
+        <div style="font-size:${font}px;font-weight:bold;line-height:1.15;white-space:nowrap;color:${valColor}">${text}</div>
+        <div style="font-size:${compact ? 12 : 13}px;margin-top:${compact ? 2 : 4}px;color:${labelColor}">${s.name}</div>
       </div>`
     }).join('')}
   </div>`
@@ -395,6 +422,8 @@ function kpiHtml(): string {
 // 不重建图表——否则每次改样式都会重新播放入场动画
 let lastResult: ChartQueryResult | null = null
 let lastType = ''
+let lastDark = false
+let lastDpr = 0
 let lastCategories: string[] = []
 /** KPI 是 HTML 画的，没有 ECharts 的 ResizeObserver；字号按容器宽度算，容器变了要重画 */
 let kpiResizeObserver: ResizeObserver | null = null
@@ -436,12 +465,24 @@ function render() {
   const option = buildOption()
   if (!option) return
 
+  const effectiveDpr = props.pixelRatio > 0 ? Math.min(3, Math.max(1, Number(props.pixelRatio.toFixed(2)))) : undefined
+  // 深浅色或绘制清晰度倍率变化时重建实例（ECharts 的 dark 主题与 devicePixelRatio 仅在 init 时生效）
+  if (chart && (lastDark !== !!props.dark || lastDpr !== (effectiveDpr || 0))) {
+    chart.dispose()
+    chart = null
+    resizeObserver?.disconnect()
+    resizeObserver = null
+    lastResult = null
+  }
+
   const styleOnly = !!chart && lastResult === props.result && lastType === type
   lastResult = props.result
   lastType = type
+  lastDark = !!props.dark
+  lastDpr = effectiveDpr || 0
 
   if (!chart) {
-    chart = echarts.init(el, props.dark ? 'dark' : undefined)
+    chart = echarts.init(el, props.dark ? 'dark' : undefined, effectiveDpr ? { devicePixelRatio: effectiveDpr } : undefined)
     chart.on('click', (params: any) => {
       const category = lastCategories[params.dataIndex] ?? props.result?.categories?.[params.dataIndex] ?? params.name ?? ''
       emit('chart-click', {
@@ -467,8 +508,8 @@ onMounted(async () => {
   render()
 })
 
-// result/type/dark 引用变化，或 spec 内部字段被改（设计器里直接改 spec.style），都要重绘
-watch([() => props.result, () => props.type, () => props.dark], scheduleRender)
+// result/type/dark/palette/pixelRatio 引用变化，或 spec 内部字段被改，都要重绘
+watch([() => props.result, () => props.type, () => props.dark, () => props.palette, () => props.pixelRatio], scheduleRender)
 watch(() => props.spec, scheduleRender, { deep: true })
 
 let renderScheduled = false

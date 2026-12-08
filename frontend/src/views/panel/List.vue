@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { getPanelList, deletePanel, parsePanelConfig, type Panel } from '@/api/panel'
 import { getDatasetList } from '@/api/dataset'
+import { getPublishList, type PublishItem } from '@/api/menu'
 import { aiDatasetPanel } from '@/api/ai'
 import { formatDateTime } from '@/utils/format'
 import { useUserStore } from '@/stores/user'
@@ -94,6 +95,49 @@ function openMobileQr(row: Panel) {
   mobileQr.value = { visible: true, panel: row }
 }
 
+// 大屏轮播链接生成（支持登录态按面板 ID，或免登录按已发布面板令牌）
+const carouselVisible = ref(false)
+const carouselMode = ref<'id' | 'token'>('id')
+const carouselPanelIds = ref<number[]>([])
+const carouselTokens = ref<string[]>([])
+const carouselInterval = ref(30)
+const panelPublishes = ref<PublishItem[]>([])
+
+async function openCarouselDialog() {
+  carouselVisible.value = true
+  carouselMode.value = 'id'
+  carouselPanelIds.value = list.value.filter(p => enabledDevicesOf(p).screen.enabled).slice(0, 3).map(p => p.id)
+  carouselTokens.value = []
+  try {
+    const res = await getPublishList('panel')
+    if (res.code === 0) panelPublishes.value = (res.data || []).filter(p => p.isEnabled && p.accessToken)
+  } catch { /* 无发布查看权限时仅用面板 ID 轮播 */ }
+}
+
+const carouselUrl = computed(() => {
+  const sec = Math.max(5, Number(carouselInterval.value) || 30)
+  if (carouselMode.value === 'token') {
+    if (carouselTokens.value.length === 0) return ''
+    return `${window.location.origin}/screen/carousel?tokens=${carouselTokens.value.join(',')}&interval=${sec}`
+  }
+  if (carouselPanelIds.value.length === 0) return ''
+  return `${window.location.origin}/screen/carousel?ids=${carouselPanelIds.value.join(',')}&interval=${sec}`
+})
+
+async function copyCarouselUrl() {
+  if (!carouselUrl.value) return
+  try {
+    await navigator.clipboard.writeText(carouselUrl.value)
+    ElMessage.success('轮播链接已复制')
+  } catch {
+    ElMessage.info('请手动复制输入框里的链接')
+  }
+}
+
+function openCarouselUrl() {
+  if (carouselUrl.value) window.open(carouselUrl.value, '_blank')
+}
+
 async function handleDelete(row: Panel) {
   await ElMessageBox.confirm('确定删除该面板吗？', '提示')
   try {
@@ -116,8 +160,11 @@ async function handleDelete(row: Panel) {
       <template #header>
         <div class="card-header">
           <span>分析面板</span>
-          <el-button v-if="canDesign" @click="aiPanelVisible = true">AI 生成面板</el-button>
-          <el-button v-if="canDesign" type="primary" @click="goDesign()">新建面板</el-button>
+          <div class="header-actions">
+            <el-button @click="openCarouselDialog">大屏轮播</el-button>
+            <el-button v-if="canDesign" @click="aiPanelVisible = true">AI 生成面板</el-button>
+            <el-button v-if="canDesign" type="primary" @click="goDesign()">新建面板</el-button>
+          </div>
         </div>
       </template>
       <!-- AI 生成面板（阶段9） -->
@@ -176,11 +223,53 @@ async function handleDelete(row: Panel) {
       :panel-id="mobileQr.panel.id"
       :panel-name="mobileQr.panel.name"
     />
+
+    <!-- 大屏轮播链接生成弹窗 -->
+    <el-dialog v-model="carouselVisible" title="生成大屏轮播链接" width="520px">
+      <el-form label-position="top" size="small">
+        <el-form-item label="播放方式">
+          <el-radio-group v-model="carouselMode">
+            <el-radio value="id">登录态（按面板列表）</el-radio>
+            <el-radio value="token" :disabled="panelPublishes.length === 0">免登录令牌（适合 7×24 电视挂屏）</el-radio>
+          </el-radio-group>
+        </el-form-item>
+        <el-form-item v-if="carouselMode === 'id'" label="选择要轮播的面板（可多选，按选择顺序播放）">
+          <el-select v-model="carouselPanelIds" multiple filterable placeholder="选择 2 个以上面板" style="width: 100%">
+            <el-option v-for="p in list" :key="p.id" :label="p.name" :value="p.id" />
+          </el-select>
+        </el-form-item>
+        <el-form-item v-else label="选择已发布的面板（仅已启用发布）">
+          <el-select v-model="carouselTokens" multiple filterable placeholder="选择已发布的面板" style="width: 100%">
+            <el-option
+              v-for="pub in panelPublishes"
+              :key="pub.id"
+              :label="`${pub.title}（${pub.accessScope === 'public' ? '公开免登' : pub.accessScope}）`"
+              :value="pub.accessToken!"
+            />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="切换间隔（秒）">
+          <el-input-number v-model="carouselInterval" :min="5" :max="600" :step="5" />
+        </el-form-item>
+        <el-form-item v-if="carouselUrl" label="生成的轮播地址">
+          <el-input :model-value="carouselUrl" readonly>
+            <template #append>
+              <el-button @click="copyCarouselUrl">复制</el-button>
+            </template>
+          </el-input>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="carouselVisible = false">关闭</el-button>
+        <el-button type="primary" :disabled="!carouselUrl" @click="openCarouselUrl">打开轮播</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <style scoped>
 .card-header { display: flex; justify-content: space-between; align-items: center; }
+.header-actions { display: flex; gap: 8px; }
 .device-tags { display: flex; flex-wrap: wrap; gap: 4px; }
 </style>
 

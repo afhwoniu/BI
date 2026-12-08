@@ -175,19 +175,26 @@ const routes: RouteRecordRaw[] = [
     component: () => import('@/views/portal/PortalView.vue'),
     meta: { title: '内容查看', requiresAuth: false }
   },
-  // 大屏展示路由
-  {
-    path: '/screen/:id',
-    name: 'Screen',
-    component: () => import('@/views/screen/ScreenView.vue'),
-    meta: { title: '大屏展示', requiresAuth: false }
-  },
-  // 大屏轮播路由 /screen/carousel?ids=1,2,3&interval=30
+  // 大屏轮播路由 /screen/carousel?ids=1,2,3&interval=30 或 ?tokens=tok1,tok2&interval=30
   {
     path: '/screen/carousel',
     name: 'ScreenCarousel',
     component: () => import('@/views/screen/ScreenCarousel.vue'),
     meta: { title: '大屏轮播', requiresAuth: false }
+  },
+  // 免登录大屏（发布令牌通道：公开分享可 7x24 挂电视，不受 24h 登录过期影响）
+  {
+    path: '/screen/t/:token',
+    name: 'ScreenToken',
+    component: () => import('@/views/screen/ScreenView.vue'),
+    meta: { title: '大屏展示', requiresAuth: false }
+  },
+  // 大屏展示路由（登录态）
+  {
+    path: '/screen/:id',
+    name: 'Screen',
+    component: () => import('@/views/screen/ScreenView.vue'),
+    meta: { title: '大屏展示', requiresAuth: false }
   },
   // 移动端路由：手机浏览器里打开（公众号菜单 / 企业微信工作台），要登录，和电脑端同一套数据权限
   {

@@ -20,6 +20,7 @@ import {
   screenContentHeight, isScreenOverflow, PANEL_GRID,
   type PanelLayoutItem, type PanelDevice, type DeviceLayoutBox
 } from '@/components/panel/panelLayout'
+import { PALETTE_PRESETS, SCREEN_BACKGROUNDS, resolveDeviceAppearance } from '@/components/panel/panelTheme'
 import ParamFilterBar from '@/components/params/ParamFilterBar.vue'
 import { buildChartParams, applyParamDefaults, describeActiveParams, hasValue } from '@/utils/chartParams'
 import { chartTypeLabel } from '@/utils/chartTypes'
@@ -234,6 +235,7 @@ const itemHints = ref<Map<string, string[]>>(new Map())
 
 const grid = computed(() => getPanelGrid(activeDevice.value))
 const pageClass = computed(() => ({ pc: 'is-pc', screen: 'is-screen', mobile: 'is-mobile' }[activeDevice.value]))
+const activeAppearance = computed(() => resolveDeviceAppearance(devices.value, activeDevice.value))
 const canvasEditable = reactive({ isDraggable: true, isResizable: true })
 
 const selectedKey = ref('')
@@ -364,13 +366,16 @@ const screenStageStyle = computed(() => {
 })
 
 const screenPageStyle = computed(() => {
-  if (activeDevice.value !== 'screen') return undefined
-  return {
-    width: `${devices.value.screen.designWidth}px`,
-    minHeight: `${devices.value.screen.designHeight}px`,
-    transform: `scale(${screenScale.value})`,
-    transformOrigin: 'top left'
+  if (activeDevice.value === 'screen') {
+    return {
+      width: `${devices.value.screen.designWidth}px`,
+      minHeight: `${devices.value.screen.designHeight}px`,
+      background: activeAppearance.value.background,
+      transform: `scale(${screenScale.value})`,
+      transformOrigin: 'top left'
+    }
   }
+  return { background: activeAppearance.value.background }
 })
 
 /** 大屏页头的时钟（与实际大屏页面一致） */
@@ -973,10 +978,19 @@ onBeforeRouteLeave(async () => {
         <div ref="canvasScrollRef" class="canvas-scroll" @mousedown.self="selectedKey = ''">
           <div class="canvas-stage" :class="{ 'is-screen-stage': activeDevice === 'screen' }" :style="screenStageStyle">
             <!-- 模拟实际页面：PC 流体宽度；大屏按固定设计稿缩放；手机 390 框 -->
-            <div class="panel-page" :class="pageClass" :style="screenPageStyle" @mousedown.self="selectedKey = ''">
-              <div v-if="activeDevice === 'screen'" class="page-header screen-header">
-                <h2 class="screen-title">{{ form.name || '大屏标题' }}</h2>
-                <div class="screen-time">{{ nowText }}</div>
+            <div class="panel-page" :class="[pageClass, { 'is-dark-page': activeAppearance.dark }]" :style="screenPageStyle" @mousedown.self="selectedKey = ''">
+              <div
+                v-if="activeDevice === 'screen'"
+                class="page-header screen-header"
+                :class="`title-${activeAppearance.titleStyle}`"
+                :style="{ '--accent': activeAppearance.accent }"
+              >
+                <div v-if="activeAppearance.titleStyle === 'tech'" class="tech-wing left"></div>
+                <div class="screen-title-inner">
+                  <h2 class="screen-title">{{ form.name || '大屏标题' }}</h2>
+                  <div class="screen-time">{{ nowText }}</div>
+                </div>
+                <div v-if="activeAppearance.titleStyle === 'tech'" class="tech-wing right"></div>
               </div>
               <div v-else class="page-header">
                 <h2>{{ form.name || '未命名面板' }}</h2>
@@ -1027,6 +1041,10 @@ onBeforeRouteLeave(async () => {
                       <PanelCard
                         editable
                         :variant="activeDevice === 'screen' ? 'screen' : 'card'"
+                        :dark="activeAppearance.dark"
+                        :palette="activeAppearance.colors"
+                        :accent="activeAppearance.accent"
+                        :card-style="activeAppearance.cardStyle"
                         :title="item.chartName"
                         :chart-type="item.chartType"
                         :result="results.get(item.i) || null"
@@ -1117,12 +1135,67 @@ onBeforeRouteLeave(async () => {
                 </div>
                 <div class="hint">网格 {{ grid.colNum }} 列 × 行高 {{ grid.rowHeight }}px</div>
 
-                <el-form-item v-if="activeDevice === 'screen'" label="大屏设计尺寸" size="small" style="margin-top: 10px; margin-bottom: 6px">
-                  <el-select v-model="screenSizeKey" style="width: 100%">
-                    <el-option v-for="p in screenPresets" :key="p.value" :label="p.label" :value="p.value" />
-                  </el-select>
-                  <div class="hint">50–100 寸屏均为 16:9，默认 1920×1080 播放时等比高清缩放即可覆盖</div>
+                <el-form-item label="深浅色" size="small" style="margin-top: 10px; margin-bottom: 8px">
+                  <el-radio-group v-model="devices[activeDevice].theme" size="small">
+                    <el-radio-button value="light">浅色</el-radio-button>
+                    <el-radio-button value="dark">深色</el-radio-button>
+                  </el-radio-group>
                 </el-form-item>
+
+                <el-form-item label="配色预设" size="small" style="margin-bottom: 8px">
+                  <el-select v-model="devices[activeDevice].palette" style="width: 100%">
+                    <el-option v-for="p in PALETTE_PRESETS" :key="p.id" :label="p.label" :value="p.id">
+                      <div class="palette-opt">
+                        <span>{{ p.label }}</span>
+                        <span class="swatches">
+                          <i v-for="c in p.colors.slice(0, 5)" :key="c" :style="{ background: c }"></i>
+                        </span>
+                      </div>
+                    </el-option>
+                  </el-select>
+                </el-form-item>
+
+                <template v-if="activeDevice === 'screen'">
+                  <el-form-item label="大屏设计尺寸" size="small" style="margin-bottom: 8px">
+                    <el-select v-model="screenSizeKey" style="width: 100%">
+                      <el-option v-for="p in screenPresets" :key="p.value" :label="p.label" :value="p.value" />
+                    </el-select>
+                    <div class="hint">50–100 寸屏均为 16:9，默认 1920×1080 等比高清缩放即可覆盖</div>
+                  </el-form-item>
+
+                  <el-form-item label="窗口缩放方式" size="small" style="margin-bottom: 8px">
+                    <el-radio-group v-model="devices.screen.scaleMode" size="small">
+                      <el-radio-button value="contain">等比缩放（推荐）</el-radio-button>
+                      <el-radio-button value="stretch">拉伸铺满</el-radio-button>
+                    </el-radio-group>
+                  </el-form-item>
+
+                  <el-form-item label="标题栏样式" size="small" style="margin-bottom: 8px">
+                    <el-radio-group v-model="devices.screen.titleStyle" size="small">
+                      <el-radio-button value="simple">简约</el-radio-button>
+                      <el-radio-button value="tech">科技装饰</el-radio-button>
+                      <el-radio-button value="center">居中大标题</el-radio-button>
+                    </el-radio-group>
+                  </el-form-item>
+
+                  <el-form-item label="卡片边框样式" size="small" style="margin-bottom: 8px">
+                    <el-radio-group v-model="devices.screen.cardStyle" size="small">
+                      <el-radio-button value="tech">科技框</el-radio-button>
+                      <el-radio-button value="plain">简洁</el-radio-button>
+                      <el-radio-button value="glow">微光</el-radio-button>
+                    </el-radio-group>
+                  </el-form-item>
+
+                  <el-form-item label="背景" size="small" style="margin-bottom: 8px">
+                    <el-select v-model="devices.screen.background" filterable allow-create default-first-option style="width: 100%">
+                      <el-option v-for="bg in SCREEN_BACKGROUNDS" :key="bg.value" :label="bg.label" :value="bg.value" />
+                    </el-select>
+                  </el-form-item>
+
+                  <el-form-item label="自动刷新间隔（秒，0 = 关闭）" size="small" style="margin-bottom: 6px">
+                    <el-input-number v-model="devices.screen.refreshSeconds" :min="0" :max="3600" :step="30" style="width: 100%" />
+                  </el-form-item>
+                </template>
 
                 <el-button
                   v-if="activeDevice !== 'pc' && customized[activeDevice]"
@@ -1415,11 +1488,32 @@ onBeforeRouteLeave(async () => {
   .design-hint { margin-top: 8px; font-size: 12px; color: #e6a23c; }
   .active-params { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px; }
 }
+.panel-page.is-dark-page .page-header:not(.screen-header) {
+  background: #1e293b; color: #f1f5f9; border-bottom: 1px solid #334155;
+}
 .is-mobile .page-header { padding: 12px 12px 10px; border-radius: 18px 18px 0 0; }
 .screen-header {
-  text-align: center; padding: 8px 0 12px; background: transparent; margin-bottom: 0;
-  .screen-title { margin: 0; color: #00d4ff; font-size: 24px; letter-spacing: 4px; }
-  .screen-time { font-size: 13px; color: rgba(0, 212, 255, 0.5); margin-top: 4px; }
+  display: flex; align-items: center; justify-content: center; gap: 20px;
+  text-align: center; padding: 8px 16px 12px; background: transparent; margin-bottom: 0;
+  .screen-title { margin: 0; color: var(--accent, #00d4ff); font-size: 28px; font-weight: 700; letter-spacing: 4px; }
+  .screen-time { font-size: 13px; color: rgba(203, 213, 225, 0.65); margin-top: 4px; }
+  &.title-tech .tech-wing {
+    flex: 1; height: 2px; max-width: 360px;
+    background: linear-gradient(90deg, transparent, var(--accent, #00d4ff));
+    &.right { background: linear-gradient(90deg, var(--accent, #00d4ff), transparent); }
+  }
+  &.title-center {
+    border-bottom: 1px solid color-mix(in srgb, var(--accent, #00d4ff) 35%, transparent);
+    .screen-title { font-size: 32px; letter-spacing: 6px; }
+  }
+}
+.panel-page:not(.is-dark-page) .screen-header {
+  .screen-title { color: #1e293b; }
+  .screen-time { color: #64748b; }
+}
+.palette-opt {
+  display: flex; align-items: center; justify-content: space-between; width: 100%;
+  .swatches { display: inline-flex; gap: 3px; i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; } }
 }
 .screen-fold-line {
   position: absolute; left: 0; right: 0; border-top: 2px dashed rgba(230, 162, 60, 0.85); pointer-events: none; z-index: 20;

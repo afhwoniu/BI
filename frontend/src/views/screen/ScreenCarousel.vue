@@ -1,216 +1,162 @@
 <template>
   <div class="carousel-container" ref="containerRef">
-    <!-- 当前面板 -->
-    <div class="carousel-panel" :class="{ 'fade-in': fadeIn }">
-      <ScreenPanel v-if="currentPanel" :panel="currentPanel" :key="currentPanel.id" />
+    <div v-if="slides.length === 0" class="carousel-empty">
+      <p>未指定轮播面板（参数 ids 或 tokens 为空）</p>
+      <el-button type="primary" @click="router.push({ name: 'Panel' })">返回分析面板</el-button>
     </div>
 
-    <!-- 控制栏 -->
-    <div class="carousel-controls" v-if="panels.length > 1">
-      <div class="carousel-dots">
-        <span
-          v-for="(p, idx) in panels"
-          :key="p.id"
-          class="dot"
-          :class="{ active: idx === currentIndex }"
-          @click="goToPanel(idx)"
-        ></span>
+    <template v-else>
+      <div class="carousel-slide" :class="{ 'is-fading': fading }">
+        <ScreenView
+          v-if="currentSlide"
+          :key="`${currentIndex}-${currentSlide.mode}-${currentSlide.value}`"
+          :panel-id="currentSlide.mode === 'id' ? Number(currentSlide.value) : 0"
+          :token="currentSlide.mode === 'token' ? currentSlide.value : ''"
+          embedded
+        />
       </div>
-      <div class="carousel-info">
-        {{ currentIndex + 1 }} / {{ panels.length }}
-        <span class="pause-btn" @click="togglePause">{{ isPaused ? '▶' : '⏸' }}</span>
-      </div>
-    </div>
 
-    <!-- 进度条 -->
-    <div class="progress-bar" v-if="!isPaused && panels.length > 1">
-      <div class="progress" :style="{ width: progress + '%' }"></div>
-    </div>
+      <!-- 底部悬浮控制栏 -->
+      <div v-if="slides.length > 1" class="carousel-controls">
+        <button type="button" class="ctrl-btn" title="上一个" @click="step(-1)">‹</button>
+        <div class="carousel-dots">
+          <span
+            v-for="(s, idx) in slides"
+            :key="`${idx}-${s.mode}-${s.value}`"
+            class="dot"
+            :class="{ active: idx === currentIndex }"
+            @click="goTo(idx)"
+          ></span>
+        </div>
+        <button type="button" class="ctrl-btn" title="下一个" @click="step(1)">›</button>
+        <span class="carousel-info">{{ currentIndex + 1 }} / {{ slides.length }}</span>
+        <button type="button" class="ctrl-btn" :title="isPaused ? '继续' : '暂停'" @click="isPaused = !isPaused">
+          {{ isPaused ? '▶' : '⏸' }}
+        </button>
+        <button type="button" class="ctrl-btn" title="全屏" @click="toggleFullscreen">⛶</button>
+      </div>
+
+      <!-- 底部进度条 -->
+      <div v-if="!isPaused && slides.length > 1" class="progress-bar">
+        <div class="progress" :style="{ width: `${progress}%` }"></div>
+      </div>
+    </template>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted, computed } from 'vue'
-import { useRoute } from 'vue-router'
-import api from '@/api'
-import ScreenPanel from './ScreenPanel.vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import ScreenView from './ScreenView.vue'
 
+/**
+ * 大屏轮播页：统一复用新版 ScreenView（支持等比缩放、三端布局和深浅色）。
+ * 支持两种来源：
+ *  - ?ids=1,2,3&interval=30       登录态按面板 ID 轮播
+ *  - ?tokens=tok1,tok2&interval=30 免登录发布令牌轮播（适合 7×24 挂电视）
+ */
 const route = useRoute()
+const router = useRouter()
 const containerRef = ref<HTMLElement>()
-const panels = ref<any[]>([])
-const currentIndex = ref(0)
-const isPaused = ref(false)
-const fadeIn = ref(true)
-const progress = ref(0)
 
-// 轮播间隔（秒）
-const interval = computed(() => {
-  return parseInt(route.query.interval as string) || 30
+interface SlideRef { mode: 'id' | 'token'; value: string }
+
+const slides = computed<SlideRef[]>(() => {
+  const rawTokens = String(route.query.tokens || '').trim()
+  if (rawTokens) {
+    return rawTokens.split(',').map(s => s.trim()).filter(Boolean).map(value => ({ mode: 'token', value }))
+  }
+  const rawIds = String(route.query.ids || '').trim()
+  if (rawIds) {
+    return rawIds.split(',').map(s => s.trim()).filter(s => /^\d+$/.test(s)).map(value => ({ mode: 'id', value }))
+  }
+  return []
 })
 
-// 当前面板
-const currentPanel = computed(() => panels.value[currentIndex.value])
+const intervalSec = computed(() => Math.max(5, Number(route.query.interval) || 30))
 
-let carouselTimer: number
-let progressTimer: number
+const currentIndex = ref(0)
+const isPaused = ref(false)
+const fading = ref(false)
+const progress = ref(0)
+const currentSlide = computed(() => slides.value[currentIndex.value] || null)
 
-// 加载面板列表
-const loadPanels = async () => {
-  const ids = route.query.ids as string
-  if (!ids) return
+let tickTimer: number | null = null
 
-  const idList = ids.split(',').map(id => parseInt(id))
-  for (const id of idList) {
-    try {
-      const res = await api.get(`/panel/${id}`)
-      if (res.code === 0) {
-        panels.value.push(res.data.data)
-      }
-    } catch (e) {
-      console.error('加载面板失败', id, e)
-    }
-  }
-}
-
-// 切换到下一个面板
-const nextPanel = () => {
-  fadeIn.value = false
-  setTimeout(() => {
-    currentIndex.value = (currentIndex.value + 1) % panels.value.length
-    fadeIn.value = true
+function goTo(idx: number) {
+  if (slides.value.length <= 1 || idx === currentIndex.value) return
+  fading.value = true
+  window.setTimeout(() => {
+    currentIndex.value = (idx + slides.value.length) % slides.value.length
     progress.value = 0
-  }, 300)
+    fading.value = false
+  }, 220)
 }
 
-// 跳转到指定面板
-const goToPanel = (idx: number) => {
-  fadeIn.value = false
-  setTimeout(() => {
-    currentIndex.value = idx
-    fadeIn.value = true
-    progress.value = 0
-  }, 300)
+function step(delta: number) {
+  goTo((currentIndex.value + delta + slides.value.length) % slides.value.length)
 }
 
-// 暂停/继续
-const togglePause = () => {
-  isPaused.value = !isPaused.value
+function toggleFullscreen() {
+  if (!document.fullscreenElement) containerRef.value?.requestFullscreen?.()
+  else document.exitFullscreen?.()
 }
 
-// 启动轮播
-const startCarousel = () => {
-  carouselTimer = window.setInterval(() => {
-    if (!isPaused.value && panels.value.length > 1) {
-      nextPanel()
-    }
-  }, interval.value * 1000)
-
-  // 进度条更新
-  progressTimer = window.setInterval(() => {
-    if (!isPaused.value && panels.value.length > 1) {
-      progress.value += 100 / (interval.value * 10)
-      if (progress.value >= 100) progress.value = 0
-    }
-  }, 100)
-}
-
-// 全屏
-const enterFullscreen = () => {
-  containerRef.value?.requestFullscreen?.()
-}
-
-onMounted(async () => {
-  await loadPanels()
-  startCarousel()
-  // 自动全屏
-  if (route.query.fullscreen !== 'false') {
-    setTimeout(enterFullscreen, 500)
-  }
+onMounted(() => {
+  tickTimer = window.setInterval(() => {
+    if (isPaused.value || slides.value.length <= 1 || document.hidden) return
+    progress.value += 100 / (intervalSec.value * 5) // 每 200ms 步进一次
+    if (progress.value >= 100) step(1)
+  }, 200)
 })
 
 onUnmounted(() => {
-  clearInterval(carouselTimer)
-  clearInterval(progressTimer)
+  if (tickTimer !== null) clearInterval(tickTimer)
 })
 </script>
 
 <style scoped>
 .carousel-container {
-  position: fixed;
-  top: 0;
-  left: 0;
-  width: 100vw;
-  height: 100vh;
-  background: #0a1628;
+  position: fixed; inset: 0;
+  background: #020617;
   overflow: hidden;
 }
-
-.carousel-panel {
-  width: 100%;
-  height: 100%;
-  opacity: 0;
-  transition: opacity 0.3s ease;
+.carousel-empty {
+  height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 16px; color: #94a3b8;
 }
-
-.carousel-panel.fade-in {
-  opacity: 1;
+.carousel-slide {
+  width: 100%; height: 100%;
+  transition: opacity 0.22s ease;
 }
+.carousel-slide.is-fading { opacity: 0; }
 
 .carousel-controls {
-  position: fixed;
-  bottom: 20px;
-  left: 50%;
-  transform: translateX(-50%);
-  display: flex;
-  align-items: center;
-  gap: 20px;
-  background: rgba(0, 0, 0, 0.5);
-  padding: 10px 20px;
-  border-radius: 20px;
+  position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); z-index: 40;
+  display: flex; align-items: center; gap: 12px;
+  padding: 6px 16px; border-radius: 20px;
+  background: rgba(2, 6, 23, 0.72); border: 1px solid rgba(148, 163, 184, 0.25);
+  opacity: 0.35; transition: opacity 0.2s;
 }
-
-.carousel-dots {
-  display: flex;
-  gap: 8px;
-}
-
+.carousel-controls:hover { opacity: 1; }
+.carousel-dots { display: flex; gap: 8px; align-items: center; }
 .dot {
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-  background: rgba(255, 255, 255, 0.3);
-  cursor: pointer;
-  transition: all 0.3s;
+  width: 9px; height: 9px; border-radius: 50%;
+  background: rgba(255, 255, 255, 0.3); cursor: pointer; transition: all 0.2s;
 }
-
-.dot.active {
-  background: #00d4ff;
-  transform: scale(1.2);
+.dot.active { background: #00d4ff; transform: scale(1.25); }
+.carousel-info { color: #cbd5e1; font-size: 12px; }
+.ctrl-btn {
+  border: 0; background: transparent; color: #cbd5e1; cursor: pointer;
+  font-size: 14px; padding: 2px 4px;
 }
-
-.carousel-info {
-  color: #aaa;
-  font-size: 14px;
-}
-
-.pause-btn {
-  margin-left: 10px;
-  cursor: pointer;
-}
+.ctrl-btn:hover { color: #fff; }
 
 .progress-bar {
-  position: fixed;
-  bottom: 0;
-  left: 0;
-  width: 100%;
-  height: 3px;
+  position: fixed; left: 0; right: 0; bottom: 0; height: 3px; z-index: 40;
   background: rgba(255, 255, 255, 0.1);
 }
-
 .progress {
-  height: 100%;
-  background: linear-gradient(90deg, #00d4ff, #00ff88);
-  transition: width 0.1s linear;
+  height: 100%; background: linear-gradient(90deg, #00d4ff, #34d399); transition: width 0.2s linear;
 }
 </style>
-

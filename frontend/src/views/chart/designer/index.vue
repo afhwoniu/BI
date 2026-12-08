@@ -1051,6 +1051,8 @@ const activeTab = ref('style')
 
 /** 预览区显示图表还是查询结果的数据表 */
 const previewMode = ref<'chart' | 'data'>('chart')
+/** 深色预览：方便调试大屏深色模式下的图表与表格效果（不修改图表定义） */
+const darkPreview = ref(false)
 
 // ---------- 三栏布局：宽度可拖、左右栏可收起（记在浏览器本地，下次进来保持）----------
 const { layout, resizing, startResize, resetLayout } = useSplitLayout({
@@ -1178,7 +1180,14 @@ const enableCompare = computed({
                 <el-radio-button value="chart">图表</el-radio-button>
                 <el-radio-button value="data">数据表</el-radio-button>
               </el-radio-group>
-              <div>
+              <div class="preview-tools">
+                <el-switch
+                  v-if="previewMode === 'chart'"
+                  v-model="darkPreview"
+                  size="small"
+                  active-text="深色预览"
+                  style="margin-right: 10px"
+                />
                 <el-button size="small" :loading="previewing" @click="doPreview()">刷新</el-button>
                 <el-button size="small" @click="showSqlDialog">查看定义</el-button>
               </div>
@@ -1264,7 +1273,7 @@ const enableCompare = computed({
             <div v-else class="empty">暂无数据</div>
           </div>
 
-          <div v-else class="chart-area" :class="{ 'drop-over': hoverSlot === 'chart' }"
+          <div v-else class="chart-area" :class="{ 'drop-over': hoverSlot === 'chart', 'is-dark': darkPreview }"
                @dragover.prevent="hoverSlot = 'chart'" @dragleave="onDragLeave('chart', $event)" @drop.prevent="onDrop('auto')">
             <div v-if="!result" class="empty">配置维度与度量后自动预览</div>
             <ChartRenderer
@@ -1272,6 +1281,7 @@ const enableCompare = computed({
               :type="form.chartType"
               :result="result"
               :spec="spec"
+              :dark="darkPreview"
               height="100%"
             />
           </div>
@@ -1660,6 +1670,7 @@ const enableCompare = computed({
   :deep(.el-card__body) { flex: 1; min-height: 0; padding: 12px; display: flex; flex-direction: column; }
 }
 .preview-head { display: flex; justify-content: space-between; align-items: center; }
+.preview-tools { display: flex; align-items: center; }
 // 右栏宽度由内联样式给（可拖动）；内容超出时整栏滚动
 .right { flex: 0 0 auto; display: flex; flex-direction: column; overflow-y: auto;
   :deep(.el-card) { width: 100%; }
@@ -1708,9 +1719,10 @@ const enableCompare = computed({
 :deep(.sql-input textarea) { font-family: Consolas, "Courier New", monospace; font-size: 12px; line-height: 1.6; }
 // 图表区占满预览卡片的剩余高度（原来固定 360px，屏幕高时下面空一大块）
 .chart-area {
-  min-height: 360px; flex: 1; display: flex; flex-direction: column; border-radius: 8px; transition: box-shadow .15s;
+  min-height: 360px; flex: 1; display: flex; flex-direction: column; border-radius: 8px; transition: box-shadow .15s, background .15s;
   .is-dragging & { box-shadow: inset 0 0 0 2px #b1d2ff; }
   &.drop-over { box-shadow: inset 0 0 0 2px #409eff; }
+  &.is-dark { background: #0a1628; padding: 8px; }
 }
 .data-area { min-height: 360px; flex: 1; }
 .empty { display: flex; align-items: center; justify-content: center; height: 100%; min-height: 360px; color: #909399; }
