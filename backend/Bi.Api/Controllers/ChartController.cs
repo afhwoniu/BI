@@ -28,6 +28,8 @@ public class ChartController : ControllerBase
     private readonly Bi.Application.Permissions.IDataPermissionService _dataPermission;
     private readonly ChartParamResolver _chartParamResolver;
     private readonly ILogger<ChartController> _logger;
+    private readonly ChartRunPreparer _runPreparer;
+    private readonly ChartTableExportService _tableExport;
 
     public ChartController(BiDbContext db, IChartCacheService cacheService, IBusinessSqlGateway sqlGateway,
         Bi.Application.Permissions.IDataPermissionService dataPermission, ChartParamResolver chartParamResolver,
@@ -39,6 +41,9 @@ public class ChartController : ControllerBase
         _dataPermission = dataPermission;
         _chartParamResolver = chartParamResolver;
         _logger = logger;
+        // 查询准备与导出建表抽成了应用层服务，报表导出也在用
+        _runPreparer = new ChartRunPreparer(dataPermission, chartParamResolver);
+        _tableExport = new ChartTableExportService(sqlGateway);
     }
 
     /// <summary>
@@ -536,46 +541,10 @@ public class ChartController : ControllerBase
             if (run == null)
                 return ExportError(400, pending != null ? $"请先选择：{string.Join("、", pending)}" : error!);
 
-            var datasource = run.Datasource;
-            var plan = run.Plan;
-            var main = await _sqlGateway.ExecuteAsync(new BusinessQueryRequest
-            {
-                Sql = plan.MainSql,
-                Parameters = plan.Parameters,
-                MaxRows = TableExporter.MaxExportRows,
-                DatasourceType = datasource.Type,
-                ConnString = datasource.ConnString,
-                DatasourceId = datasource.Id,
-                ChartId = id,
-                Purpose = "ChartExport",
-                UserId = userId
-            });
-            var rows = main.Rows;
-            if (plan.OtherSql != null && plan.NeedOtherWhenFull && rows.Count == plan.TopNRows)
-            {
-                var other = await _sqlGateway.ExecuteAsync(new BusinessQueryRequest
-                {
-                    Sql = plan.OtherSql,
-                    Parameters = plan.OtherParameters,
-                    MaxRows = 2,
-                    DatasourceType = datasource.Type,
-                    ConnString = datasource.ConnString,
-                    DatasourceId = datasource.Id,
-                    ChartId = id,
-                    Purpose = "ChartExportOther",
-                    UserId = userId
-                });
-                var otherRow = other.Rows.FirstOrDefault();
-                if (otherRow != null) rows.Add(otherRow);
-            }
-
-            var table = await ChartTableRunner.BuildAsync(run.Spec, plan, rows, TableExec(datasource, id, userId, "ChartExportTableQuery"));
+            // 查询与建模抽成了共用服务：报表导出走同一段代码
+            var table = await _tableExport.BuildTableAsync(id, run, userId ?? 0);
             if (table == null)
                 return ExportError(400, "该图表没有可导出的表格数据");
-            if (main.Truncated || rows.Count >= TableExporter.MaxExportRows)
-                table.Notice = string.IsNullOrEmpty(table.Notice)
-                    ? $"数据超过 {TableExporter.MaxExportRows:N0} 行上限，只导出了前面的部分；请先加筛选再导出"
-                    : $"{table.Notice}；数据超过 {TableExporter.MaxExportRows:N0} 行上限，只导出了前面的部分；请先加筛选再导出";
 
             return ExportFile(table, chart.Name, dto?.Format, run.Spec.Table?.Rules);
         }
@@ -708,7 +677,7 @@ public class ChartController : ControllerBase
             if (paramOutcome.HasPending)
                 return Ok(ApiResponse<ChartDetailResult>.Success(new ChartDetailResult { PendingParams = paramOutcome.Pending }));
 
-            var allowedFields = BuildAllowedFields(target.Fields);
+            var allowedFields = ChartRunPreparer.BuildAllowedFields(target.Fields);
             foreach (var name in calcBase.Names) allowedFields.Add(name);
             var whereParts = new List<string>();
             var paramIndex = 0;
@@ -781,74 +750,16 @@ public class ChartController : ControllerBase
 
     // ---------- 私有 ----------
 
-    /// <summary>构建数据集字段白名单（字段名 + 别名）</summary>
-    private static HashSet<string> BuildAllowedFields(IEnumerable<DatasetField> fields)
-    {
-        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var f in fields)
-        {
-            if (!string.IsNullOrWhiteSpace(f.FieldName)) set.Add(f.FieldName);
-            if (!string.IsNullOrWhiteSpace(f.FieldAlias)) set.Add(f.FieldAlias);
-        }
-        return set;
-    }
-
-    /// <summary>一次查询的准备结果（查询、预览、导出共用）</summary>
-    private sealed class ChartRun
-    {
-        public ChartSpecV2 Spec = new();
-        public Dataset Ds = null!;
-        public Datasource Datasource = null!;
-        public List<ChartFilterSpec> External = new();
-        public ChartQueryPlan Plan = new();
-    }
-
     /// <summary>
-    /// 解析定义、加行级数据权限约束、解析参数，生成查询计划。查询、预览、导出走同一套，导出不会多查到一点数据。
+    /// 解析定义、加行级数据权限约束、解析参数，生成查询计划（实现在 <see cref="ChartRunPreparer"/>）。
     /// </summary>
-    /// <param name="chartType">图表类型；表格时行维度放开到 3 个</param>
-    /// <returns>Run 为 null 时：Pending 非空 = 必填参数没有取到值（没有查询）；否则 Error 是给用户的原因</returns>
     private async Task<(ChartRun? Run, string? Error, List<string>? Pending)> PrepareRunAsync(
         Dataset ds, string? chartType, string? specJson, List<FilterCondition>? filters, List<ChartParamDto>? p, string deniedVerb)
-    {
-        var datasource = ds.Datasource;
-        if (datasource == null) return (null, "图表或关联数据无效", null);
-
-        // 定义写坏了直接报错，不退化成"基础数据预览"
-        if (!ChartSpecV2Parser.TryParse(string.IsNullOrWhiteSpace(specJson) ? "{}" : specJson, out var spec, out var parseError))
-            return (null, parseError, null);
-
-        var allowedFields = BuildAllowedFields(ds.Fields);
-        // ★ 计算字段（阶段7）：基础 SQL 外包一层 SELECT 使表达式成为输出列，白名单同步扩展
-        var calcBase = DatasetCalcFields.Prepare(ds, datasource.Type);
-        var baseSql = calcBase.Sql;
-        foreach (var name in calcBase.Names) allowedFields.Add(name);
-        var external = filters?
-            .Select(f => new ChartFilterSpec { Field = f.Field, Operator = f.Operator, Value = f.Value })
-            .ToList() ?? new List<ChartFilterSpec>();
-
-        var userId = CurrentUser.Id(HttpContext);
-
-        // ★ 数据权限：当前账号受数据范围限制时，约束作为强制筛选追加；落不到数据集的输出列上就拒绝（不会跳过这一条）
-        var userFilters = await _dataPermission.GetUserFiltersAsync(userId, HttpContext.RequestAborted);
-        var rowDecision = ChartRowPermission.Apply(userFilters, ds, external);
-        if (rowDecision.Denied) return (null, rowDecision.Reason, null);
-
-        // ★ 参数（阶段5 参数统一）：服务端解析成字段筛选。机构/科室传组织节点ID并核对数据范围（越出即拒绝）；
-        //   必填参数缺失时返回"待选择"，不查询全量
-        var paramOutcome = await _chartParamResolver.ResolveAsync(
-            p?.Select(x => x.ToInput()).ToList(), ds, userFilters, userId, HttpContext.RequestAborted);
-        if (paramOutcome.Error != null) return (null, paramOutcome.Error, null);
-        external.AddRange(paramOutcome.Filters);
-        if (paramOutcome.HasPending) return (null, null, paramOutcome.Pending);
-
-        var plan = ChartQueryEngine.BuildPlan(spec, baseSql, datasource.Type, external, allowedFields,
-            userId: userId, datasourceId: datasource.Id, chartType: chartType);
-        if (!ChartRowPermission.IsEnforced(plan, rowDecision))
-            return (null, $"行级数据权限未能生效，已拒绝{deniedVerb}。请联系管理员检查数据集的机构/科室字段设置。", null);
-
-        return (new ChartRun { Spec = spec, Ds = ds, Datasource = datasource, External = external, Plan = plan }, null, null);
-    }
+        => await _runPreparer.PrepareAsync(
+            ds, chartType, specJson,
+            filters?.Select(f => new ChartFilterSpec { Field = f.Field, Operator = f.Operator, Value = f.Value }).ToList(),
+            p?.Select(x => x.ToInput()).ToList(),
+            CurrentUser.Id(HttpContext) ?? 0, HttpContext.RequestAborted, deniedVerb);
 
     /// <summary>表格补充查询的执行器：小计、行合计、列合计的回库重算，走同一个网关，筛选条件（含行级约束）与主查询相同</summary>
     private Func<string, List<BusinessSqlParam>, Task<List<Dictionary<string, object?>>>> TableExec(

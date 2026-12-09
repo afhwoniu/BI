@@ -1,184 +1,239 @@
 <template>
   <div class="report-view" v-loading="loading">
-    <div class="report-header">
-      <h1>{{ report?.name }}</h1>
-      <!-- 报表级参数筛选（阶段5 参数统一）：所有图表按各自绑定/数据集映射取数 -->
-      <div class="param-bar" v-if="filterRoles.length > 0">
-        <ParamFilterBar v-model="filterValues" :roles="filterRoles" @apply="applyFilters">
+    <!-- 工具栏（打印时不印）：标题、打印与导出、报表筛选器、页码 -->
+    <div class="rv-toolbar no-print">
+      <div class="rv-bar">
+        <el-button link :icon="ArrowLeft" @click="router.push('/report')">报表列表</el-button>
+        <h1 class="rv-name" :title="report?.name">{{ report?.name }}</h1>
+        <el-button v-if="report && canDesign" link :icon="EditPen" @click="router.push(`/report/design/${report.id}`)">设计</el-button>
+        <div class="rv-actions">
+          <el-dropdown v-if="tableCount > 0" trigger="click" @command="exportAll">
+            <el-button :loading="exporting" :icon="Download">导出表格<el-icon class="el-icon--right"><ArrowDown /></el-icon></el-button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item command="xlsx">Excel（每张表一个 Sheet）</el-dropdown-item>
+                <el-dropdown-item command="csv">CSV{{ tableCount > 1 ? '（多张表打成压缩包）' : '' }}</el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
+          <el-button type="primary" :icon="Printer" @click="print">打印 / 另存 PDF</el-button>
+        </div>
+      </div>
+
+      <!-- 报表级筛选器：查询后所有元素按各自绑定取数，抬头里的统计期间同步更新 -->
+      <div v-if="filterRoles.length" class="rv-filter">
+        <ParamFilterBar v-model="draftValues" :roles="filterRoles" @apply="applyFilters">
           <el-button type="primary" size="small" :icon="RefreshRight" @click="applyFilters">查询</el-button>
         </ParamFilterBar>
       </div>
-      <div class="page-nav" v-if="report?.pages?.length > 1">
-        <el-button :disabled="currentPageIndex === 0" @click="currentPageIndex--">上一页</el-button>
-        <span>{{ currentPageIndex + 1 }} / {{ report.pages.length }}</span>
-        <el-button :disabled="currentPageIndex >= report.pages.length - 1" @click="currentPageIndex++">下一页</el-button>
+
+      <div v-if="pages.length > 1" class="rv-pages">
+        <span class="rv-pages-label">共 {{ pages.length }} 页</span>
+        <el-button
+          v-for="(page, index) in pages"
+          :key="page.id"
+          size="small"
+          :type="currentPage === index ? 'primary' : 'default'"
+          :plain="currentPage === index"
+          @click="jumpTo(index)"
+        >{{ page.title || `第 ${index + 1} 页` }}</el-button>
       </div>
     </div>
 
-    <div class="report-content">
-      <div class="page-canvas">
-        <div v-for="item in currentPageItems" :key="item.id"
-             class="report-item" :style="getItemStyle(item)">
-          <!-- 图表 -->
-          <div v-if="item.itemType === 'chart' && item.chartId" class="chart-container">
-            <el-empty
-              v-if="pendingFor(item.chartId)?.length"
-              :image-size="50"
-              :description="`请选择${pendingFor(item.chartId)!.join('、')}后再查看`"
-            />
-            <ChartRenderer
-              v-else
-              :type="item.chartType || 'bar'"
-              :result="chartData.get(item.chartId) || null"
-              :spec="chartSpecs.get(item.chartId) || null"
-              :height="parseInt(item.layoutJson ? JSON.parse(item.layoutJson).height || 200 : 200)"
-            />
-          </div>
-          <!-- 文本 -->
-          <div v-else-if="item.itemType === 'text'" class="text-container" v-html="item.textContent"></div>
-          <!-- 图片 -->
-          <div v-else-if="item.itemType === 'image'" class="image-container">
-            <img :src="item.imageUrl" v-if="item.imageUrl" />
-          </div>
-        </div>
-      </div>
+    <div class="rv-body">
+      <el-empty v-if="loadError && !loading" :description="loadError" />
+      <ReportDocument
+        v-else-if="report"
+        ref="documentRef"
+        class="report-print-area"
+        :report="report"
+        :filter-roles="filterRoles"
+        :filter-values="appliedValues"
+        :legacy-filters="legacyFilters"
+        :now="now"
+      />
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted, watch, nextTick } from 'vue'
-import { useRoute } from 'vue-router'
-import { RefreshRight } from '@element-plus/icons-vue'
-import { getReportRenderData, parseReportConfig, parseReportItemBindings } from '@/api/report'
-import { queryChart, type ChartQueryResult } from '@/api/chart'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
+import { ArrowDown, ArrowLeft, Download, EditPen, Printer, RefreshRight } from '@element-plus/icons-vue'
+import type { FilterCondition, TableExportFormat } from '@/api/chart'
 import type { FilterRole } from '@/api/panel'
-import ChartRenderer from '@/components/chart/ChartRenderer.vue'
+import { getReportRenderData, type ReportRenderData } from '@/api/report'
 import ParamFilterBar from '@/components/params/ParamFilterBar.vue'
-import { parseParamUrlQuery, buildChartParams, applyParamDefaults } from '@/utils/chartParams'
+import { parseParamUrlQuery, applyParamDefaults } from '@/utils/chartParams'
 import { useUserStore } from '@/stores/user'
+import ReportDocument from './components/ReportDocument.vue'
+import { useReportPrint } from './components/useReportPrint'
+import { downloadReport } from './components/reportExport'
+import { parseReportConfig, parseReportLayout, filterNoteText, type ReportLayout } from './reportConfig'
 
 const route = useRoute()
+const router = useRouter()
 const userStore = useUserStore()
-const reportId = Number(route.params.id)
+const canDesign = computed(() => userStore.can('report.design'))
 
 const loading = ref(false)
-const report = ref<any>(null)
-const currentPageIndex = ref(0)
+const loadError = ref('')
+const report = ref<ReportRenderData | null>(null)
+const documentRef = ref<InstanceType<typeof ReportDocument> | null>(null)
 
-/** 报表级筛选角色与取值（存报表 ConfigJson） */
+/** 报表级筛选角色；draftValues 是筛选栏上正在填的，appliedValues 是点了"查询"以后生效的 */
 const filterRoles = ref<FilterRole[]>([])
-const filterValues = ref<Record<string, any>>({})
+const draftValues = ref<Record<string, any>>({})
+const appliedValues = ref<Record<string, any>>({})
 /** 旧 URL 字段参数（filter_<field>_<op>），兼容：按字段筛选传给服务端 */
-const legacyFilters = ref<any[]>([])
+const legacyFilters = ref<FilterCondition[]>([])
 
-/** 图表查询结果缓存（应用筛选时整体重查） */
-const chartData = ref<Map<number, ChartQueryResult>>(new Map())
-const chartSpecs = ref<Map<number, any>>(new Map())
-/** 必填参数缺失（服务端未执行查询） */
-const pendingMap = ref<Map<number, string[]>>(new Map())
+/** 打印时间：页脚显示用，点打印时刷新 */
+const now = ref(new Date())
 
-const currentPage = computed(() => report.value?.pages?.[currentPageIndex.value])
-const currentPageItems = computed(() => currentPage.value?.items || [])
+const layout = computed<ReportLayout | undefined>(() => (report.value ? parseReportLayout(report.value.configJson) : undefined))
+useReportPrint(layout)
 
-function bindingsOf(item: any): Record<string, string> {
-  return parseReportItemBindings(item.configJson)
-}
-
-function pendingFor(chartId: number): string[] | undefined {
-  return pendingMap.value.get(chartId)
-}
-
-onMounted(async () => {
-  await loadReport()
-})
-
-watch(currentPageIndex, async () => {
-  await nextTick()
-  await loadChartsForPage()
-})
+const pages = computed(() => [...(report.value?.pages || [])].sort((a, b) => a.sortOrder - b.sortOrder))
+const tableCount = computed(() => documentRef.value?.tableCount ?? 0)
 
 async function loadReport() {
   loading.value = true
+  loadError.value = ''
+  report.value = null
   try {
-    const res = await getReportRenderData(reportId)
-    report.value = res.data
-    const cfg = parseReportConfig(res.data?.configJson || '{}')
-    filterRoles.value = cfg.filterRoles
-    const parsed = parseParamUrlQuery(route.query as Record<string, any>, filterRoles.value)
-    filterValues.value = parsed.values
-    legacyFilters.value = parsed.legacyFilters
-    applyParamDefaults(filterRoles.value, filterValues.value, userStore.orgId || undefined)
-    await nextTick()
-    await loadChartsForPage()
-  } catch (e) {
-    console.error(e)
+    const res = await getReportRenderData(Number(route.params.id))
+    if (res.code === 0 && res.data) {
+      report.value = res.data
+      const roles = parseReportConfig(res.data.configJson || '{}').filterRoles
+      filterRoles.value = roles
+      const parsed = parseParamUrlQuery(route.query as Record<string, any>, roles)
+      applyParamDefaults(roles, parsed.values, userStore.orgId || undefined)
+      draftValues.value = parsed.values
+      appliedValues.value = { ...parsed.values }
+      legacyFilters.value = parsed.legacyFilters
+      currentPage.value = 0
+    } else {
+      loadError.value = res.message || '报表加载失败'
+    }
+  } catch (e: any) {
+    loadError.value = e?.response?.data?.message || '报表加载失败'
   } finally {
     loading.value = false
   }
 }
 
-/** 应用筛选：清掉缓存重查（参数变了，旧结果全部失效） */
-async function applyFilters() {
-  chartData.value.clear()
-  chartSpecs.value.clear()
-  pendingMap.value.clear()
-  await loadChartsForPage()
+onMounted(() => loadReport())
+// 在应用内从一个报表切到另一个报表时路由记录不变、只有 id 变了，组件会被复用；带着不同参数回到同一份报表也一样
+watch([() => route.params.id, () => JSON.stringify(route.query)], () => loadReport())
+
+/** 查询：把筛选栏上的取值换成一份新的生效取值，报表里的元素据此重查 */
+function applyFilters() {
+  appliedValues.value = { ...draftValues.value }
 }
 
-/** 只加载当前页的图表（切页时追加） */
-async function loadChartsForPage() {
-  for (const item of currentPageItems.value) {
-    if (item.itemType === 'chart' && item.chartId && !chartData.value.has(item.chartId) && !pendingMap.value.has(item.chartId)) {
-      await fetchChartData(item.chartId, bindingsOf(item))
-    }
+// ---------- 翻页：滚动到某一页；滚动时记下正在看第几页 ----------
+
+const currentPage = ref(0)
+
+async function jumpTo(index: number) {
+  currentPage.value = index
+  await nextTick()
+  pageElements()[index]?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
+
+function pageElements(): HTMLElement[] {
+  return Array.from(document.querySelectorAll<HTMLElement>('.report-print-area .report-document-page'))
+}
+
+// 滚动时记下正在看第几页（每 150 毫秒最多算一次）
+let lastCalc = 0
+function onScroll() {
+  const nowTs = Date.now()
+  if (nowTs - lastCalc < 150) return
+  lastCalc = nowTs
+  const els = pageElements()
+  if (!els.length) return
+  // 第一个底边还在工具栏下面的页面就是当前页
+  const line = 140
+  let index = 0
+  for (let i = 0; i < els.length; i++) {
+    if (els[i]!.getBoundingClientRect().bottom > line) { index = i; break }
+    index = i
   }
+  currentPage.value = index
+}
+onMounted(() => window.addEventListener('scroll', onScroll, { passive: true }))
+onBeforeUnmount(() => window.removeEventListener('scroll', onScroll))
+
+// ---------- 打印与导出 ----------
+
+const exporting = ref(false)
+
+async function print() {
+  // 页脚的打印时间按点打印的那一刻算；等页面按新时间排好再调打印
+  now.value = new Date()
+  await nextTick()
+  window.print()
 }
 
-async function fetchChartData(chartId: number, bindings: Record<string, string>) {
+async function exportAll(format: TableExportFormat) {
+  if (!report.value || exporting.value) return
+  exporting.value = true
   try {
-    const { params } = buildChartParams(filterRoles.value, filterValues.value, bindings)
-    const res = await queryChart(chartId, { params, filters: legacyFilters.value })
-    if (res.code === 0 && res.data) {
-      if (res.data.pendingParams?.length) {
-        pendingMap.value.set(chartId, res.data.pendingParams)
-        chartData.value.delete(chartId)
-        return
-      }
-      chartData.value.set(chartId, res.data)
-      if (res.data.specJson) chartSpecs.value.set(chartId, JSON.parse(res.data.specJson))
-    }
-  } catch (e) {
-    console.warn('报表图表取数失败:', chartId, e)
-  }
-}
-
-function getItemStyle(item: any): Record<string, string> {
-  try {
-    const layout = JSON.parse(item.layoutJson || '{}')
-    return {
-      position: 'absolute',
-      left: `${layout.x || 0}px`,
-      top: `${layout.y || 0}px`,
-      width: `${layout.width || 300}px`,
-      height: `${layout.height || 200}px`
-    }
-  } catch {
-    return { position: 'absolute', left: '0px', top: '0px', width: '300px', height: '200px' }
+    await downloadReport(report.value, {
+      format,
+      filterNote: filterNoteText(filterRoles.value, appliedValues.value),
+      // 每张表带上与页面上相同的筛选参数，按页面顺序
+      queries: documentRef.value?.collectTableQueries() || []
+    })
+  } finally {
+    exporting.value = false
   }
 }
 </script>
 
 <style scoped>
-.report-view { min-height: 100vh; background: #f0f2f5; padding: 20px; }
-.report-header { text-align: center; margin-bottom: 20px; }
-.report-header h1 { margin: 0 0 16px 0; font-size: 24px; }
-.param-bar { display: flex; justify-content: center; margin-bottom: 12px; }
-.page-nav { display: flex; justify-content: center; align-items: center; gap: 16px; }
-.report-content { display: flex; justify-content: center; }
-.page-canvas { position: relative; width: 900px; min-height: 600px; background: #fff; border-radius: 4px; box-shadow: 0 1px 4px rgba(0,0,0,0.1); }
-.report-item { position: absolute; overflow: hidden; }
-.chart-container { width: 100%; height: 100%; }
-.text-container { font-size: 14px; line-height: 1.6; }
-.image-container img { max-width: 100%; }
+.report-view { min-height: 100vh; background: #f0f2f5; padding-bottom: 32px; }
+
+.rv-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  background: #fff;
+  border-bottom: 1px solid #e4e7ed;
+  padding: 10px 24px 8px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
+}
+.rv-bar { display: flex; align-items: center; gap: 12px; }
+.rv-name {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  color: #303133;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rv-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.rv-actions .el-dropdown { margin-right: 8px; }
+
+.rv-filter { margin-top: 8px; }
+.rv-pages {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+.rv-pages-label { font-size: 13px; color: #909399; margin-right: 4px; }
+
+.rv-body { padding: 20px 16px 0; }
+
+@media (max-width: 720px) {
+  .rv-bar { flex-wrap: wrap; }
+  .rv-name { flex-basis: 100%; order: 3; }
+}
 </style>

@@ -44,6 +44,10 @@ builder.Services.AddScoped<ISlowQueryService, SlowQueryService>();
 builder.Services.AddScoped<IBusinessSqlGateway, BusinessSqlGateway>();
 // 阶段5 参数统一：图表查询的 params → 字段筛选（机构节点翻译、数据范围核对、必填校验）
 builder.Services.AddScoped<Bi.Application.Charts.ChartParamResolver>();
+// 查询准备（定义、行级权限、参数 → 查询计划）与导出建表：图表查询/导出与报表导出共用同一段
+builder.Services.AddScoped<Bi.Application.Charts.ChartRunPreparer>();
+builder.Services.AddScoped<Bi.Application.Charts.ChartTableExportService>();
+builder.Services.AddScoped<Bi.Application.Reports.ReportExporter>();
 
 // 数据权限（阶段4真实实现：按角色数据范围规则生成行级过滤条件）
 builder.Services.AddScoped<Bi.Application.Permissions.IDataPermissionService, Bi.Application.Permissions.DataPermissionService>();

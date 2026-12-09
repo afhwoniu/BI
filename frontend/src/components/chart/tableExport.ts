@@ -3,7 +3,7 @@ import { saveDownload } from '@/api/request'
 import { exportChart, exportChartPreview, type ChartExportParams, type TableExportFormat } from '@/api/chart'
 
 /** 从导出失败里读出原因：后端按二进制返回文件，失败时给的是包在二进制里的 JSON */
-function exportError(e: any, fallback: string): string {
+export function exportError(e: any, fallback: string): string {
   const data = e?.response?.data
   const message = typeof data?.message === 'string' ? data.message : (typeof data === 'string' ? data : '')
   return message || (e?.response ? `导出失败（HTTP ${e.response.status}）` : fallback)

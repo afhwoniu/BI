@@ -1,5 +1,6 @@
 import request from './request'
-import type { FilterRole } from './panel'
+import type { PanelItem } from './panel'
+import type { ChartParam, FilterCondition, TableExportFormat } from './chart'
 
 // 报表列表项
 export interface ReportListItem {
@@ -50,7 +51,7 @@ export interface ReportItem {
   layoutJson: string
   styleJson: string
 
-  /** 元素配置JSON：筛选角色绑定 {"bindings":{"角色ID":"物理字段名"}}（阶段5 参数统一） */
+  /** 元素配置JSON：筛选角色绑定 {"bindings":{"角色ID":"物理字段名"}}（阶段5 参数统一）；图片元素的内嵌图片 {"src":"data:image/..."} */
   configJson?: string
   sortOrder: number
 }
@@ -136,33 +137,120 @@ export function deleteReportItem(itemId: number) {
   return request.delete<void>(`/reports/items/${itemId}`)
 }
 
-// 获取报表渲染数据
-export function getReportRenderData(id: number) {
-  return request.get<any>(`/reports/${id}/render`)
-}
-
 
 // ---------- 阶段5 参数统一 ----------
+// 报表级筛选角色的解析（parseReportConfig / parseReportItemBindings）在 views/report/reportConfig.ts：
+// 那里是不依赖请求层的纯函数，设计器、查看页和单元测试共用
 
-/** 报表级筛选角色（存报表 ConfigJson，形状与面板一致） */
-export type ReportFilterRole = FilterRole
+// ---------- 多端方案阶段6：整份保存、渲染数据、整表导出 ----------
 
-/** 解析报表 ConfigJson 的筛选角色；旧报表没有就返回空列表 */
-export function parseReportConfig(configJson: string): { version: number; filterRoles: ReportFilterRole[] } {
-  try {
-    const obj = JSON.parse(configJson || '{}')
-    return { version: obj?.version >= 2 ? 2 : 1, filterRoles: Array.isArray(obj?.filterRoles) ? obj.filterRoles : [] }
-  } catch {
-    return { version: 1, filterRoles: [] }
-  }
+/** 元素的位置与尺寸（新报表是毫米：{"unit":"mm","x","y","width","height"}；旧报表是像素，渲染时换算） */
+export interface ReportItemRender {
+  id: number
+  itemType: string
+  chartId?: number | null
+  panelId?: number | null
+  layoutJson: string
+  styleJson: string
+  /** {"bindings":{"角色ID":"物理字段名"}} */
+  configJson?: string | null
+  /** 图表元素的类型与定义（服务端取好，渲染端不用再逐个取图表详情） */
+  chartType?: string | null
+  chartConfig?: string | null
+  /** 文本内容：服务端已按白名单清洗，渲染前前端再洗一次 */
+  textContent?: string | null
+  imageUrl?: string | null
+  sortOrder: number
+  /** 面板引用的面板定义（含子项）；没有就是 null */
+  panel?: ReportPanelRender | null
 }
 
-/** 解析元素 ConfigJson 的筛选角色绑定（形状与面板一致） */
-export function parseReportItemBindings(configJson: string | undefined | null): Record<string, string> {
-  try {
-    const obj = JSON.parse(configJson || '{}')
-    return obj?.bindings || {}
-  } catch {
-    return {}
-  }
+/** 面板引用里的子项：字段与面板详情接口一致 */
+export type ReportPanelItemRender = PanelItem
+
+export interface ReportPanelRender {
+  id: number
+  name: string
+  panelType: string
+  configJson: string
+  items: ReportPanelItemRender[]
+}
+
+export interface ReportPageRender {
+  id: number
+  title: string
+  sortOrder: number
+  configJson: string
+  items: ReportItemRender[]
+}
+
+export interface ReportRenderData {
+  id: number
+  name: string
+  reportType: string
+  coverImage?: string | null
+  /** 报表级配置：筛选角色、纸张与页边距、抬头页脚 */
+  configJson: string
+  pages: ReportPageRender[]
+}
+
+/** 整份报表（设计器保存用）。页面、元素带 id 的是更新已有的，不带的是新建；这次没出现的页面和元素删除 */
+export interface ReportDocumentSave {
+  name: string
+  reportType: string
+  coverImage?: string
+  configJson: string
+  remark?: string
+  pages: ReportPageDocumentSave[]
+}
+
+export interface ReportPageDocumentSave {
+  id?: number
+  title: string
+  configJson: string
+  items: ReportItemDocumentSave[]
+}
+
+export interface ReportItemDocumentSave {
+  id?: number
+  itemType: string
+  chartId?: number
+  panelId?: number
+  textContent?: string
+  imageUrl?: string
+  /** 毫米：{"unit":"mm","x","y","width","height"} */
+  layoutJson: string
+  styleJson: string
+  configJson?: string
+  sortOrder: number
+}
+
+export function getReportRenderData(id: number) {
+  return request.get<ReportRenderData>(`/reports/${id}/render`)
+}
+
+/** 一次性保存整份报表：报表设置、全部页面与元素 */
+export function saveReportDocument(id: number, data: ReportDocumentSave) {
+  // 内容不合法时后端给 400 和原因，由设计器自己提示
+  return request.put<ReportDetail>(`/reports/${id}/document`, data, { skipErrorToast: true })
+}
+
+/** 报表里的一张表：页面当前生效的参数，与该图表的查询请求是同一套 */
+export interface ReportTableQuery {
+  chartId: number
+  params?: ChartParam[]
+  filters?: FilterCondition[]
+}
+
+export interface ReportExportParams {
+  format: TableExportFormat
+  /** 写进每张表上方的筛选条件说明 */
+  filterNote?: string
+  /** 按页面顺序，每个表格位置一条 */
+  queries?: ReportTableQuery[]
+}
+
+/** 导出整份报表里的表格（xlsx：一张表一个 Sheet；csv：单表给 .csv，多表给 .zip）。失败时后端给状态码和原因 */
+export function exportReport(id: number, data: ReportExportParams) {
+  return request.download(`/reports/${id}/export`, data)
 }

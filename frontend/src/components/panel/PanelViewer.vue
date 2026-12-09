@@ -48,6 +48,15 @@ const props = withDefaults(defineProps<{
   pixelRatio?: number
   /** 嵌入容器模式（大屏/门户内使用时去掉 100vh 最小高与自带背景） */
   embedded?: boolean
+  /**
+   * 外部参数（报表里用）：报表筛选器的取值，已按这个面板的绑定组装好，追加到每张图的查询里；
+   * 键相同的参数以这里的为准（盖过面板自己的筛选器）。取值变化时整体重查
+   */
+  extraParams?: ChartParam[]
+  /** 卡片右上角的「导出 Excel / CSV」入口（报表有整份导出，关掉它） */
+  exportable?: boolean
+  /** 铺满容器（报表里用）：不按固定行高，把容器高度平分给各行 */
+  fill?: boolean
 }>(), {
   panelId: 0,
   token: '',
@@ -59,13 +68,18 @@ const props = withDefaults(defineProps<{
   refreshSeconds: 0,
   interactive: true,
   pixelRatio: 0,
-  embedded: false
+  embedded: false,
+  extraParams: () => [],
+  exportable: true,
+  fill: false
 })
 
 const emit = defineEmits<{
   (e: 'loaded', panel: { id: number; name: string; panelType: string; devices: PanelDevicesConfig }): void
   (e: 'need-password'): void
   (e: 'error', message: string): void
+  /** 每张图取数前报出这次用的参数（报表导出要带上与页面一致的筛选） */
+  (e: 'item-queried', payload: { key: string; chartId: number; chartType: string; params: ChartParam[]; filters: FilterCondition[] }): void
 }>()
 
 const route = useRoute()
@@ -113,6 +127,9 @@ const placed = computed(() => {
 
 const areaOf = (itemKey: string) => placed.value.get(itemKey) || { x: 0, y: 0, w: 1, h: 1 }
 
+/** 网格实际用到几行（铺满容器时把高度平分给这些行） */
+const gridRows = computed(() => Math.max(1, ...placed.value.size ? [...placed.value.values()].map(a => a.y + a.h) : [1]))
+
 // ---------- 筛选值 ----------
 
 const filterValues = ref<Record<string, any>>({})
@@ -134,6 +151,13 @@ function resetFilters() {
 function buildQueryPayload(item: CanvasItem): { params: ChartParam[]; filters: FilterCondition[]; unbound: string[]; specOverride?: string } {
   const filters: FilterCondition[] = [...urlFilters.value]
   const { params, unbound } = buildChartParams(filterRoles.value, filterValues.value, item.bindings)
+
+  // 外部参数（报表筛选器）追加在后面；键相同的以外部为准
+  if (props.extraParams?.length) {
+    const keys = new Set(props.extraParams.map(p => p.key))
+    for (let i = params.length - 1; i >= 0; i--) if (keys.has(params[i]!.key)) params.splice(i, 1)
+    params.push(...props.extraParams.map(p => ({ ...p })))
+  }
 
   if (linkageEnabled.value && linkage.value && linkage.value.sourceItem !== item.i) {
     if (linkage.value.role === 'custom') {
@@ -353,7 +377,8 @@ async function loadPanel() {
   const seq = ++loadSeq
   loading.value = true
   try {
-    if (props.token && props.initialPanel) {
+    if (props.initialPanel) {
+      // 外部已经取到面板数据（门户页、报表引用）：不再重复请求
       applyLoadedPanel(props.initialPanel)
     } else if (props.token) {
       const res = await viewByToken(props.token, props.accessPassword || undefined)
@@ -409,6 +434,7 @@ async function renderItem(itemKey: string) {
   const { params, filters, unbound, specOverride } = buildQueryPayload(item)
   skipHints.value.set(itemKey, unbound.length > 0 ? [`筛选器未绑定字段：${unbound.join('、')}，对该图表不生效`] : [])
   pendingHints.value.delete(itemKey)
+  emit('item-queried', { key: itemKey, chartId: item.chartId, chartType: item.chartType, params, filters })
 
   try {
     const res = props.token
@@ -499,6 +525,12 @@ watch([() => props.panelId, () => props.token, () => props.accessPassword, () =>
   loadPanel()
 })
 
+// 报表筛选器的取值变了（嵌入报表时面板自己没有筛选栏）：所有图按新参数重查。
+// 按内容比较：父组件每次重算都会给一个新数组，取值没变就不该重查
+watch(() => JSON.stringify(props.extraParams || []), (next, prev) => {
+  if (next !== prev && canvasItems.value.length) applyFilters()
+})
+
 defineExpose({
   reload: loadPanel,
   refresh: applyFilters,
@@ -514,7 +546,7 @@ defineExpose({
 <template>
   <div
     class="panel-viewer"
-    :class="[`is-${device}`, { 'is-dark': appearance.dark, 'is-embedded': embedded }]"
+    :class="[`is-${device}`, { 'is-dark': appearance.dark, 'is-embedded': embedded, 'is-fill': fill }]"
     :style="!embedded ? { background: appearance.background } : undefined"
   >
     <!-- 电脑端头部：标题 + 参数筛选栏 + 生效参数 + 联动状态 -->
@@ -575,7 +607,7 @@ defineExpose({
       :element-loading-background="appearance.dark ? 'rgba(8, 18, 38, 0.72)' : 'rgba(255, 255, 255, 0.8)'"
     >
       <el-empty v-if="canvasItems.length === 0 && !loading" description="面板暂无图表" />
-      <div v-else-if="canvasItems.length" class="grid" :style="panelGridVars(gridConfig)">
+      <div v-else-if="canvasItems.length" class="grid" :style="{ ...panelGridVars(gridConfig), '--rows': String(gridRows) }">
         <PanelCard
           v-for="item in canvasItems"
           :key="item.i"
@@ -590,7 +622,7 @@ defineExpose({
           :title="item.chartName"
           :chart-type="item.chartType"
           :chart-id="item.chartId"
-          :exportable="!isTokenMode"
+          :exportable="exportable && !isTokenMode"
           :result="results.get(item.i) || null"
           :spec="item.spec"
           :pending="pendingHints.get(item.i) || []"
@@ -665,6 +697,13 @@ defineExpose({
   padding: var(--gap-y) var(--gap-x);
 }
 .grid-item { min-width: 0; }
+/* 报表里：不按固定行高，把元素框的高度平分给各行 */
+.panel-viewer.is-fill { height: 100%; min-height: 0; }
+.is-fill .pv-grid { height: 100%; }
+.is-fill .grid {
+  height: 100%; box-sizing: border-box;
+  grid-template-rows: repeat(var(--rows), minmax(0, 1fr));
+}
 .drill-crumbs { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
 .drill-crumbs .crumb { cursor: pointer; }
 

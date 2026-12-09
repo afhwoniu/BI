@@ -50,133 +50,36 @@ public static class TableExporter
 
     // ---------- Excel ----------
 
+    /// <summary>工作簿里的一张表；<see cref="Notes"/> 是表上方的说明行，第一行是标题，其余是小字说明</summary>
+    public sealed record XlsxSheet(string Name, IReadOnlyList<string> Notes, ChartTableResult Table, IReadOnlyList<ChartSpecTableRule>? Rules = null);
+
     /// <param name="rules">图表定义里的条件格式：数据条、色阶、阈值高亮跟着导出，和页面上看到的一致</param>
     public static byte[] ToXlsx(ChartTableResult table, string? title, IReadOnlyList<ChartSpecTableRule>? rules = null)
-    {
-        rules = (rules ?? []).Where(r => !string.IsNullOrWhiteSpace(r.Key)).ToList();
-        var columns = table.Columns.Where(c => !c.Hidden).ToList();
-        // 原列号 → 显示列号（隐藏的列是 -1）
-        var visible = new int[table.Columns.Count];
-        for (var i = 0; i < visible.Length; i++) visible[i] = table.Columns[i].Hidden ? -1 : columns.IndexOf(table.Columns[i]);
+        => ToXlsxWorkbook([new XlsxSheet(SafeSheetName(title), string.IsNullOrWhiteSpace(title) ? [] : [title!], table, rules)]);
 
+    /// <summary>多张表放进同一个工作簿，每张表一个 Sheet（报表导出用）；Sheet 名重复时自动加序号</summary>
+    public static byte[] ToXlsxWorkbook(IReadOnlyList<XlsxSheet> sheets)
+    {
         var wb = new XSSFWorkbook();
+        var dxfRegistered = false;
         try
         {
-            var sheet = wb.CreateSheet(SafeSheetName(title))!;
-            var styles = new StyleCache(wb);
-            var widths = new int[Math.Max(columns.Count, 1)];
-            for (var c = 0; c < columns.Count; c++) widths[c] = columns[c].Width is { } px ? Math.Clamp(px / 7, 6, 80) : 0;
-            void Note(int col, string? text)
+            var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var source in sheets)
             {
-                if (text == null) return;
-                widths[col] = Math.Max(widths[col], Math.Min(60, DisplayWidth(text) + 2));
-            }
-
-            var rowIdx = 0;
-            if (!string.IsNullOrWhiteSpace(title))
-            {
-                var r = sheet.CreateRow(rowIdx++);
-                var cell = r.CreateCell(0);
-                cell.SetCellValue(SafeText(title));
-                cell.CellStyle = styles.Get(FontKind.Title, FillKind.None, null, HorizontalAlignment.Left, BorderKind.None);
-                if (columns.Count > 1) sheet.AddMergedRegion(new CellRangeAddress(0, 0, 0, columns.Count - 1));
-                sheet.SetColumnWidth(0, Math.Max(20, widths[0]) * 256);
-            }
-
-            // 表头
-            var headStyle = styles.Get(FontKind.Bold, FillKind.Header, null, HorizontalAlignment.Center, BorderKind.Grid);
-            // 上一层纵向跨下来的格占着的列：这一层不放新的表头格，但要补一个带边框的空格
-            var held = new bool[columns.Count];
-            foreach (var headerRow in BuildHeaderRows(columns))
-            {
-                var r = sheet.CreateRow(rowIdx);
-                r.HeightInPoints = 20;
-                var col = 0;
-                foreach (var h in headerRow)
+                var rules = (source.Rules ?? []).Where(r => !string.IsNullOrWhiteSpace(r.Key)).ToList();
+                var name = SafeSheetName(source.Name);
+                for (var n = 2; !used.Add(name); n++) name = SafeSheetName($"{source.Name}({n})");
+                // NPOI 写出的条件格式规则带着 dxfId="0"，却没在样式表里登记这个样式差异：styles.xml 里没有 dxfs 时，
+                // Excel 打开会报"发现不可读取的内容"。先补一个空的样式差异占住 0 号位（数据条、色阶画在规则自己身上，用不到它）。
+                // 样式差异登记在整个工作簿上：多 Sheet 只需补一次，每个 Sheet 各补一次会多出空记录
+                if (!dxfRegistered && rules.Any(r => TableRules.NormalizeType(r.Type) != TableRules.Highlight))
                 {
-                    while (col < held.Length && held[col]) col++;
-                    var cell = r.CreateCell(col);
-                    cell.SetCellValue(SafeText(h.Label));
-                    cell.CellStyle = headStyle;
-                    for (var k = col; k < col + h.ColSpan; k++)
-                    {
-                        Note(k, h.Label);
-                        if (h.RowSpan > 1)
-                        {
-                            held[k] = true;
-                            sheet.AddMergedRegion(new CellRangeAddress(rowIdx, rowIdx + h.RowSpan - 1, k, k));
-                        }
-                    }
-                    if (h.ColSpan > 1) sheet.AddMergedRegion(new CellRangeAddress(rowIdx, rowIdx, col, col + h.ColSpan - 1));
-                    col += h.ColSpan;
+                    wb.GetStylesSource().PutDxf(new CT_Dxf());
+                    dxfRegistered = true;
                 }
-                for (var k = 0; k < held.Length; k++)
-                    if (held[k] && r.GetCell(k) == null) r.CreateCell(k).CellStyle = headStyle;
-                rowIdx++;
+                WriteSheet(wb, name, source.Notes, source.Table, rules);
             }
-            sheet.CreateFreezePane(0, rowIdx);
-            var firstDataRow = rowIdx;
-
-            // 数据（斑马纹按数据行交替，小计/合计行不参与）
-            var lines = PlaceRows(table.Rows, table.Columns.Count);
-            var dataNo = 0;
-            for (var i = 0; i < lines.Length; i++)
-            {
-                var row = table.Rows[i];
-                var zebra = table.Zebra && row.Kind == "data" && (++dataNo) % 2 == 0;
-                var fill = row.Kind switch { "subtotal" => FillKind.Subtotal, "total" => FillKind.Total, _ => zebra ? FillKind.Zebra : FillKind.None };
-                var border = row.Kind switch { "subtotal" => BorderKind.TopThin, "total" => BorderKind.TopDouble, _ => BorderKind.Grid };
-                var bold = row.Kind != "data" ? FontKind.Bold : FontKind.Normal;
-                var r = sheet.CreateRow(rowIdx);
-                var line = lines[i];
-                for (var absCol = 0; absCol < line.Length; absCol++)
-                {
-                    var placed = line[absCol];
-                    var col = visible[absCol];
-                    if (col < 0) continue;
-
-                    var cell0 = placed.Cell;
-                    var column = table.Columns[absCol];
-                    var number = !placed.Covered && column.Kind != "dim" && !cell0.IsLabel ? TableModelBuilder.Num(cell0.Value) : null;
-                    var align = HorizontalAlignment.Left;
-                    if (column.Kind != "dim" && !cell0.IsLabel)
-                        align = column.Align switch { "left" => HorizontalAlignment.Left, "center" => HorizontalAlignment.Center, _ => HorizontalAlignment.Right };
-                    else if (column.Align == "center") align = HorizontalAlignment.Center;
-                    else if (column.Align == "right") align = HorizontalAlignment.Right;
-
-                    var cell = r.CreateCell(col);
-                    if (!placed.Covered)
-                    {
-                        var text = number != null ? TableModelBuilder.FormatCell(column, cell0.Value) : TableModelBuilder.CellText(cell0.Value);
-                        if (number != null) cell.SetCellValue((double)number.Value);
-                        else cell.SetCellValue(SafeText(text));
-                        Note(col, text);
-                        if (cell0.RowSpan > 1)
-                            sheet.AddMergedRegion(new CellRangeAddress(rowIdx, rowIdx + cell0.RowSpan - 1, col, col + cell0.ColSpan - 1));
-                        else if (cell0.ColSpan > 1)
-                            sheet.AddMergedRegion(new CellRangeAddress(rowIdx, rowIdx, col, col + cell0.ColSpan - 1));
-                    }
-                    // 被合并覆盖的位置也要有同样的边框，否则 Excel 里合并区域的右、下边框不显示；阈值高亮写进单元格样式
-                    var (fontColor, fillColor) = placed.Covered ? (null, null) : HighlightStyle(table, rules, absCol, cell0, number);
-                    cell.CellStyle = styles.Get(bold, fill, number != null ? NumberFormat(column) : null, align, border, fontColor, fillColor);
-                }
-                rowIdx++;
-            }
-
-            // 数据条、色阶用 Excel 自己的条件格式：数值保留，筛选后条的长短仍然对得上
-            AddVisualRules(sheet, table, visible, firstDataRow, rules);
-
-            if (!string.IsNullOrEmpty(table.Notice))
-            {
-                var r = sheet.CreateRow(rowIdx);
-                var cell = r.CreateCell(0);
-                cell.SetCellValue(table.Notice);
-                cell.CellStyle = styles.Get(FontKind.Note, FillKind.None, null, HorizontalAlignment.Left, BorderKind.None);
-                if (columns.Count > 1) sheet.AddMergedRegion(new CellRangeAddress(rowIdx, rowIdx, 0, columns.Count - 1));
-            }
-
-            for (var c = 0; c < columns.Count; c++)
-                sheet.SetColumnWidth(c, Math.Max(widths[c], 8) * 256);
 
             using var ms = new MemoryStream();
             wb.Write(ms, leaveOpen: true);
@@ -186,6 +89,136 @@ public static class TableExporter
         {
             wb.Close();
         }
+    }
+
+    private static void WriteSheet(XSSFWorkbook wb, string sheetName, IReadOnlyList<string> notes, ChartTableResult table,
+        IReadOnlyList<ChartSpecTableRule> rules)
+    {
+        var columns = table.Columns.Where(c => !c.Hidden).ToList();
+        // 原列号 → 显示列号（隐藏的列是 -1）
+        var visible = new int[table.Columns.Count];
+        for (var i = 0; i < visible.Length; i++) visible[i] = table.Columns[i].Hidden ? -1 : columns.IndexOf(table.Columns[i]);
+
+        var sheet = wb.CreateSheet(sheetName)!;
+        var styles = new StyleCache(wb);
+        var widths = new int[Math.Max(columns.Count, 1)];
+        for (var c = 0; c < columns.Count; c++) widths[c] = columns[c].Width is { } px ? Math.Clamp(px / 7, 6, 80) : 0;
+        void Note(int col, string? text)
+        {
+            if (text == null) return;
+            widths[col] = Math.Max(widths[col], Math.Min(60, DisplayWidth(text) + 2));
+        }
+
+        var rowIdx = 0;
+        // 表上方的说明行：第一行是标题，其余是小字说明（所在页、筛选条件等），都横跨整张表
+        foreach (var note in notes)
+        {
+            var text = SafeText(note);
+            if (text.Length == 0) continue;
+            var r = sheet.CreateRow(rowIdx);
+            var cell = r.CreateCell(0);
+            cell.SetCellValue(text);
+            cell.CellStyle = rowIdx == 0
+                ? styles.Get(FontKind.Title, FillKind.None, null, HorizontalAlignment.Left, BorderKind.None)
+                : styles.Get(FontKind.Note, FillKind.None, null, HorizontalAlignment.Left, BorderKind.None);
+            if (columns.Count > 1) sheet.AddMergedRegion(new CellRangeAddress(rowIdx, rowIdx, 0, columns.Count - 1));
+            rowIdx++;
+        }
+
+        // 表头
+        var headStyle = styles.Get(FontKind.Bold, FillKind.Header, null, HorizontalAlignment.Center, BorderKind.Grid);
+        // 上一层纵向跨下来的格占着的列：这一层不放新的表头格，但要补一个带边框的空格
+        var held = new bool[columns.Count];
+        foreach (var headerRow in BuildHeaderRows(columns))
+        {
+            var r = sheet.CreateRow(rowIdx);
+            r.HeightInPoints = 20;
+            var col = 0;
+            foreach (var h in headerRow)
+            {
+                while (col < held.Length && held[col]) col++;
+                var cell = r.CreateCell(col);
+                cell.SetCellValue(SafeText(h.Label));
+                cell.CellStyle = headStyle;
+                for (var k = col; k < col + h.ColSpan; k++)
+                {
+                    Note(k, h.Label);
+                    if (h.RowSpan > 1)
+                    {
+                        held[k] = true;
+                        sheet.AddMergedRegion(new CellRangeAddress(rowIdx, rowIdx + h.RowSpan - 1, k, k));
+                    }
+                }
+                if (h.ColSpan > 1) sheet.AddMergedRegion(new CellRangeAddress(rowIdx, rowIdx, col, col + h.ColSpan - 1));
+                col += h.ColSpan;
+            }
+            for (var k = 0; k < held.Length; k++)
+                if (held[k] && r.GetCell(k) == null) r.CreateCell(k).CellStyle = headStyle;
+            rowIdx++;
+        }
+        sheet.CreateFreezePane(0, rowIdx);
+        var firstDataRow = rowIdx;
+
+        // 数据（斑马纹按数据行交替，小计/合计行不参与）
+        var lines = PlaceRows(table.Rows, table.Columns.Count);
+        var dataNo = 0;
+        for (var i = 0; i < lines.Length; i++)
+        {
+            var row = table.Rows[i];
+            var zebra = table.Zebra && row.Kind == "data" && (++dataNo) % 2 == 0;
+            var fill = row.Kind switch { "subtotal" => FillKind.Subtotal, "total" => FillKind.Total, _ => zebra ? FillKind.Zebra : FillKind.None };
+            var border = row.Kind switch { "subtotal" => BorderKind.TopThin, "total" => BorderKind.TopDouble, _ => BorderKind.Grid };
+            var bold = row.Kind != "data" ? FontKind.Bold : FontKind.Normal;
+            var r = sheet.CreateRow(rowIdx);
+            var line = lines[i];
+            for (var absCol = 0; absCol < line.Length; absCol++)
+            {
+                var placed = line[absCol];
+                var col = visible[absCol];
+                if (col < 0) continue;
+
+                var cell0 = placed.Cell;
+                var column = table.Columns[absCol];
+                var number = !placed.Covered && column.Kind != "dim" && !cell0.IsLabel ? TableModelBuilder.Num(cell0.Value) : null;
+                var align = HorizontalAlignment.Left;
+                if (column.Kind != "dim" && !cell0.IsLabel)
+                    align = column.Align switch { "left" => HorizontalAlignment.Left, "center" => HorizontalAlignment.Center, _ => HorizontalAlignment.Right };
+                else if (column.Align == "center") align = HorizontalAlignment.Center;
+                else if (column.Align == "right") align = HorizontalAlignment.Right;
+
+                var cell = r.CreateCell(col);
+                if (!placed.Covered)
+                {
+                    var text = number != null ? TableModelBuilder.FormatCell(column, cell0.Value) : TableModelBuilder.CellText(cell0.Value);
+                    if (number != null) cell.SetCellValue((double)number.Value);
+                    else cell.SetCellValue(SafeText(text));
+                    Note(col, text);
+                    if (cell0.RowSpan > 1)
+                        sheet.AddMergedRegion(new CellRangeAddress(rowIdx, rowIdx + cell0.RowSpan - 1, col, col + cell0.ColSpan - 1));
+                    else if (cell0.ColSpan > 1)
+                        sheet.AddMergedRegion(new CellRangeAddress(rowIdx, rowIdx, col, col + cell0.ColSpan - 1));
+                }
+                // 被合并覆盖的位置也要有同样的边框，否则 Excel 里合并区域的右、下边框不显示；阈值高亮写进单元格样式
+                var (fontColor, fillColor) = placed.Covered ? (null, null) : HighlightStyle(table, rules, absCol, cell0, number);
+                cell.CellStyle = styles.Get(bold, fill, number != null ? NumberFormat(column) : null, align, border, fontColor, fillColor);
+            }
+            rowIdx++;
+        }
+
+        // 数据条、色阶用 Excel 自己的条件格式：数值保留，筛选后条的长短仍然对得上
+        AddVisualRules(sheet, table, visible, firstDataRow, rules);
+
+        if (!string.IsNullOrEmpty(table.Notice))
+        {
+            var r = sheet.CreateRow(rowIdx);
+            var cell = r.CreateCell(0);
+            cell.SetCellValue(table.Notice);
+            cell.CellStyle = styles.Get(FontKind.Note, FillKind.None, null, HorizontalAlignment.Left, BorderKind.None);
+            if (columns.Count > 1) sheet.AddMergedRegion(new CellRangeAddress(rowIdx, rowIdx, 0, columns.Count - 1));
+        }
+
+        for (var c = 0; c < columns.Count; c++)
+            sheet.SetColumnWidth(c, Math.Max(widths[c], c == 0 && notes.Count > 0 ? 20 : 8) * 256);
     }
 
     // ---------- CSV ----------
@@ -317,12 +350,7 @@ public static class TableExporter
 
         // 数据条、色阶是 xlsx 才有的条件格式，接口在 XSSF 的专有类型上
         var cf = (XSSFSheetConditionalFormatting)((XSSFSheet)sheet).SheetConditionalFormatting;
-        if (cf.NumConditionalFormattings == 0)
-        {
-            // NPOI 写出的规则带着 dxfId="0"，却没在样式表里登记这个样式差异：styles.xml 里没有 dxfs 时，
-            // Excel 打开会报"发现不可读取的内容"。先补一个空的样式差异占住 0 号位（数据条、色阶画在规则自己身上，用不到它）
-            ((XSSFWorkbook)sheet.Workbook).GetStylesSource().PutDxf(new CT_Dxf());
-        }
+        // 规则用到的样式差异占位由 ToXlsxWorkbook 在整个工作簿上登记一次
         var done = new HashSet<int>();
         foreach (var rule in wanted)
         {

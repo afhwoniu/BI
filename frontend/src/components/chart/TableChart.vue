@@ -168,6 +168,12 @@ function onRowClick(row: BodyRow) {
   font-size: 13px;
   scrollbar-width: thin;
 
+  // 纸面上不留滚动条
+  @media print {
+    scrollbar-width: none;
+    &::-webkit-scrollbar { display: none; }
+  }
+
   &.is-dark {
     --tc-text: #dfe9f5;
     --tc-text-sub: #cbd5e1;
@@ -228,6 +234,10 @@ function onRowClick(row: BodyRow) {
   // 两层表头：第二层吸在第一层下面
   thead.is-two tr:last-child th { top: var(--tc-head-h); }
   thead tr:last-child th { border-bottom: 2px solid var(--tc-rule); }
+  // 打印：纸面上不滚动，表头不需要吸顶；吸顶加背景模糊在打印里会让两层表头的文字丢掉
+  @media print {
+    thead th { position: static; backdrop-filter: none; }
+  }
 
   .table-chart.is-clickable & tbody tr.kind-data { cursor: pointer; }
   .table-chart.is-clickable & tbody tr.kind-data:hover > .tc-cell { background-color: var(--tc-hover-bg); }

@@ -6,6 +6,7 @@ using Bi.Infrastructure.Data;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
 using System.Security.Claims;
 using System.Text.Json;
 using Bi.Api.Auth;
@@ -245,24 +246,17 @@ public class PortalController : ControllerBase
 
     private async Task<object?> GetReportContent(long reportId)
     {
-        var report = await _db.Reports
-            .Include(r => r.Pages)
-            .ThenInclude(p => p.Items)
-            .FirstOrDefaultAsync(r => r.Id == reportId);
+        // 与登录态的 /reports/{id}/render 同一份数据：图表的类型与定义、面板引用的整个面板、清洗过的文本
+        var render = await new ReportService(_db, NullLogger<ReportService>.Instance).GetRenderDataAsync(reportId);
+        if (render == null) return null;
 
-        if (report == null) return null;
-
+        var order = 0;
         return new
         {
-            report.Id, report.Name, report.ReportType, report.CoverImage, report.ConfigJson,
-            Pages = report.Pages.OrderBy(p => p.SortOrder).Select(p => new
+            render.Id, render.Name, render.ReportType, render.CoverImage, render.ConfigJson,
+            Pages = render.Pages.Select(p => new
             {
-                p.Id, p.Title, p.SortOrder, p.ConfigJson,
-                Items = p.Items.OrderBy(i => i.SortOrder).Select(i => new
-                {
-                    i.Id, i.ItemType, i.ChartId, i.PanelId, i.TextContent,
-                    i.ImageUrl, i.LayoutJson, i.StyleJson, i.ConfigJson
-                })
+                p.Id, p.Title, SortOrder = order++, p.ConfigJson, p.Items
             })
         };
     }
@@ -325,7 +319,10 @@ public class PortalController : ControllerBase
         {
             "chart" => publish.ObjectId == chartId,
             "panel" => await _db.PanelItems.AnyAsync(i => i.PanelId == publish.ObjectId && i.ChartId == chartId),
-            "report" => await _db.ReportItems.AnyAsync(i => i.Page!.ReportId == publish.ObjectId && i.ChartId == chartId),
+            "report" => await _db.ReportItems.AnyAsync(i => i.Page!.ReportId == publish.ObjectId && i.ChartId == chartId)
+                // 报表里的面板引用：被引用面板的子项图表也属于这份报表
+                || await _db.ReportItems.AnyAsync(ri => ri.Page!.ReportId == publish.ObjectId && ri.PanelId != null
+                    && _db.PanelItems.Any(pi => pi.PanelId == ri.PanelId && pi.ChartId == chartId)),
             _ => false
         };
         if (!belongs)
