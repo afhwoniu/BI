@@ -13,8 +13,9 @@ import {
   type PanelItem, type FilterRole, type PanelDevicesConfig
 } from '@/api/panel'
 import { viewByToken, queryByToken } from '@/api/menu'
-import { queryChart, type ChartQueryResult, type ChartParam, type FilterCondition } from '@/api/chart'
+import { queryChart, type ChartQueryResult, type ChartParam, type FilterCondition, type TableExportFormat } from '@/api/chart'
 import PanelCard from '@/components/panel/PanelCard.vue'
+import { downloadChartTable } from '@/components/chart/tableExport'
 import {
   getPanelGrid, normalizePanelLayout, gridAreaStyle, panelGridVars, resolveDeviceItems, type PanelDevice
 } from '@/components/panel/panelLayout'
@@ -286,6 +287,16 @@ function handleNavigate(spec: any, category: string) {
 function clearLinkage() {
   linkage.value = null
   applyFilters()
+}
+
+/**
+ * 导出表格卡片：带上当前的筛选、联动、下钻条件，导出的数据与页面上看到的完全一致（受同一个行级数据权限约束）。
+ * 发布令牌通道没有登录态，导出接口用不了，所以只在登录态下显示入口
+ */
+function exportTable(item: CanvasItem, format: TableExportFormat) {
+  if (!item.chartId) return
+  const { params, filters, specOverride } = buildQueryPayload(item)
+  downloadChartTable(item.chartId, format, item.chartName || '表格', { params, filters, specJson: specOverride })
 }
 
 const linkageLabel = computed(() => {
@@ -578,11 +589,14 @@ defineExpose({
           :pixel-ratio="pixelRatio"
           :title="item.chartName"
           :chart-type="item.chartType"
+          :chart-id="item.chartId"
+          :exportable="!isTokenMode"
           :result="results.get(item.i) || null"
           :spec="item.spec"
           :pending="pendingHints.get(item.i) || []"
           :hints="skipHints.get(item.i) || []"
           @chart-click="(p: any) => handleChartClick(item.i, p)"
+          @export="(f: TableExportFormat) => exportTable(item, f)"
         >
           <template v-if="drillCrumbTags(item).length" #header-extra>
             <div class="drill-crumbs">

@@ -48,6 +48,60 @@ public class ChartQueryPlan
 
     /// <summary>TopN 生效行数</summary>
     public int TopNRows { get; set; }
+
+    // ---------- 表格（图表类型 table）：多维查询与补充重算所需的信息 ----------
+
+    /// <summary>进入查询的行维度（已过白名单；表格最多 3 个，其余图表 1 个）</summary>
+    public List<ChartSpecDimension> TableDims { get; set; } = new();
+
+    /// <summary>行维度的查询表达式（与 TableDims 一一对应）</summary>
+    public List<string> DimExprs { get; set; } = new();
+
+    /// <summary>系列维度（交叉表格的列维度）的输出列名；无则 null</summary>
+    public string? SeriesField { get; set; }
+
+    /// <summary>系列维度的查询表达式；无则 null</summary>
+    public string? SeriesExpr { get; set; }
+
+    /// <summary>进入查询的度量（被跳过的不在其中；全部失效时是补上的"记录数"）</summary>
+    public List<ChartSpecMeasure> TableMeasures { get; set; } = new();
+
+    /// <summary>度量的输出别名（已去重，与 TableMeasures 一一对应）</summary>
+    public List<string> MeasureAliases { get; set; } = new();
+
+    /// <summary>度量的 SELECT 片段（AGG AS 别名，与 MeasureAliases 一一对应）</summary>
+    public List<string> MeasureParts { get; set; } = new();
+
+    /// <summary>带 WHERE 的内层查询（SELECT * FROM (数据集) AS t WHERE …）：表格的重算查询复用同一份筛选（含行级权限）</summary>
+    public string FilteredSql { get; set; } = string.Empty;
+
+    /// <summary>WHERE 参数的快照：主查询执行后参数值可能被同环比平移改写，补充查询必须用原始值</summary>
+    public List<BusinessSqlParam> ParamSnapshot { get; set; } = new();
+
+    /// <summary>表格的补充查询（小计 / 行合计 / 合计的重算；只在含非可加度量且未启用 TOP N 时生成）</summary>
+    public List<ChartTableQuery> TableQueries { get; set; } = new();
+}
+
+/// <summary>表格的补充重算查询</summary>
+public class ChartTableQuery
+{
+    /// <summary>subtotal 分组小计（Level = 分组深度）/ rowtotal 交叉表行合计 / total 合计 / columntotal 交叉表各列合计 / overflow 交叉表"其他"列</summary>
+    public string Kind { get; set; } = string.Empty;
+
+    /// <summary>subtotal：分组深度（按前 Level 个行维度分组）；rowtotal / overflow：行维度个数；其余 0</summary>
+    public int Level { get; set; }
+
+    public string Sql { get; set; } = string.Empty;
+
+    public List<BusinessSqlParam> Parameters { get; set; } = new();
+
+    public ChartTableQuery(string kind, int level, string sql, List<BusinessSqlParam> parameters)
+    {
+        Kind = kind;
+        Level = level;
+        Sql = sql;
+        Parameters = parameters;
+    }
 }
 
 /// <summary>日期范围（来自外部筛选的 between / >=+<= 组合）</summary>
@@ -80,11 +134,19 @@ public class KpiCompareResult
 public static class ChartQueryEngine
 {
     private const int MaxSeries = 12;
+    /// <summary>表格类型支持的行维度上限（其余图表 1 个）</summary>
+    public const int MaxTableDims = 3;
+    /// <summary>交叉表格列维度（系列维度）取值上限</summary>
+    public const int MaxPivotColumns = 60;
     private const string OtherLabel = "其他";
     private const string TotalLabel = "合计";
 
     private static readonly HashSet<string> AllowedAggs = new(StringComparer.OrdinalIgnoreCase)
         { "sum", "count", "count_distinct", "avg", "max", "min" };
+
+    /// <summary>图表类型是否为表格（表格走多维查询）</summary>
+    public static bool IsTableType(string? chartType)
+        => string.Equals(chartType, "table", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// 生成查询计划。
@@ -94,10 +156,11 @@ public static class ChartQueryEngine
     /// <param name="dbType">方言：postgres/sqlserver/mysql</param>
     /// <param name="externalFilters">外部筛选（面板筛选器/URL 参数等）</param>
     /// <param name="allowedFields">数据集输出列白名单（字段名+别名）</param>
+    /// <param name="chartType">图表类型；table 时行维度放开到 3 个并生成表格的补充查询</param>
     public static ChartQueryPlan BuildPlan(
         ChartSpecV2 spec, string baseSql, string dbType,
         List<ChartFilterSpec>? externalFilters, HashSet<string>? allowedFields,
-        long? userId = null, long? chartId = null, long datasourceId = 0)
+        long? userId = null, long? chartId = null, long datasourceId = 0, string? chartType = null)
     {
         var plan = new ChartQueryPlan();
         var dialect = BusinessDbConnectionFactory.NormalizeType(dbType);
@@ -105,12 +168,28 @@ public static class ChartQueryEngine
         var paramIndex = 0;
 
         // ---------- 维度 ----------
-        var dim = spec.Dimensions.FirstOrDefault();
-        if (dim != null && !IsAcceptableField(dim.Field, allowedFields))
+        // 只看前 maxDims 个位置上的维度（位置靠后的不顶替失效的）：其余图表 1 个，表格 1-3 个
+        var tableMode = IsTableType(chartType);
+        var maxDims = tableMode ? MaxTableDims : 1;
+        var dims = new List<ChartSpecDimension>();
+        for (var i = 0; i < spec.Dimensions.Count; i++)
         {
-            plan.Skipped.Add($"维度 \"{dim.Field}\" 不在数据集字段白名单中，已忽略");
-            dim = null;
+            if (i >= maxDims)
+            {
+                plan.Skipped.Add(tableMode
+                    ? $"表格最多支持 {MaxTableDims} 个行维度，多余的 {spec.Dimensions.Count - maxDims} 个维度已忽略"
+                    : $"当前仅支持 1 个行维度，多余的 {spec.Dimensions.Count - 1} 个维度已忽略");
+                break;
+            }
+            var d = spec.Dimensions[i];
+            if (!IsAcceptableField(d.Field, allowedFields))
+            {
+                plan.Skipped.Add($"维度 \"{d.Field}\" 不在数据集字段白名单中，已忽略");
+                continue;
+            }
+            dims.Add(d);
         }
+        var dim = dims.FirstOrDefault();
 
         var seriesDim = spec.SeriesDimension;
         if (seriesDim != null && !IsAcceptableField(seriesDim.Field, allowedFields))
@@ -123,13 +202,12 @@ public static class ChartQueryEngine
             plan.Skipped.Add("系列维度需要至少一个行维度，已忽略");
             seriesDim = null;
         }
-        if (spec.Dimensions.Count > 1)
-            plan.Skipped.Add($"当前仅支持 1 个行维度，多余的 {spec.Dimensions.Count - 1} 个维度已忽略");
 
         // ---------- 度量 ----------
         // 先收集普通度量的聚合片段（公式度量引用它们的聚合 SQL），再展开公式度量
         var measureParts = new List<string>();   // SQL 片段
         var measureAliases = new List<string>(); // 输出别名（合法标识符）
+        var measureDefs = new List<ChartSpecMeasure>(); // 与 measureAliases 一一对应的度量定义
         var formulaMeasures = new List<ChartSpecMeasure>();
         foreach (var m in spec.Measures)
         {
@@ -157,6 +235,7 @@ public static class ChartQueryEngine
 
             var alias = ResolveAlias(m, measureAliases);
             measureAliases.Add(alias);
+            measureDefs.Add(m);
             measureParts.Add(BuildAggSql(m, alias));
         }
 
@@ -172,6 +251,7 @@ public static class ChartQueryEngine
             }
             var alias = ResolveAlias(m, measureAliases);
             measureAliases.Add(alias);
+            measureDefs.Add(m);
             measureParts.Add($"{expanded} AS {alias}");
         }
 
@@ -182,9 +262,16 @@ public static class ChartQueryEngine
             var fallback = new ChartSpecMeasure { Field = "*", Alias = "记录数", Agg = "count" };
             var fallbackAlias = ResolveAlias(fallback, measureAliases);
             measureAliases.Add(fallbackAlias);
+            measureDefs.Add(fallback);
             measureParts.Add(BuildAggSql(fallback, fallbackAlias));
             plan.Skipped.Add("没有可用的度量，已退化为按维度计数（COUNT(*)）");
         }
+
+        // 表格模型要按"实际进了查询的维度和度量"来建（被跳过的不占位置）
+        plan.TableDims = dims;
+        plan.TableMeasures = measureDefs;
+        plan.MeasureAliases = measureAliases;
+        plan.MeasureParts = measureParts;
 
         // ---------- WHERE（图表预筛选 + 外部筛选，参数化） ----------
         // 与同环比日期字段同名的筛选视为"期间范围"，不进 WHERE：
@@ -272,6 +359,10 @@ public static class ChartQueryEngine
         var inner = $"SELECT * FROM ({baseSql.Trim().TrimEnd(';')}) AS t";
         if (whereParts.Count > 0)
             inner += $" WHERE {string.Join(" AND ", whereParts)}";
+        plan.FilteredSql = inner;
+        plan.ParamSnapshot = parameters.Select(p => new BusinessSqlParam(p.Name, p.Value)).ToList();
+        plan.SeriesField = seriesDim?.Field;
+        plan.SeriesExpr = seriesDim == null ? null : DateGrainExpr(seriesDim.Field, seriesDim.Granularity, dialect);
 
         if (dim == null && measureParts.Count == 0)
         {
@@ -294,15 +385,25 @@ public static class ChartQueryEngine
             return plan;
         }
 
-        var dimExpr = DateGrainExpr(dim.Field, dim.Granularity, dialect);
-        var selectParts = new List<string> { $"{dimExpr} AS {dim.Field}" };
-        var groupParts = new List<string> { dimExpr };
+        // 行维度各占一列（表格 1-3 个，其余图表 1 个），其后是系列列、度量列
+        var dimExprs = new List<string>();
+        foreach (var d in dims)
+            dimExprs.Add(DateGrainExpr(d.Field, d.Granularity, dialect));
+        plan.DimExprs = dimExprs;
+
+        var selectParts = new List<string>();
+        var groupParts = new List<string>();
+        for (var i = 0; i < dims.Count; i++)
+        {
+            selectParts.Add($"{dimExprs[i]} AS {dims[i].Field}");
+            groupParts.Add(dimExprs[i]);
+        }
 
         if (seriesDim != null)
         {
-            var sExpr = DateGrainExpr(seriesDim.Field, seriesDim.Granularity, dialect);
-            selectParts.Add($"{sExpr} AS {seriesDim.Field}");
-            groupParts.Add(sExpr);
+            var seriesExpr = plan.SeriesExpr!;
+            selectParts.Add($"{seriesExpr} AS {seriesDim.Field}");
+            groupParts.Add(seriesExpr);
             plan.HasSeriesSplit = true;
             if (spec.TopN is { Enabled: true, ShowOther: true })
                 plan.Skipped.Add("启用系列维度时 TOP N 不做\"其他\"合并（其余分组直接丢弃）");
@@ -319,7 +420,8 @@ public static class ChartQueryEngine
         var sort = spec.Sort;
         var explicitField = !string.IsNullOrWhiteSpace(sort?.Field);
         var dir = SqlIdentifier.SanitizeOrderDirection(sort?.Dir) ?? "DESC";
-        var ordinal = ResolveSortOrdinal(sort?.Field, dim.Field, measureAliases, seriesDim != null ? 2 : 1);
+        var leadColumns = dims.Count + (seriesDim != null ? 1 : 0);
+        var ordinal = ResolveSortOrdinal(sort?.Field, dims.Select(d => d.Field), measureAliases, leadColumns);
         if (!explicitField && HasGrain(dim))
         {
             ordinal = 1;
@@ -328,7 +430,7 @@ public static class ChartQueryEngine
         plan.SortOrdinal = ordinal;
         plan.SortDir = dir;
 
-        var orderBy = BuildOrderBy(ordinal, dir, seriesDim != null);
+        var orderBy = BuildOrderBy(ordinal, dir, seriesDim != null, dims.Count);
         var orderedInner = ordinal > 0
             ? $"{innerWithGroup} {orderBy}"
             : innerWithGroup;
@@ -370,8 +472,90 @@ public static class ChartQueryEngine
             plan.MainSql = orderedInner;
         }
 
+        // ---------- 表格：小计 / 行合计 / 合计的重算查询 ----------
+        // 求和、计数可以直接把下级相加；平均、去重计数、最大最小、公式度量必须回到库里按分组级别重新聚合
+        if (tableMode)
+            BuildTableQueries(spec, dims, seriesDim, inner, plan);
+
         plan.Parameters = parameters;
         return plan;
+    }
+
+    /// <summary>
+    /// 生成表格在计划阶段就能确定的补充查询：分组小计（按前 Level 个行维度）、交叉表的行合计（按全部行维度）、合计。
+    /// 只在含非可加度量且未启用 TOP N 时生成——TOP N 截断后的小计/合计只按显示出来的数据在内存里加总。
+    /// </summary>
+    private static void BuildTableQueries(
+        ChartSpecV2 spec, List<ChartSpecDimension> dims, ChartSpecDimension? seriesDim,
+        string inner, ChartQueryPlan plan)
+    {
+        if (spec.TopN is { Enabled: true }) return;
+        if (plan.TableMeasures.All(IsAdditiveMeasure)) return;
+
+        var cfg = spec.Table ?? new ChartSpecTable();
+        var mode = ChartSpecTable.NormalizeMode(cfg.Mode);
+        var isPivot = mode == "pivot" && seriesDim != null;
+        string DimSelect(int count) => string.Join(", ", dims.Take(count).Select((d, i) => $"{plan.DimExprs[i]} AS {d.Field}"));
+        string DimGroup(int count) => string.Join(", ", plan.DimExprs.Take(count));
+        var measures = string.Join(", ", plan.MeasureParts);
+
+        if (mode == "group" && cfg.ShowSubtotal && dims.Count >= 2)
+        {
+            for (var level = 1; level < dims.Count; level++)
+                plan.TableQueries.Add(new ChartTableQuery("subtotal", level,
+                    $"SELECT {DimSelect(level)}, {measures} FROM ({inner}) AS t GROUP BY {DimGroup(level)}",
+                    plan.ParamSnapshot));
+        }
+        if (isPivot && cfg.ShowRowTotal)
+            plan.TableQueries.Add(new ChartTableQuery("rowtotal", dims.Count,
+                $"SELECT {DimSelect(dims.Count)}, {measures} FROM ({inner}) AS t GROUP BY {DimGroup(dims.Count)}",
+                plan.ParamSnapshot));
+        if (cfg.ShowTotal)
+            plan.TableQueries.Add(new ChartTableQuery("total", 0,
+                $"SELECT {measures} FROM ({inner}) AS t",
+                plan.ParamSnapshot));
+    }
+
+    /// <summary>
+    /// 交叉表的列维度取值超过上限时，其余取值并成"其他"列。可加度量在内存里相加即可；
+    /// 含非可加度量时要回到库里重算：按行维度 + "是否在保留的取值里"分组，各列的合计同理。
+    /// </summary>
+    /// <param name="keptSeries">保留下来的列维度取值（原始值，按出现顺序）</param>
+    public static List<ChartTableQuery> BuildPivotTableQueries(ChartQueryPlan plan, IReadOnlyList<object> keptSeries)
+    {
+        var result = new List<ChartTableQuery>();
+        if (plan.SeriesExpr == null || keptSeries.Count == 0) return result;
+
+        var parameters = new List<BusinessSqlParam>(plan.ParamSnapshot);
+        var names = new List<string>();
+        for (var i = 0; i < keptSeries.Count; i++)
+        {
+            var name = $"@ov{i}";
+            parameters.Add(new BusinessSqlParam(name, keptSeries[i]));
+            names.Add(name);
+        }
+        // 比较的是列的原始值：取值可能来自带粒度的表达式（已是字符串），也可能是原始列（数字、日期）
+        var expr = plan.SeriesExpr;
+        var bucket = $"CASE WHEN {expr} IN ({string.Join(", ", names)}) THEN {expr} ELSE '{OtherLabel}' END";
+        var dims = plan.TableDims;
+        string DimSelect() => string.Join(", ", dims.Select((d, i) => $"{plan.DimExprs[i]} AS {d.Field}"));
+        string DimGroup() => string.Join(", ", plan.DimExprs);
+        var measures = string.Join(", ", plan.MeasureParts);
+
+        result.Add(new ChartTableQuery("overflow", dims.Count,
+            $"SELECT {DimSelect()}, {bucket} AS {plan.SeriesField}, {measures} FROM ({plan.FilteredSql}) AS t GROUP BY {DimGroup()}, {bucket}",
+            parameters));
+        result.Add(new ChartTableQuery("columntotal", 0,
+            $"SELECT {bucket} AS {plan.SeriesField}, {measures} FROM ({plan.FilteredSql}) AS t GROUP BY {bucket}",
+            parameters.ToList()));
+        return result;
+    }
+
+    /// <summary>度量能否通过把下级分组的值相加得到小计/合计（求和、计数可以；平均、去重、最大最小、公式不行）</summary>
+    public static bool IsAdditiveMeasure(ChartSpecMeasure m)
+    {
+        var agg = (m.Agg ?? "sum").Trim().ToLowerInvariant();
+        return agg is "sum" or "count";
     }
 
     /// <summary>
@@ -781,10 +965,12 @@ public static class ChartQueryEngine
     private static string MeasureAliasOrFirst(ChartSpecV2 spec)
         => spec.Measures.Count > 0 ? MeasureAlias(spec.Measures[0]) : "数值";
 
-    private static int ResolveSortOrdinal(string? sortField, string dimField, List<string> measureAliases, int seriesOffset)
+    /// <param name="dimFields">行维度的输出列名（按任意一个维度排序都落在第 1 列）</param>
+    /// <param name="leadColumns">维度列与系列列的总数（其后是第 1 个度量）</param>
+    private static int ResolveSortOrdinal(string? sortField, IEnumerable<string> dimFields, List<string> measureAliases, int leadColumns)
     {
-        // 列序：维度(1)、[系列(2)]、度量…；seriesOffset = 系列列之后第一个度量的序号
-        var firstMeasure = 1 + seriesOffset;
+        // 列序：维度(1..n)、[系列]、度量…；leadColumns = 度量之前有多少列
+        var firstMeasure = 1 + leadColumns;
         if (string.IsNullOrWhiteSpace(sortField) || sortField == "measure")
             return firstMeasure; // 第一个度量列
         if (sortField == "dimension") return 1;
@@ -792,20 +978,22 @@ public static class ChartQueryEngine
         for (int i = 0; i < measureAliases.Count; i++)
             if (string.Equals(measureAliases[i], sortField, StringComparison.OrdinalIgnoreCase))
                 return firstMeasure + i;
-        if (string.Equals(sortField, dimField, StringComparison.OrdinalIgnoreCase))
+        if (dimFields.Any(f => string.Equals(f, sortField, StringComparison.OrdinalIgnoreCase)))
             return 1;
         return firstMeasure; // 缺省按第一个度量
     }
 
     /// <summary>
     /// ORDER BY 子句。只按度量排序时数值相同的类别没有确定的先后（数据库每次返回的并列顺序可能不同，
-    /// TOP N 截断与"其他"合并都会跟着变），所以补上维度列、系列列作为次序键，方向与主排序一致。
+    /// TOP N 截断与"其他"合并都会跟着变），所以补上各维度列、系列列作为次序键，方向与主排序一致。
     /// </summary>
-    private static string BuildOrderBy(int ordinal, string dir, bool hasSeries)
+    private static string BuildOrderBy(int ordinal, string dir, bool hasSeries, int dimCount)
     {
         var parts = new List<string> { $"{ordinal} {dir}" };
-        if (ordinal != 1) parts.Add($"1 {dir}");
-        if (hasSeries && ordinal != 2) parts.Add($"2 {dir}");
+        for (var col = 1; col <= dimCount; col++)
+            if (col != ordinal) parts.Add($"{col} {dir}");
+        var seriesCol = dimCount + 1;
+        if (hasSeries && seriesCol != ordinal) parts.Add($"{seriesCol} {dir}");
         return "ORDER BY " + string.Join(", ", parts);
     }
 

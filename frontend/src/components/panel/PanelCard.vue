@@ -8,7 +8,8 @@
  *  - screen 大屏卡片（支持 tech / plain / glow 三种边框样式，深浅色均可）
  */
 import { computed } from 'vue'
-import type { ChartQueryResult } from '@/api/chart'
+import { Download } from '@element-plus/icons-vue'
+import type { ChartQueryResult, TableExportFormat } from '@/api/chart'
 import ChartRenderer from '@/components/chart/ChartRenderer.vue'
 
 const props = withDefaults(defineProps<{
@@ -36,6 +37,10 @@ const props = withDefaults(defineProps<{
   editable?: boolean
   /** 编辑模式下已锁定位置：不再提示可拖动 */
   locked?: boolean
+  /** 图表的 id：导出表格用 */
+  chartId?: number | null
+  /** 表格卡片右上角显示「导出 Excel / CSV」（仅已保存的表格图表） */
+  exportable?: boolean
 }>(), {
   spec: null,
   pending: () => [],
@@ -47,15 +52,24 @@ const props = withDefaults(defineProps<{
   cardStyle: 'tech',
   pixelRatio: 0,
   editable: false,
-  locked: false
+  locked: false,
+  chartId: null,
+  exportable: false
 })
 
 const emit = defineEmits<{
   (e: 'chart-click', payload: { category: string; seriesName: string; value: any; dataIndex: number }): void
+  /** 导出表格：由 PanelViewer 带上当前的筛选、联动条件去调导出接口 */
+  (e: 'export', format: TableExportFormat, title: string): void
 }>()
 
 const isDark = computed(() => (props.dark !== undefined ? props.dark : props.variant === 'screen'))
 const cardVars = computed(() => ({ '--accent': props.accent || '#00d4ff' }))
+// 导出按已保存的图表查询：还没保存的图表没有 id；必填筛选器没给值时没有数据可导出
+const canExport = computed(() =>
+  props.exportable && props.chartType === 'table' && !!props.chartId && !!props.result?.table && props.pending.length === 0
+)
+const onExportCommand = (format: string) => emit('export', format as TableExportFormat, props.title)
 </script>
 
 <template>
@@ -71,6 +85,18 @@ const cardVars = computed(() => ({ '--accent': props.accent || '#00d4ff' }))
         <span class="panel-card__title" :title="title">{{ title }}</span>
         <span v-if="pending.length" class="panel-card__pending">请选择：{{ pending.join('、') }}</span>
         <span v-else-if="hints.length" class="panel-card__hint" :title="hints.join('；')">{{ hints[0] }}</span>
+        <!-- 导出入口放在标题行最右；阻止冒泡，编辑模式下头部是拖动区域 -->
+        <span v-if="canExport" class="panel-card__export" @click.stop>
+          <el-dropdown trigger="click" @command="onExportCommand">
+            <el-button link size="small" :icon="Download" class="panel-card__export-btn" title="导出当前看到的表格（Excel / CSV）">导出</el-button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item command="xlsx">导出 Excel</el-dropdown-item>
+                <el-dropdown-item command="csv">导出 CSV</el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
+        </span>
       </div>
       <slot name="header-extra" />
     </template>
@@ -102,6 +128,17 @@ const cardVars = computed(() => ({ '--accent': props.accent || '#00d4ff' }))
       <span class="panel-card__title" :title="title">{{ title }}</span>
       <span v-if="pending.length" class="panel-card__pending">请选择：{{ pending.join('、') }}</span>
       <span v-else-if="hints.length" class="panel-card__hint" :title="hints.join('；')">{{ hints[0] }}</span>
+      <span v-if="canExport" class="panel-card__export" @click.stop>
+        <el-dropdown trigger="click" @command="onExportCommand">
+          <el-button link size="small" :icon="Download" class="panel-card__export-btn" title="导出当前看到的表格（Excel / CSV）">导出</el-button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item command="xlsx">导出 Excel</el-dropdown-item>
+              <el-dropdown-item command="csv">导出 CSV</el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
+      </span>
     </div>
     <div v-if="pending.length" class="panel-card__pending-box">
       <el-empty :image-size="60" :description="`请选择${pending.join('、')}后再查看`" />
@@ -186,6 +223,25 @@ const cardVars = computed(() => ({ '--accent': props.accent || '#00d4ff' }))
   display: flex;
   align-items: center;
   justify-content: center;
+}
+/* 导出入口：在标题行最右（auto 外边距吸收剩余宽度，提示文字仍挨着标题），颜色跟着卡片主题走 */
+.panel-card__export {
+  flex-shrink: 0;
+  margin-left: auto;
+  line-height: 1;
+}
+.panel-card__export-btn {
+  color: #909399;
+}
+.panel-card__export-btn:hover {
+  color: #409eff;
+}
+.panel-card.is-dark .panel-card__export-btn,
+.panel-card--screen .panel-card__export-btn {
+  color: #cbd5e1;
+}
+.panel-card--screen.is-light .panel-card__export-btn {
+  color: #909399;
 }
 .panel-card__body {
   flex: 1;

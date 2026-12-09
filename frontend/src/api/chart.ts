@@ -99,6 +99,133 @@ export interface ChartQueryResult {
   pendingParams?: string[] | null
   /** 数据集的"角色 → 字段"映射（阶段6 点击联动把维度字段翻译成语义角色，跨数据集联动） */
   paramMap?: Record<string, string> | null
+  /** 表格模型（图表类型为 table 时返回）：列、行、小计合计、合并信息；没有度量时为空 */
+  table?: ChartTableResult | null
+}
+
+/** 度量的数值格式 */
+export interface ChartSpecFormat {
+  /** number=数值, percent=百分比 */
+  type?: string | null
+  /** 小数位（0-4）；空 = 自动（最多 2 位） */
+  decimals?: number | null
+  /** 单位后缀（如 "万元"） */
+  unit?: string | null
+}
+
+/** 表格的一列 */
+export interface ChartTableColumn {
+  /** 行维度 dim:序号；度量 = 输出别名；交叉表 = 别名␁列取值；序号列 rownum */
+  key: string
+  label: string
+  /** 上级表头分组名（空 = 没有上级，单层表头） */
+  group?: string | null
+  /** dim 行维度 / measure 度量 / other 交叉表并入的"其他" / rowtotal 交叉表的行合计 / rownum 序号 */
+  kind: string
+  /** 度量在图表定义里的别名（列设置、条件格式按它对应） */
+  measureKey?: string | null
+  format?: ChartSpecFormat | null
+  /** 能由下级相加得到小计/合计（求和、计数） */
+  additive?: boolean
+  hidden?: boolean
+  /** left / right / center；空：度量右对齐、其余左对齐 */
+  align?: string | null
+  /** 列宽（像素） */
+  width?: number | null
+}
+
+export interface ChartTableCell {
+  /** 所在列在 columns 里的序号；被上方纵向合并覆盖的位置不占位 */
+  col: number
+  key: string
+  value: any
+  rowSpan: number
+  colSpan: number
+  /** 静态文字（"小计"/"合计"），不是数据 */
+  isLabel: boolean
+}
+
+export interface ChartTableRow {
+  /** data 数据 / subtotal 小计 / total 合计 */
+  kind: string
+  /** 小计的分组深度 */
+  level: number
+  cells: ChartTableCell[]
+  /** 第一个行维度的取值（点击联动用）；小计、合计行没有 */
+  category?: string | null
+}
+
+/** 表格模型：后端按图表定义建好，页面渲染与 Excel/CSV 导出共用同一份 */
+export interface ChartTableResult {
+  /** matrix 基本表-矩阵 / split 基本表-分体 / group 分组表格 / pivot 交叉表格（条件不满足时已回落成 matrix） */
+  mode: string
+  columns: ChartTableColumn[]
+  rows: ChartTableRow[]
+  /** 需要告知用户的说明（如列维度取值过多已并入"其他"） */
+  notice?: string | null
+  /** 数据行数（不含小计、合计） */
+  dataRowCount: number
+  zebra?: boolean
+}
+
+/** 表格的列设置（按度量别名；交叉表里作用于该度量的各个列） */
+export interface TableSpecColumn {
+  key: string
+  /** 上级表头分组名：相邻的、分组名相同的列合并成一个上级表头 */
+  group?: string | null
+  hidden?: boolean
+  /** 列宽（像素），空 = 自动 */
+  width?: number | null
+  align?: string | null
+}
+
+/** 表格的条件格式 */
+export interface TableSpecRule {
+  /** 度量别名 */
+  key: string
+  /** dataBar 数据条 / colorScale 色阶 / highlight 阈值高亮 */
+  type?: string
+  /** 数据条、色阶的主色；高亮时的文字颜色 */
+  color?: string | null
+  /** 高亮的比较方式：> >= < <= = != between */
+  operator?: string | null
+  /** 高亮的阈值（between 时是下限） */
+  value?: number | null
+  /** 高亮 between 的上限 */
+  value2?: number | null
+  /** 色阶的浅端颜色；高亮时的背景色 */
+  bgColor?: string | null
+}
+
+/** 图表定义里的表格配置（图表类型为 table 时生效） */
+export interface ChartSpecTable {
+  mode?: string
+  showTotal?: boolean
+  showSubtotal?: boolean
+  zebra?: boolean
+  maxColumns?: number
+  showRowTotal?: boolean
+  showRowNumber?: boolean
+  columns?: TableSpecColumn[]
+  rules?: TableSpecRule[]
+}
+
+export type TableExportFormat = 'xlsx' | 'csv'
+
+/** 导出表格：带上当前生效的参数、筛选，导出的数据与页面看到的一致（受行级数据权限约束） */
+export interface ChartExportParams {
+  format: TableExportFormat
+  params?: ChartParam[]
+  filters?: FilterCondition[]
+  /** 定义覆盖（下钻后导出当前看到的那张表） */
+  specJson?: string
+}
+
+export interface ChartExportPreviewParams extends ChartExportParams {
+  datasetId: number
+  specJson: string
+  /** 文件名（不含扩展名） */
+  title?: string
 }
 
 /** 图表明细（阶段6 查看明细） */
@@ -117,6 +244,8 @@ export interface ChartPreviewDto {
   specJson: string
   filters?: FilterCondition[]
   params?: ChartParam[]
+  /** 图表类型（设计器里正在用的类型）：表格类型才按多个行维度查询 */
+  chartType?: string
 }
 
 export interface ChartUsage {
@@ -179,4 +308,14 @@ export function assignChartCategory(ids: number[], category?: string | null) {
 // 分类改名：该分类下的图表全部改到新名称
 export function renameChartCategory(from: string, to: string) {
   return request.put<boolean>('/chart/category/rename', { from, to }, { skipErrorToast: true })
+}
+
+// 导出已保存的表格（Excel / CSV）：文件在响应的 data 里，用 components/chart/tableExport.ts 下载
+export function exportChart(id: number, data: ChartExportParams) {
+  return request.download(`/chart/${id}/export`, data)
+}
+
+// 导出设计器里还没保存的表格草稿（所见即所得）
+export function exportChartPreview(data: ChartExportPreviewParams) {
+  return request.download('/chart/export-preview', data)
 }

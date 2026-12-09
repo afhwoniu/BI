@@ -1,4 +1,4 @@
-import axios, { type AxiosRequestConfig } from 'axios'
+import axios, { type AxiosRequestConfig, type AxiosResponse } from 'axios'
 import { ElMessage } from 'element-plus'
 import { useUserStore } from '@/stores/user'
 import router from '@/router'
@@ -37,8 +37,19 @@ instance.interceptors.request.use(
 
 // 响应拦截器
 instance.interceptors.response.use(
-  (response) => response.data,
-  (error) => {
+  (response) => {
+    // 文件下载：把完整响应交给调用方（文件名在响应头里）
+    if (response.config.responseType === 'blob') return response
+    return response.data
+  },
+  async (error) => {
+    // 文件下载失败时，后端返回的仍是 JSON（包在二进制里）：解开，下面才能读出原因
+    if (error.response?.data instanceof Blob) {
+      try {
+        const text = await error.response.data.text()
+        error.response.data = text ? JSON.parse(text) : {}
+      } catch { /* 不是 JSON（如网关的错误页）：保持原样 */ }
+    }
     // 调用方自行处理失败（如降级为本地生效）时不弹通用提示；登录过期仍走统一登出
     if (error.config?.skipErrorToast && error.response?.status !== 401) {
       return Promise.reject(error)
@@ -81,7 +92,38 @@ const request = {
   },
   delete<T = any>(url: string, config?: AxiosRequestConfig): Promise<ApiResponse<T>> {
     return instance.delete(url, config)
+  },
+  /**
+   * 文件下载：返回完整响应（文件在 data 里，文件名在响应头里），配合 saveDownload 使用。
+   * 失败不弹全局提示，由调用方读出后端返回的原因
+   */
+  download(url: string, data?: any, config?: AxiosRequestConfig): Promise<AxiosResponse<Blob>> {
+    return instance.post(url, data, { ...config, responseType: 'blob', skipErrorToast: true, timeout: 120000 })
   }
+}
+
+/**
+ * 把下载响应存成文件。文件名取响应头 Content-Disposition 里的（后端按 UTF-8 编码），
+ * 取不到或为空时用 fallbackName
+ */
+export function saveDownload(response: AxiosResponse<Blob>, fallbackName: string) {
+  const disposition: string = response.headers?.['content-disposition'] || ''
+  // filename*=UTF-8''%E7%A7%91...；老的写法只有 filename=...
+  const star = /filename\*\s*=\s*[^']*'[^']*'([^;]+)/i.exec(disposition)
+  const plain = /filename\s*=\s*"?([^";]+)"?/i.exec(disposition)
+  let name = ''
+  if (star) {
+    try { name = decodeURIComponent(star[1]) } catch { name = star[1] }
+  } else if (plain) name = plain[1]
+  const safe = (name || '').replace(/[\\/:*?"<>|]/g, '').trim()
+  const url = URL.createObjectURL(response.data)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = safe || fallbackName
+  document.body.appendChild(link)
+  link.click()
+  document.body.removeChild(link)
+  URL.revokeObjectURL(url)
 }
 
 export default request

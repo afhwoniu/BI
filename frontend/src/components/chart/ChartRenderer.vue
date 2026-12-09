@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { ref, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 import * as echarts from 'echarts'
 import type { ChartQueryResult, SeriesData } from '@/api/chart'
+import TableChart from './TableChart.vue'
 
 /** 图表类型（v2） */
 export type ChartTypeV2 =
@@ -46,6 +47,12 @@ function resolveColors(): string[] {
 
 const textColor = () => (props.dark ? '#ccc' : '#606266')
 const axisColor = () => (props.dark ? '#666' : '#dcdfe6')
+// 表格由 TableChart 组件渲染（四种形态、合并单元格、条件格式），不经过 ECharts
+const isTable = computed(() => String(props.type) === 'table')
+
+function onTableClick(payload: { category: string; seriesName: string; value: any; dataIndex: number }) {
+  emit('chart-click', payload)
+}
 
 // ---------- 数值格式 ----------
 
@@ -160,7 +167,7 @@ function buildOption(): echarts.EChartsOption | null {
 
   // 表格
   if (type === 'table') {
-    return null // 表格走 HTML 分支
+    return null // 不经过这里：表格由模板里的 TableChart 渲染
   }
 
   const { categories, series, yoySeries, momSeries } = orderedResult(r, type)
@@ -317,28 +324,6 @@ function maxOf(series: SeriesData[]): number {
   return max || 100
 }
 
-function tableHtml(): string {
-  const r = props.result
-  if (!r) return ''
-  const { categories: rows, series } = orderedResult(r, 'table')
-  const cols = (series || []).map(s => s.name)
-  let html = '<table class="cr-table"><thead><tr><th>' + (props.spec?.dimensions?.[0]?.alias || '分类') + '</th>'
-  for (const c of cols) html += `<th>${c}</th>`
-  html += '</tr></thead><tbody>'
-  rows.forEach((row, i) => {
-    html += `<tr><td>${row}</td>`
-    for (const s of series) html += `<td class="num">${formatValue(s.data[i], s.name)}</td>`
-    html += '</tr>'
-  })
-  if (r.kpi) {
-    html += `<tr class="summary"><td>合计</td>`
-    for (const s of series) html += `<td class="num">${formatValue(s.data.reduce((a: number, b: any) => a + (Number(b) || 0), 0), s.name)}</td>`
-    html += '</tr>'
-  }
-  html += '</tbody></table>'
-  return html
-}
-
 /** 估算文字宽度（像素）：汉字和全角符号按 1 个字号，数字、字母、符号按 0.58 个字号 */
 function estimateTextWidth(text: string, fontSize: number): number {
   let em = 0
@@ -433,30 +418,35 @@ function stopKpiObserver() {
   kpiResizeObserver = null
 }
 
+/** 释放 ECharts 实例：切到 HTML 渲染的类型（KPI、表格）或深浅色变化时重建前调用 */
+function disposeChart() {
+  chart?.dispose()
+  chart = null
+  resizeObserver?.disconnect()
+  resizeObserver = null
+  lastResult = null
+}
+
 function render() {
+  const type = String(props.type)
+  if (type === 'table') {
+    // 表格由模板里的 TableChart 渲染（容器不存在）；释放 ECharts 实例，否则它还挂着被移走的容器上
+    disposeChart()
+    stopKpiObserver()
+    return
+  }
+
   const el = containerRef.value
   if (!el) return
-  const type = String(props.type)
 
-  if (type === 'kpi' || type === 'table') {
-    // 切到 HTML 渲染的类型：释放 ECharts 实例，否则它还挂在被重写的容器上
-    if (chart) {
-      chart.dispose()
-      chart = null
-      resizeObserver?.disconnect()
-      resizeObserver = null
-      lastResult = null
+  if (type === 'kpi') {
+    disposeChart()
+    // 窗口或卡片变宽变窄（手机横竖屏切换）后按新宽度重算字号
+    if (!kpiResizeObserver) {
+      kpiResizeObserver = new ResizeObserver(scheduleRender)
+      kpiResizeObserver.observe(el)
     }
-    if (type === 'kpi') {
-      // 窗口或卡片变宽变窄（手机横竖屏切换）后按新宽度重算字号
-      if (!kpiResizeObserver) {
-        kpiResizeObserver = new ResizeObserver(scheduleRender)
-        kpiResizeObserver.observe(el)
-      }
-    } else {
-      stopKpiObserver()
-    }
-    el.innerHTML = type === 'kpi' ? kpiHtml() : tableHtml()
+    el.innerHTML = kpiHtml()
     return
   }
 
@@ -467,13 +457,7 @@ function render() {
 
   const effectiveDpr = props.pixelRatio > 0 ? Math.min(3, Math.max(1, Number(props.pixelRatio.toFixed(2)))) : undefined
   // 深浅色或绘制清晰度倍率变化时重建实例（ECharts 的 dark 主题与 devicePixelRatio 仅在 init 时生效）
-  if (chart && (lastDark !== !!props.dark || lastDpr !== (effectiveDpr || 0))) {
-    chart.dispose()
-    chart = null
-    resizeObserver?.disconnect()
-    resizeObserver = null
-    lastResult = null
-  }
+  if (chart && (lastDark !== !!props.dark || lastDpr !== (effectiveDpr || 0))) disposeChart()
 
   const styleOnly = !!chart && lastResult === props.result && lastType === type
   lastResult = props.result
@@ -537,8 +521,9 @@ defineExpose({
 </script>
 
 <template>
-  <div class="chart-renderer" :class="{ 'is-table': String(type) === 'table', 'is-dark': dark }" :style="{ height: typeof height === 'number' ? height + 'px' : height }">
-    <div ref="containerRef" class="cr-container"></div>
+  <div class="chart-renderer" :class="{ 'is-dark': dark }" :style="{ height: typeof height === 'number' ? height + 'px' : height }">
+    <TableChart v-if="isTable" :result="result" :spec="spec" :dark="dark" @chart-click="onTableClick" />
+    <div v-else ref="containerRef" class="cr-container"></div>
   </div>
 </template>
 
@@ -550,46 +535,5 @@ defineExpose({
 .cr-container {
   width: 100%;
   height: 100%;
-}
-/* 表格类型：行数多时在卡片内滚动，而不是被裁掉 */
-.chart-renderer.is-table .cr-container {
-  overflow: auto;
-}
-.cr-container :deep(table.cr-table) {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 13px;
-}
-.cr-container :deep(table.cr-table th) {
-  background: #f5f7fa;
-  padding: 8px 10px;
-  text-align: left;
-  border-bottom: 2px solid #e4e7ed;
-  white-space: nowrap;
-}
-.cr-container :deep(table.cr-table td) {
-  padding: 7px 10px;
-  border-bottom: 1px solid #ebeef5;
-}
-.cr-container :deep(table.cr-table td.num) {
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-}
-.cr-container :deep(table.cr-table tr.summary td) {
-  font-weight: 600;
-  background: #f5f7fa;
-}
-/* 深色（大屏）：表格是 HTML 画的，不跟 ECharts 的深色主题走，要单独换成浅色文字和表头 */
-.chart-renderer.is-dark :deep(table.cr-table th) {
-  background: rgba(0, 212, 255, 0.1);
-  color: #cfe9ff;
-  border-bottom-color: rgba(0, 212, 255, 0.3);
-}
-.chart-renderer.is-dark :deep(table.cr-table td) {
-  color: #dfe9f5;
-  border-bottom-color: rgba(255, 255, 255, 0.1);
-}
-.chart-renderer.is-dark :deep(table.cr-table tr.summary td) {
-  background: rgba(0, 212, 255, 0.08);
 }
 </style>

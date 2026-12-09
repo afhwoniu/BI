@@ -179,6 +179,37 @@ public class ChartQueryResult
 
     /// <summary>数据集的"角色 → 字段"映射（阶段6：点击联动据此把维度字段翻译成语义角色，跨数据集联动）</summary>
     public Dictionary<string, string>? ParamMap { get; set; }
+
+    /// <summary>表格模型（仅图表类型为 table 时返回；渲染器与导出共用）</summary>
+    public Bi.Application.Charts.ChartTableResult? Table { get; set; }
+}
+
+/// <summary>导出表格（已保存的图表）</summary>
+public class ChartExportDto
+{
+    /// <summary>xlsx / csv</summary>
+    public string Format { get; set; } = "xlsx";
+
+    /// <summary>参数（与查询接口同一套解析）</summary>
+    public List<ChartParamDto>? Params { get; set; }
+
+    /// <summary>筛选条件</summary>
+    public List<FilterCondition>? Filters { get; set; }
+
+    /// <summary>查询定义覆盖（下钻后导出当前看到的那张表）</summary>
+    public string? SpecJson { get; set; }
+}
+
+/// <summary>导出表格（设计器里尚未保存的草稿）</summary>
+public class ChartExportPreviewDto
+{
+    public string Format { get; set; } = "xlsx";
+    public long DatasetId { get; set; }
+    public string SpecJson { get; set; } = "{}";
+    /// <summary>文件名（一般用图表名称）</summary>
+    public string? Title { get; set; }
+    public List<ChartParamDto>? Params { get; set; }
+    public List<FilterCondition>? Filters { get; set; }
 }
 
 /// <summary>图表明细请求（阶段6：查看明细，通用通道）</summary>

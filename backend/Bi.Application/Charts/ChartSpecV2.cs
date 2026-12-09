@@ -40,6 +40,99 @@ public class ChartSpecV2
 
     /// <summary>点击行为（阶段6 下钻与明细）；空 = 沿用面板联动</summary>
     public ChartSpecClick? Click { get; set; }
+
+    /// <summary>表格配置（图表类型为 table 时生效）；空 = 基本表</summary>
+    public ChartSpecTable? Table { get; set; }
+}
+
+/// <summary>
+/// 表格配置。四种形态（Mode）：
+///  matrix 基本表-矩阵：连续表格、完整细边框；
+///  split  基本表-分体：表头与表体之间留间距，无外框和竖线，只有横向细分隔线；
+///  group  分组表格：行维度纵向合并，上级分组后带小计行；
+///  pivot  交叉表格：行维度 × 列维度（系列维度）× 度量。
+/// </summary>
+public class ChartSpecTable
+{
+    /// <summary>matrix / split / group / pivot（其它值按 matrix）</summary>
+    public string Mode { get; set; } = "matrix";
+
+    /// <summary>末尾显示合计行</summary>
+    public bool ShowTotal { get; set; } = false;
+
+    /// <summary>分组表格：每个上级分组后显示小计行（需要至少 2 个行维度）</summary>
+    public bool ShowSubtotal { get; set; } = true;
+
+    /// <summary>斑马纹</summary>
+    public bool Zebra { get; set; } = false;
+
+    /// <summary>交叉表格：列维度的取值上限（5-60），超出并入"其他"</summary>
+    public int MaxColumns { get; set; } = 60;
+
+    /// <summary>交叉表格：每个度量后显示行合计列</summary>
+    public bool ShowRowTotal { get; set; } = true;
+
+    /// <summary>第一列显示序号：数据行从 1 开始编号，小计、合计行空着</summary>
+    public bool ShowRowNumber { get; set; } = false;
+
+    /// <summary>列设置（按度量别名）</summary>
+    public List<ChartSpecTableColumn> Columns { get; set; } = new();
+
+    /// <summary>条件格式（按度量别名）</summary>
+    public List<ChartSpecTableRule> Rules { get; set; } = new();
+
+    public static string NormalizeMode(string? mode)
+    {
+        var m = (mode ?? string.Empty).Trim().ToLowerInvariant();
+        return m is "matrix" or "split" or "group" or "pivot" ? m : "matrix";
+    }
+}
+
+/// <summary>表格的列设置</summary>
+public class ChartSpecTableColumn
+{
+    /// <summary>度量别名（对应 measures[].alias）</summary>
+    public string Key { get; set; } = string.Empty;
+
+    /// <summary>上级表头分组名（空 = 不分组）</summary>
+    public string? Group { get; set; }
+
+    /// <summary>不显示这一列（导出时也不导出）</summary>
+    public bool Hidden { get; set; } = false;
+
+    /// <summary>列宽（像素，空 = 自动）</summary>
+    public int? Width { get; set; }
+
+    /// <summary>left / right / center（空：度量右对齐、其余左对齐）</summary>
+    public string? Align { get; set; }
+}
+
+/// <summary>
+/// 表格的条件格式（按度量别名；交叉表里作用于该度量的各个列）。
+/// 数据条、色阶只看数据行（合计不应撑大刻度）；阈值高亮对小计、合计行同样生效。
+/// </summary>
+public class ChartSpecTableRule
+{
+    /// <summary>度量别名</summary>
+    public string Key { get; set; } = string.Empty;
+
+    /// <summary>dataBar 数据条 / colorScale 色阶 / highlight 阈值高亮</summary>
+    public string Type { get; set; } = "dataBar";
+
+    /// <summary>颜色：数据条、色阶的主色；高亮时的文字颜色</summary>
+    public string? Color { get; set; }
+
+    /// <summary>高亮的比较方式：大于、大于等于、小于、小于等于、等于、不等于、between（介于）</summary>
+    public string? Operator { get; set; }
+
+    /// <summary>高亮的阈值（between 时是下限）</summary>
+    public double? Value { get; set; }
+
+    /// <summary>高亮 between 的上限</summary>
+    public double? Value2 { get; set; }
+
+    /// <summary>色阶的低端颜色；高亮时的背景色</summary>
+    public string? BgColor { get; set; }
 }
 
 /// <summary>

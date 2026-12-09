@@ -372,7 +372,8 @@ public class PortalController : ControllerBase
                 return Ok(new { code = 0, message = "success", data = new ChartQueryResult { PendingParams = paramOutcome.Pending, SpecJson = ChartSpecV2Parser.Serialize(spec) } });
 
             var plan = ChartQueryEngine.BuildPlan(spec, datasetSql, chart.Dataset.Datasource.Type,
-                external, allowedFields, userId: portalUserId, chartId: chartId, datasourceId: chart.Dataset.Datasource.Id);
+                external, allowedFields, userId: portalUserId, chartId: chartId, datasourceId: chart.Dataset.Datasource.Id,
+                chartType: chart.ChartType);
 
             // 与图表查询同一道兜底：行级约束必须真的进了这次的查询计划
             if (rowDecision != null && !ChartRowPermission.IsEnforced(plan, rowDecision))
@@ -421,6 +422,22 @@ public class PortalController : ControllerBase
                 SpecJson = ChartSpecV2Parser.Serialize(spec),
                 Truncated = result2.Truncated
             };
+
+            // 表格类型：与登录侧查询同一套表格模型（多维行、小计/合计、交叉表）；补充查询沿用上面的筛选与行级约束
+            if (ChartQueryEngine.IsTableType(chart.ChartType))
+                resp.Table = await ChartTableRunner.BuildAsync(spec, plan, rows, async (sql, parameters) =>
+                    (await _sqlGateway.ExecuteAsync(new BusinessQueryRequest
+                    {
+                        Sql = sql,
+                        Parameters = parameters,
+                        MaxRows = 5000,
+                        DatasourceType = chart.Dataset.Datasource.Type,
+                        ConnString = chart.Dataset.Datasource.ConnString,
+                        DatasourceId = chart.Dataset.Datasource.Id,
+                        ChartId = chartId,
+                        Purpose = "PortalQueryTable",
+                        UserId = portalUserId
+                    })).Rows);
 
             // 更新访问统计（轻量：仅计数）
             publish.ViewCount++;

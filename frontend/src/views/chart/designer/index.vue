@@ -2,15 +2,16 @@
 import { ref, computed, watch, onMounted } from 'vue'
 import { useRoute, useRouter, onBeforeRouteLeave } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Close, Delete, Edit as EditIcon, Plus, Rank, Search, MagicStick, DArrowLeft, DArrowRight } from '@element-plus/icons-vue'
+import { Close, Delete, Edit as EditIcon, Plus, Rank, Search, MagicStick, DArrowLeft, DArrowRight, ArrowLeft, ArrowRight } from '@element-plus/icons-vue'
 import {
   getDatasetList, getDatasetDetail, syncDatasetFields, updateDatasetField, updateDataset, createDataset, previewDataset,
   type Dataset, type DatasetDetail, type DatasetField, type PreviewResult
 } from '@/api/dataset'
 import { getDatasourceList, type Datasource } from '@/api/datasource'
 import PermissionFieldSelects, { type PermissionFields } from '@/components/permission/PermissionFieldSelects.vue'
-import { getChartDetail, getChartList, createChart, updateChart, previewChart, assignChartCategory, type ChartQueryResult } from '@/api/chart'
+import { getChartDetail, getChartList, createChart, updateChart, previewChart, assignChartCategory, type ChartQueryResult, type TableExportFormat } from '@/api/chart'
 import ChartRenderer from '@/components/chart/ChartRenderer.vue'
+import { downloadChartDraft } from '@/components/chart/tableExport'
 import { CHART_TYPES } from '@/utils/chartTypes'
 import { useSplitLayout } from '@/composables/useSplitLayout'
 import { aiDatasetChat } from '@/api/ai'
@@ -64,6 +65,33 @@ const DEFAULT_STYLE = () => ({
   showLegend: true, showLabel: false, stack: false, colors: [], xAxisRotate: 0, yAxisName: '', gaugeMax: null,
   animation: true, animationDuration: 1000
 })
+
+// 表格配置的缺省值（与后端 ChartSpecTable 的缺省值一致）；只有表格类型的图表才有
+const DEFAULT_TABLE = () => ({
+  mode: 'matrix',
+  showTotal: false,
+  showSubtotal: true,
+  zebra: false,
+  maxColumns: 60,
+  showRowTotal: true,
+  showRowNumber: false,
+  columns: [] as any[],
+  rules: [] as any[]
+})
+
+/** 阈值高亮的比较方式 */
+const RULE_OPERATORS = [
+  { label: '>', value: '>' }, { label: '≥', value: '>=' }, { label: '<', value: '<' }, { label: '≤', value: '<=' },
+  { label: '=', value: '=' }, { label: '≠', value: '!=' }, { label: '介于', value: 'between' }
+]
+
+/** 四种表格形态的说明（样式区的"表格"面板里显示） */
+const TABLE_MODE_HINTS: Record<string, string> = {
+  matrix: '基本表-矩阵：连续的二维表格，完整细边框，可带斑马纹和底部合计',
+  split: '基本表-分体：表头与表体之间留一条间距，不加外框和竖线，只保留横向分隔线',
+  group: '分组表格：按行维度逐级分组，同组的单元格纵向合并，每个上级分组后带一行小计，表尾是合计',
+  pivot: '交叉表格：行维度在左，列维度在顶部横向展开，交叉格显示各个度量，带行合计列和合计行'
+}
 
 const spec = ref<any>({
   version: 2,
@@ -415,6 +443,7 @@ async function loadChart(id: number) {
   // 前端直接 Parse：含 version=2 用 v2，否则按 v1 形状迁移）
   spec.value = normalizeSpec(parseSpec(res.data.configJson))
   await loadDatasetFields(res.data.datasetId)
+  ensureTableSpec()
   schedulePreview()
 }
 
@@ -475,8 +504,47 @@ function normalizeSpec(s: any) {
   s.topN = { enabled: false, count: 10, showOther: true, ...(s.topN || {}) }
   if (s.click && !s.click.action) s.click = null
   s.style = { ...DEFAULT_STYLE(), ...(s.style || {}) }
+  s.table = s.table
+    ? { ...DEFAULT_TABLE(), ...s.table, columns: s.table.columns || [], rules: s.table.rules || [] }
+    : null
   return s
 }
+
+const isTableType = computed(() => form.value.chartType === 'table')
+
+/**
+ * 图表类型是表格时保证有表格配置节点。
+ * 老的表格图表没有配置：带了列维度的一直是按交叉表显示的（后端对没有配置的定义就这么处理），保存后保持不变。
+ */
+function ensureTableSpec() {
+  if (!isTableType.value) return
+  if (!spec.value.table) {
+    spec.value.table = {
+      ...DEFAULT_TABLE(),
+      mode: spec.value.seriesDimension && spec.value.dimensions.length ? 'pivot' : 'matrix'
+    }
+  }
+  ensureColumnSettings()
+}
+
+/** 每个度量在列设置里有一条（按别名对应）；交叉表里这一条作用于该度量的各个列 */
+function ensureColumnSettings() {
+  if (!spec.value.table) return
+  const columns = spec.value.table.columns
+  for (const m of spec.value.measures) {
+    const key = m.alias || m.field
+    if (!columns.find((c: any) => c.key === key)) columns.push({ key, group: '', hidden: false, width: undefined, align: '' })
+  }
+}
+
+// 度量增减后列设置跟着补齐（在渲染前完成，模板里只读）
+watch(() => spec.value.measures.map((m: any) => m.alias || m.field).join(','), ensureColumnSettings, { flush: 'pre' })
+
+watch(() => form.value.chartType, () => {
+  // 类型变了，后端按类型决定能不能用多个行维度：即使定义没动也要重新取数
+  ensureTableSpec()
+  schedulePreview()
+})
 
 // 堆叠：样式开关；图表类型选了"堆叠柱"也算开着（老定义用的是类型，渲染器两者都认）
 const stackOn = computed({
@@ -489,12 +557,25 @@ const stackOn = computed({
 
 // ---------- 字段操作 ----------
 
-// 把字段放进槽位：行/系列维度各只放一个（再放即替换）；度量可放多个
+// 把字段放进槽位：行、系列维度各只放一个（再放即替换）；表格可以放多个行维度；度量可放多个
 function addToSlot(f: DatasetField | undefined, slot: SlotKind) {
   if (!f || !f.fieldName) return
   const alias = f.fieldAlias || f.fieldName
   if (slot === 'dim') {
-    spec.value.dimensions = [{ field: f.fieldName, alias, granularity: defaultGrain(f) }]
+    if (isTableType.value) {
+      // 表格按多个行维度分组（最多 3 个），顺序用标签上的箭头调
+      if (spec.value.dimensions.some((d: any) => d.field === f.fieldName)) {
+        ElMessage.info('该字段已在行维度中，可用标签上的箭头调整顺序')
+        return
+      }
+      if (spec.value.dimensions.length >= MAX_TABLE_DIMS) {
+        ElMessage.warning(`表格最多支持 ${MAX_TABLE_DIMS} 个行维度，请先移除一个`)
+        return
+      }
+      spec.value.dimensions.push({ field: f.fieldName, alias, granularity: defaultGrain(f) })
+    } else {
+      spec.value.dimensions = [{ field: f.fieldName, alias, granularity: defaultGrain(f) }]
+    }
   } else if (slot === 'series') {
     spec.value.seriesDimension = { field: f.fieldName, alias, granularity: defaultGrain(f) }
   } else {
@@ -822,8 +903,23 @@ async function saveDatasetFromDialog() {
   }
 }
 
-function removeDimension() {
-  spec.value.dimensions = []
+/** 表格最多支持的行维度数（与后端 ChartQueryEngine.MaxTableDims 一致） */
+const MAX_TABLE_DIMS = 3
+
+/** 移除第 i 个行维度；其余图表只认第一个，从表格切过来时可能留着多个，这里按个删 */
+function removeDimension(i: number) {
+  spec.value.dimensions.splice(i, 1)
+  markDirty()
+  schedulePreview()
+}
+
+/** 调整行维度的顺序：表格按这个顺序逐级分组 */
+function moveDimension(i: number, step: number) {
+  const dims = spec.value.dimensions
+  const j = i + step
+  if (j < 0 || j >= dims.length) return
+  const [d] = dims.splice(i, 1)
+  dims.splice(j, 0, d)
   markDirty()
   schedulePreview()
 }
@@ -890,7 +986,10 @@ function querySignature(s: any): string {
     f: s.filters,
     s: s.sort,
     t: s.topN,
-    c: s.compare
+    c: s.compare,
+    // 表格里影响查询和模型的设置（形态决定分组方式，小计、合计决定要不要回库重算）；
+    // 斑马纹、列设置、条件格式只影响显示，不在这里：渲染器直接读定义，改了立刻重绘，不重新取数
+    tb: s.table ? [s.table.mode, s.table.showTotal, s.table.showSubtotal, s.table.maxColumns, s.table.showRowTotal, s.table.showRowNumber] : null
   })
 }
 let queriedSignature = ''
@@ -908,7 +1007,9 @@ async function doPreview() {
     const res = await previewChart({
       datasetId: form.value.datasetId,
       specJson: specToJson(),
-      params: urlParamInputs()
+      params: urlParamInputs(),
+      // 表格类型才按多个行维度查询
+      chartType: form.value.chartType
     })
     if (seq !== previewSeq) return // 过期响应丢弃
     if (res.code === 0 && res.data) {
@@ -953,7 +1054,10 @@ watch(() => form.value.datasetId, (nv) => {
 
 function buildSpecJson(): string {
   // 保存时把 name 写进 spec.title（不改内存里的定义）
-  return JSON.stringify({ ...JSON.parse(specToJson()), title: form.value.name })
+  const draft: any = { ...JSON.parse(specToJson()), title: form.value.name }
+  // 表格配置只属于表格类型的图表：从表格切成别的类型后保存，不带上去
+  if (form.value.chartType !== 'table') delete draft.table
+  return JSON.stringify(draft)
 }
 
 function markDirty() { dirty.value = true }
@@ -1029,7 +1133,7 @@ async function showSqlDialog() {
   sqlLoading.value = true
   showSqlVisible.value = true
   try {
-    const res = await previewChart({ datasetId: form.value.datasetId, specJson: specToJson() })
+    const res = await previewChart({ datasetId: form.value.datasetId, specJson: specToJson(), chartType: form.value.chartType })
     // 预览接口不直接返回 SQL；通过 skipped/spec 展示定义。SQL 调试走"数据表"页签。
     sqlText.value = res.code === 0 ? JSON.stringify(JSON.parse(res.data?.specJson || '{}'), null, 2) : (res.message || '')
   } finally {
@@ -1038,16 +1142,49 @@ async function showSqlDialog() {
 }
 
 // 右侧配置区：按钮式导航（原来用页签，300px 宽里 8 个页签挤成一行还溢出）。
-// "数据表""定义"不在这里：数据表在预览区切换（更宽），定义用预览区右上角的"查看定义"
-const configSections = [
-  { key: 'style', label: '样式' },
-  { key: 'sort', label: '排序 / TOP N' },
-  { key: 'filters', label: '筛选' },
-  { key: 'compare', label: '同环比' },
-  { key: 'aicfg', label: 'AI 配图' },
-  { key: 'click', label: '点击行为' }
-]
+// "数据表""定义"不在这里：数据表在预览区切换（更宽），定义用预览区右上角的"查看定义"。
+// 表格类型多一个"表格"面板（形态、列设置、小计合计、条件格式），同环比对表格没有作用，不显示
+const configSections = computed(() => {
+  const sections = [
+    { key: 'style', label: '样式' },
+    ...(isTableType.value ? [{ key: 'table', label: '表格' }] : []),
+    { key: 'sort', label: '排序 / TOP N' },
+    { key: 'filters', label: '筛选' }
+  ]
+  if (!isTableType.value) sections.push({ key: 'compare', label: '同环比' })
+  sections.push({ key: 'aicfg', label: 'AI 配图' }, { key: 'click', label: '点击行为' })
+  return sections
+})
 const activeTab = ref('style')
+// 从表格切成别的类型：正停在"表格"面板就回到"样式"
+watch(isTableType, (v) => { if (!v && activeTab.value === 'table') activeTab.value = 'style' })
+
+/** 某个度量在"列设置"里的一条（按别名对应）。条目在 ensureColumnSettings 里建好，这里只读 */
+function columnSetting(m: any): any {
+  const key = m.alias || m.field
+  return spec.value.table?.columns?.find((c: any) => c.key === key)
+    || { key, group: '', hidden: false, width: undefined, align: '' }
+}
+
+function addRule() {
+  if (!spec.value.table) return
+  const first = spec.value.measures[0]
+  spec.value.table.rules.push({
+    key: first ? (first.alias || first.field) : '', type: 'dataBar', color: null, operator: '>', value: null, value2: null, bgColor: null
+  })
+}
+
+/** 导出设计器里当前的表格（还没保存的也按现在的定义导出），带上地址栏里的参数 */
+function exportDraft(format: TableExportFormat) {
+  if (!form.value.datasetId) return
+  downloadChartDraft(format, {
+    datasetId: form.value.datasetId,
+    specJson: specToJson(),
+    // 没填名称就不传标题：Excel 里不写标题行，文件名用后端的默认名
+    title: form.value.name.trim() || undefined,
+    params: urlParamInputs()
+  })
+}
 
 /** 预览区显示图表还是查询结果的数据表 */
 const previewMode = ref<'chart' | 'data'>('chart')
@@ -1188,6 +1325,16 @@ const enableCompare = computed({
                   active-text="深色预览"
                   style="margin-right: 10px"
                 />
+                <!-- 表格导出：按当前定义导出 Excel / CSV（还没保存的也按现在的样子导出） -->
+                <el-dropdown v-if="form.chartType === 'table' && result?.table" trigger="click" style="margin-right: 10px" @command="exportDraft">
+                  <el-button size="small">导出</el-button>
+                  <template #dropdown>
+                    <el-dropdown-menu>
+                      <el-dropdown-item command="xlsx">导出 Excel</el-dropdown-item>
+                      <el-dropdown-item command="csv">导出 CSV</el-dropdown-item>
+                    </el-dropdown-menu>
+                  </template>
+                </el-dropdown>
                 <el-button size="small" :loading="previewing" @click="doPreview()">刷新</el-button>
                 <el-button size="small" @click="showSqlDialog">查看定义</el-button>
               </div>
@@ -1203,28 +1350,33 @@ const enableCompare = computed({
                 <el-button link size="small" :disabled="isEmptySpec" @click="clearSlots">清空</el-button>
               </div>
             </div>
+            <!-- 行维度：表格最多 3 个（按顺序逐级分组，箭头调顺序）；其余图表只用第一个 -->
             <div class="slot-row" :class="{ 'drop-over': hoverSlot === 'dim' }"
                  @dragover.prevent="hoverSlot = 'dim'" @dragleave="onDragLeave('dim', $event)" @drop.prevent="onDrop('dim')">
               <span class="slot-label">行维度</span>
               <div class="slot-content">
-                <span v-if="spec.dimensions.length === 0" class="hint">把左侧字段拖到这里，或点击字段行的“行”</span>
-                <div v-for="(d, i) in spec.dimensions" :key="i" class="slot-tag dim"
+                <span v-if="spec.dimensions.length === 0" class="hint">{{ isTableType ? `把左侧字段拖到这里，最多 ${MAX_TABLE_DIMS} 个，按顺序逐级分组` : '把左侧字段拖到这里，或点击字段行的“行”' }}</span>
+                <div v-for="(d, i) in spec.dimensions" :key="`${i}:${d.field}`" class="slot-tag dim"
                      :class="{ missing: isMissingField(d.field) }" :title="isMissingField(d.field) ? '该字段已不在当前数据集中，请重新选择' : ''">
+                  <template v-if="spec.dimensions.length > 1">
+                    <el-icon class="mv" :class="{ off: i === 0 }" title="上移（先按它分组）" @click="moveDimension(Number(i), -1)"><ArrowLeft /></el-icon>
+                    <el-icon class="mv" :class="{ off: i === spec.dimensions.length - 1 }" title="下移" @click="moveDimension(Number(i), 1)"><ArrowRight /></el-icon>
+                  </template>
                   {{ d.alias || d.field }}
                   <el-select v-if="dimIsDateLike(d)" v-model="d.granularity" size="small"
                              style="width:76px;margin-left:6px" placeholder="粒度" clearable
                              @clear="d.granularity = null">
                     <el-option v-for="g in grainOptions" :key="g.value" :label="g.label" :value="g.value" />
                   </el-select>
-                  <el-icon class="rm" title="移除" @click="removeDimension"><Close /></el-icon>
+                  <el-icon class="rm" title="移除" @click="removeDimension(Number(i))"><Close /></el-icon>
                 </div>
               </div>
             </div>
             <div class="slot-row" :class="{ 'drop-over': hoverSlot === 'series' }"
                  @dragover.prevent="hoverSlot = 'series'" @dragleave="onDragLeave('series', $event)" @drop.prevent="onDrop('series')">
-              <span class="slot-label">系列维度</span>
+              <span class="slot-label">{{ isTableType ? '列维度' : '系列维度' }}</span>
               <div class="slot-content">
-                <span v-if="!spec.seriesDimension" class="hint">可选；每个取值一条系列</span>
+                <span v-if="!spec.seriesDimension" class="hint">{{ isTableType ? '可选；表格形态选「交叉」时，它的取值横向展开成列' : '可选；每个取值一条系列' }}</span>
                 <div v-if="spec.seriesDimension" class="slot-tag dim"
                      :class="{ missing: isMissingField(spec.seriesDimension.field) }" :title="isMissingField(spec.seriesDimension.field) ? '该字段已不在当前数据集中，请重新选择' : ''">
                   {{ spec.seriesDimension.alias || spec.seriesDimension.field }}
@@ -1324,11 +1476,13 @@ const enableCompare = computed({
             </div>
 
             <div v-show="activeTab === 'style'" class="config-pane">
+              <div v-if="isTableType" class="hint" style="line-height:1.7">表格的显示设置在「表格」面板里：形态、序号、小计合计、列设置、条件格式。</div>
+              <template v-else>
               <el-form-item label="图例"><el-switch v-model="spec.style.showLegend" /></el-form-item>
               <el-form-item label="数值标签"><el-switch v-model="spec.style.showLabel" /></el-form-item>
               <el-form-item label="堆叠">
                 <el-switch v-model="stackOn" />
-                <div class="hint">各系列的值叠在同一根柱（或同一条线）上，总高 = 该类别的合计；关闭则各系列并排</div>
+                <div class="hint">各系列的值叠在同一根柱（或同一条线上）上，总高 = 该类别的合计；关闭则各系列并排</div>
               </el-form-item>
               <el-form-item v-if="form.chartType === 'gauge'" label="仪表盘最大值">
                 <el-input-number v-model="spec.style.gaugeMax" :min="0" :step="10" placeholder="默认 100" style="width:100%" />
@@ -1346,6 +1500,105 @@ const enableCompare = computed({
               <el-form-item v-if="spec.style.animation !== false" label="动效时长（毫秒）">
                 <el-input-number v-model="spec.style.animationDuration" :min="0" :max="5000" :step="100" />
               </el-form-item>
+              </template>
+            </div>
+
+            <!-- 表格：形态、序号、小计合计、列设置、条件格式。改了就重新查询的只有形态和小计合计，其余只重绘。
+                 v-show 只是隐藏、里面的表达式照常求值：没有表格配置节点（非表格图表）时必须整块不渲染，否则读到 undefined.mode -->
+            <div v-if="spec.table" v-show="activeTab === 'table'" class="config-pane">
+              <el-form-item label="表格形态">
+                <el-radio-group v-model="spec.table.mode" size="small">
+                  <el-radio-button value="matrix">矩阵</el-radio-button>
+                  <el-radio-button value="split">分体</el-radio-button>
+                  <el-radio-button value="group">分组</el-radio-button>
+                  <el-radio-button value="pivot">交叉</el-radio-button>
+                </el-radio-group>
+                <div class="hint" style="line-height:1.7">{{ TABLE_MODE_HINTS[spec.table.mode] }}</div>
+                <div v-if="spec.table.mode === 'group' && spec.dimensions.length < 2" class="hint warn">分组表格需要至少 2 个行维度，当前按基本表显示</div>
+                <div v-if="spec.table.mode === 'pivot' && (!spec.seriesDimension || spec.dimensions.length === 0)" class="hint warn">交叉表格需要行维度和列维度，当前按基本表显示</div>
+              </el-form-item>
+              <div class="form-inline">
+                <el-form-item label="序号列"><el-switch v-model="spec.table.showRowNumber" /></el-form-item>
+                <el-form-item label="斑马纹"><el-switch v-model="spec.table.zebra" /></el-form-item>
+                <el-form-item label="合计行"><el-switch v-model="spec.table.showTotal" /></el-form-item>
+              </div>
+              <el-form-item v-if="spec.table.mode === 'group'" label="分组小计">
+                <el-switch v-model="spec.table.showSubtotal" />
+                <div class="hint">每个上级分组后面加一行小计；只有一个下级的分组不另起小计。平均、去重计数这类度量的小计按分组重新计算，不是把下级相加</div>
+              </el-form-item>
+              <template v-if="spec.table.mode === 'pivot'">
+                <el-form-item label="行合计列">
+                  <el-switch v-model="spec.table.showRowTotal" />
+                  <div class="hint">每个度量后面加一列行合计</div>
+                </el-form-item>
+                <el-form-item label="列数上限">
+                  <el-input-number v-model="spec.table.maxColumns" :min="5" :max="60" />
+                  <div class="hint">列维度的取值超过上限时，其余的并入“其他”</div>
+                </el-form-item>
+              </template>
+
+              <el-divider border-style="dashed" style="margin:8px 0 12px">列设置</el-divider>
+              <div v-if="isTableType && spec.table.mode === 'pivot'" class="hint" style="margin-bottom:8px">交叉表格里，一条设置作用于该度量的各个列（含行合计列）。</div>
+              <div v-for="m in spec.measures" :key="m.alias || m.field" class="col-setting">
+                <div class="col-name" :title="m.agg === 'formula' ? m.formula : m.field">{{ m.alias || m.field }}</div>
+                <el-input v-model="columnSetting(m).group" size="small" clearable placeholder="上级表头（分组名）" />
+                <div class="col-ops">
+                  <el-checkbox v-model="columnSetting(m).hidden">隐藏</el-checkbox>
+                  <el-input-number v-model="columnSetting(m).width" size="small" :min="40" :max="600" :step="10" placeholder="宽度(px)"
+                                   controls-position="right" style="width:96px" />
+                  <el-select v-model="columnSetting(m).align" size="small" clearable placeholder="对齐" style="width:84px">
+                    <el-option label="左对齐" value="left" />
+                    <el-option label="居中" value="center" />
+                    <el-option label="右对齐" value="right" />
+                  </el-select>
+                </div>
+              </div>
+              <div class="hint">上级表头：相邻的、分组名相同的列合并成一个上级表头（两层表头）。</div>
+
+              <el-divider border-style="dashed" style="margin:8px 0 12px">条件格式</el-divider>
+              <div v-for="(r, i) in spec.table.rules" :key="i" class="rule-item">
+                <div class="rule-row">
+                  <el-select v-model="r.key" size="small" placeholder="度量" style="flex:1">
+                    <el-option v-for="m in spec.measures" :key="m.alias || m.field" :label="m.alias || m.field" :value="m.alias || m.field" />
+                  </el-select>
+                  <el-select v-model="r.type" size="small" style="width:96px">
+                    <el-option label="数据条" value="dataBar" />
+                    <el-option label="色阶" value="colorScale" />
+                    <el-option label="高亮" value="highlight" />
+                  </el-select>
+                  <el-icon class="rm" title="删除规则" @click="spec.table.rules.splice(i, 1)"><Delete /></el-icon>
+                </div>
+                <div v-if="r.type !== 'highlight'" class="rule-row">
+                  <span class="rl">主色</span>
+                  <el-color-picker v-model="r.color" size="small" />
+                  <template v-if="r.type === 'colorScale'">
+                    <span class="rl">浅端</span>
+                    <el-color-picker v-model="r.bgColor" size="small" />
+                  </template>
+                  <span class="hint">{{ r.type === 'dataBar' ? '按这一列的最大值画长短' : '从浅端到主色渐变' }}，只看数据行</span>
+                </div>
+                <template v-else>
+                  <div class="rule-row">
+                    <span class="rl">当数值</span>
+                    <el-select v-model="r.operator" size="small" style="width:78px">
+                      <el-option v-for="op in RULE_OPERATORS" :key="op.value" :label="op.label" :value="op.value" />
+                    </el-select>
+                    <el-input-number v-model="r.value" size="small" :controls="false" placeholder="阈值" style="width:88px" />
+                    <template v-if="r.operator === 'between'">
+                      <span class="rl">至</span>
+                      <el-input-number v-model="r.value2" size="small" :controls="false" placeholder="上限" style="width:88px" />
+                    </template>
+                  </div>
+                  <div class="rule-row">
+                    <span class="rl">文字</span>
+                    <el-color-picker v-model="r.color" size="small" />
+                    <span class="rl">背景</span>
+                    <el-color-picker v-model="r.bgColor" size="small" />
+                    <span class="hint">都不选时文字用红色</span>
+                  </div>
+                </template>
+              </div>
+              <el-button type="primary" link size="small" :icon="Plus" @click="addRule">添加规则</el-button>
             </div>
 
             <div v-show="activeTab === 'sort'" class="config-pane">
@@ -1705,9 +1958,28 @@ const enableCompare = computed({
   &.measure { background: #f0f9eb; color: #67c23a; }
   &.missing { background: #fef0f0; color: #f56c6c; text-decoration: line-through; }
   .rm { cursor: pointer; color: #909399; &:hover { color: #f56c6c; } }
+  // 行维度的上移、下移：调整分组顺序（到头的箭头变淡、不可点）
+  .mv {
+    cursor: pointer;
+    color: #79bbff;
+    &:hover { color: #337ecc; }
+    &.off { color: #d9ecff; cursor: default; &:hover { color: #d9ecff; } }
+  }
   .mname { margin: 0 4px; }
   .fmt-label { font-size: 11px; color: #909399; margin-left: 2px; }
 }
+.hint.warn { color: #e6a23c; }
+// 表格面板：三个开关并排；列设置、条件格式一条一行
+.form-inline { display: flex; gap: 18px; flex-wrap: wrap; :deep(.el-form-item) { margin-bottom: 12px; } }
+.col-setting {
+  padding: 6px 8px; margin-bottom: 6px; background: #f5f7fa; border-radius: 6px;
+  .col-name { font-size: 12px; font-weight: 600; color: #606266; margin-bottom: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .col-ops { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+}
+.rule-item { padding: 6px 8px; margin-bottom: 6px; background: #f5f7fa; border-radius: 6px; }
+.rule-row { display: flex; align-items: center; gap: 6px; & + & { margin-top: 6px; } .hint { flex: 1; min-width: 0; } }
+.rule-row .rm { cursor: pointer; color: #909399; flex-shrink: 0; &:hover { color: #f56c6c; } }
+.rl { font-size: 12px; color: #909399; flex-shrink: 0; }
 .ds-actions {
   display: flex; gap: 10px; margin-top: 4px;
   .el-button + .el-button { margin-left: 0; }
