@@ -219,7 +219,8 @@ const routes: RouteRecordRaw[] = [
     path: '/m/ai',
     name: 'MobileAi',
     component: () => import('@/views/mobile/MobileAi.vue'),
-    meta: { title: '智能分析', requiresAuth: false }
+    // 问数要登录、要有 AI 使用权限，和电脑端智能分析页一致（这条是早期路由，之前标成了免登录）
+    meta: { title: '智能分析', permission: PERMISSIONS.AiUse }
   },
   // 桌面悬浮窗专用智能分析页面（需要登录，但只显示智能分析界面）
   {
