@@ -541,22 +541,33 @@ public static class ChartParamRoleMap
 public sealed class ChartParamResolver(Bi.Infrastructure.Data.BiDbContext db)
 {
     /// <param name="userFilters">当前账号的数据范围（图表路径已经取过，直接传入复用）</param>
+    /// <param name="userId">当前账号的 ID（匿名访问为空）。「当前用户所在机构」的默认值按它查出账号所属的组织节点</param>
     public async Task<ChartParamOutcome> ResolveAsync(
         IReadOnlyList<ChartParamInput>? inputs, Dataset dataset,
-        IReadOnlyList<DataPermissionFilter> userFilters, long? userOrgId, CancellationToken ct = default)
+        IReadOnlyList<DataPermissionFilter> userFilters, long? userId, CancellationToken ct = default)
     {
         if (inputs == null || inputs.Count == 0) return new ChartParamOutcome();
 
-        var needsOrgs = inputs.Any(i =>
-            string.Equals((i.Role ?? string.Empty).Trim(), "org", StringComparison.OrdinalIgnoreCase)
-            || string.Equals((i.Role ?? string.Empty).Trim(), "dept", StringComparison.OrdinalIgnoreCase)
-            || string.Equals((i.DefaultSource ?? string.Empty).Trim(), "currentUserOrg", StringComparison.OrdinalIgnoreCase)
-            || string.Equals((i.DefaultSource ?? string.Empty).Trim(), "currentUserDept", StringComparison.OrdinalIgnoreCase));
+        bool hasRole(ChartParamInput i, string role) => string.Equals((i.Role ?? string.Empty).Trim(), role, StringComparison.OrdinalIgnoreCase);
+        bool hasSource(ChartParamInput i, string source) => string.Equals((i.DefaultSource ?? string.Empty).Trim(), source, StringComparison.OrdinalIgnoreCase);
+        bool wantsUserOrg(ChartParamInput i) => hasSource(i, "currentUserOrg") || hasSource(i, "currentUserDept");
+
+        var needsOrgs = inputs.Any(i => hasRole(i, "org") || hasRole(i, "dept") || wantsUserOrg(i));
         var orgs = needsOrgs
             ? await db.Orgs.AsNoTracking()
                 .Select(o => new DataPermissionService.OrgInput(o.Id, o.ParentId, o.DataValues))
                 .ToListAsync(ct)
             : new List<DataPermissionService.OrgInput>();
+
+        // 「当前用户所在机构」：取账号所属的组织节点 ID。
+        // 这里以前直接把账号 ID 当成组织 ID 传下去，只有两者恰好相等时才碰巧对；界面会预填真实机构，所以平时看不出来，
+        // 一旦请求不带值、靠服务端兜底，就会按错误的节点解析（多半报"节点不存在"）。只有真的用到这个默认值时才查一次账号。
+        long? userOrgId = null;
+        if (userId is > 0 && inputs.Any(wantsUserOrg))
+            userOrgId = await db.SysUsers.AsNoTracking()
+                .Where(u => u.Id == userId)
+                .Select(u => u.OrgId)
+                .FirstOrDefaultAsync(ct);
 
         var map = DatasetParamMap.Parse(dataset.ParamSchema);
         // 计算字段也可以是参数的目标字段

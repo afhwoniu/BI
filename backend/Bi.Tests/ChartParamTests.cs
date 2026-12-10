@@ -3,6 +3,8 @@ using Bi.Application.Charts;
 using Bi.Application.Permissions;
 using Bi.Application.Sql;
 using Bi.Domain.Entities;
+using Bi.Infrastructure.Data;
+using Microsoft.EntityFrameworkCore;
 using Xunit;
 
 namespace Bi.Tests;
@@ -217,6 +219,63 @@ public class ChartParamTests
 
         Assert.Null(outcome.Error);
         Assert.Equal(new List<string> { "医共体医院B" }, ValuesOf(outcome.Filters.Single().Value));
+    }
+
+    // ---------- 解析服务：「当前用户所在机构」的默认值 ----------
+
+    private sealed class TestBiDbContext : BiDbContext
+    {
+        public TestBiDbContext(DbContextOptions<BiDbContext> options) : base(options) { }
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            base.OnModelCreating(modelBuilder);
+            modelBuilder.Entity<KnowledgeChunk>().Ignore(e => e.Embedding);
+        }
+    }
+
+    private static TestBiDbContext CreateDb()
+        => new(new DbContextOptionsBuilder<BiDbContext>()
+            .UseInMemoryDatabase($"bi-chart-param-{Guid.NewGuid():N}").Options);
+
+    [Fact]
+    public async Task Resolver_CurrentUserOrg_Default_Follows_The_Accounts_Organization()
+    {
+        // 账号 7 属于组织节点 42：默认值按 42 解析；以前把账号 ID 7 当成组织节点，节点不存在直接报错
+        await using var db = CreateDb();
+        db.Orgs.Add(new SysOrg { Id = 42, OrgCode = "H005", OrgName = "医共体医院B", DataValues = """["医共体医院B"]""" });
+        db.SysUsers.Add(new SysUser { Id = 7, Username = "zhang", OrgId = 42 });
+        await db.SaveChangesAsync();
+        var dataset = DatasetOf(("hospital_name", "text", "dim"));
+        dataset.PermissionFields = """{"org":"hospital_name"}""";
+
+        var outcome = await new ChartParamResolver(db).ResolveAsync(
+            [new ChartParamInput { Key = "org", Role = "org", DefaultSource = "currentUserOrg" }],
+            dataset, new List<DataPermissionFilter>(), userId: 7);
+
+        Assert.Null(outcome.Error);
+        Assert.Equal(new List<string> { "医共体医院B" }, ValuesOf(outcome.Filters.Single().Value));
+    }
+
+    [Fact]
+    public async Task Resolver_CurrentUserOrg_Default_Without_An_Organization_Reports_Why()
+    {
+        // 账号没有所属组织（或匿名访问）：说明原因，不悄悄放行成全量数据
+        await using var db = CreateDb();
+        db.SysUsers.Add(new SysUser { Id = 8, Username = "noorg", OrgId = null });
+        await db.SaveChangesAsync();
+        var dataset = DatasetOf(("hospital_name", "text", "dim"));
+        dataset.PermissionFields = """{"org":"hospital_name"}""";
+
+        foreach (var userId in new long?[] { 8, null })
+        {
+            var outcome = await new ChartParamResolver(db).ResolveAsync(
+                [new ChartParamInput { Key = "org", Role = "org", DefaultSource = "currentUserOrg" }],
+                dataset, new List<DataPermissionFilter>(), userId);
+
+            Assert.Contains("没有所属组织", outcome.Error);
+            Assert.Empty(outcome.Filters);
+        }
     }
 
     [Fact]
