@@ -41,6 +41,10 @@ public sealed class ChartRunPreparer
         var datasource = ds.Datasource;
         if (datasource == null) return (null, "图表或关联数据无效", null);
 
+        // 禁用的数据源不能查，和 SQL 网关是同一条规则。必须放在这里：图表查询接口先读结果缓存、再走网关，
+        // 只靠网关把关的话，禁用以后缓存里的结果还会被返回一段时间
+        if (!datasource.IsEnabled) return (null, BusinessSqlGateway.DisabledMessage(datasource.Name), null);
+
         // 定义写坏了直接报错，不退化成"基础数据预览"
         if (!ChartSpecV2Parser.TryParse(string.IsNullOrWhiteSpace(specJson) ? "{}" : specJson, out var spec, out var parseError))
             return (null, parseError, null);

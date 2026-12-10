@@ -168,8 +168,15 @@ public class BusinessSqlGateway : IBusinessSqlGateway
         if (!state.Exists)
             throw new BusinessSqlRejectException($"数据源不存在或已被删除（编号 {request.DatasourceId}），不能查询");
         if (!state.IsEnabled)
-            throw new BusinessSqlRejectException($"数据源「{state.Name}」已禁用，不能查询。需要时请在「数据源管理」里重新启用");
+            throw new BusinessSqlRejectException(DisabledMessage(state.Name));
     }
+
+    /// <summary>
+    /// 数据源已禁用时的提示。网关和查询前的准备（ChartRunPreparer）共用同一句——
+    /// 图表查询接口是先读结果缓存再到网关的，准备阶段不拦的话，禁用以后缓存里的结果还会被返回一段时间。
+    /// </summary>
+    public static string DisabledMessage(string name)
+        => $"数据源「{name}」已禁用，不能查询。需要时请在「数据源管理」里重新启用";
 
     /// <summary>数据源的可查询状态（Exists=false 表示这条数据源已经不存在）</summary>
     private sealed record DatasourceState(string Name, bool IsEnabled, bool Exists);
