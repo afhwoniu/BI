@@ -595,6 +595,8 @@ const activeTab = ref<'panel' | 'filters' | 'item'>('panel')
 function openItemSettings(item: CanvasItem) {
   selectedKey.value = item.i
   activeTab.value = 'item'
+  // 设置区是收起的就先展开：否则点了这个按钮，屏幕上看不到任何变化
+  layout.value.hideRight = false
 }
 
 const chartDesignerUrl = computed(() => {
@@ -1062,7 +1064,7 @@ onBeforeRouteLeave(async () => {
                             <el-button link size="small" type="info" :title="`在${deviceLabel[activeDevice]}端隐藏`" @click="hideOnCurrentDevice(item.i)">
                               <el-icon><Hide /></el-icon>
                             </el-button>
-                            <el-button link size="small" type="primary" title="尺寸与筛选绑定" @click="openItemSettings(item)">
+                            <el-button link size="small" type="primary" title="设置这张图：尺寸、锁定、隐藏与筛选绑定" @click="openItemSettings(item)">
                               <el-icon><Setting /></el-icon>
                             </el-button>
                             <el-button link size="small" type="danger" title="从面板移除（三端同步移除）" @click="removeItem(item.i)">
@@ -1550,14 +1552,16 @@ onBeforeRouteLeave(async () => {
 .canvas-item.locked :deep(.panel-card) { outline: 2px dashed #e6a23c; outline-offset: -2px; }
 
 .item-toolbar {
-  position: absolute; top: 5px; right: 8px; z-index: 5; display: none; align-items: center; gap: 2px;
+  position: absolute; top: 5px; right: 8px; z-index: 5; display: none; align-items: center; gap: 6px;
   padding: 0 2px; border-radius: 6px; background: rgba(255, 255, 255, 0.94); box-shadow: 0 1px 6px rgba(0, 0, 0, 0.14);
+  // 按钮之间不留 Element Plus 默认的 12px 间距：画布窄的时候卡片只有一百来像素宽，工具栏越窄越不容易被卡片边缘裁掉
+  :deep(.el-button + .el-button) { margin-left: 0; }
   .size-text { display: none; font-size: 11px; color: #606266; padding: 0 4px; }
 }
 .canvas-item:hover .item-toolbar, .canvas-item.selected .item-toolbar { display: inline-flex; }
 .page-grid :deep(.vgl-item--resizing) .item-toolbar .size-text { display: inline; }
-.canvas-item:hover :deep(.panel-card__head), .canvas-item.selected :deep(.panel-card__head) { padding-right: 108px; }
-.page-grid :deep(.vgl-item--resizing) .panel-card__head { padding-right: 148px; }
+.canvas-item:hover :deep(.panel-card__head), .canvas-item.selected :deep(.panel-card__head) { padding-right: 96px; }
+.page-grid :deep(.vgl-item--resizing) .panel-card__head { padding-right: 132px; }
 .canvas-item :deep(.panel-card--screen) .item-toolbar { background: rgba(4, 28, 58, 0.94); }
 
 // ---------- 右：设置 ----------
