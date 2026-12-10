@@ -4,7 +4,7 @@ import { useRoute, useRouter, onBeforeRouteLeave, onBeforeRouteUpdate } from 'vu
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   Close, DArrowLeft, DArrowRight, DataBoard, Delete, Hide, Iphone, Lock,
-  Monitor, Plus, Rank, RefreshLeft, RefreshRight, Search, Setting, Unlock, View, WarningFilled
+  Monitor, Plus, Rank, RefreshLeft, RefreshRight, Search, Setting, Unlock, View, WarningFilled, ZoomIn, ZoomOut
 } from '@element-plus/icons-vue'
 import { GridLayout, GridItem } from 'grid-layout-plus'
 import { getChartList, getChartDetail, queryChart, type Chart, type ChartQueryResult } from '@/api/chart'
@@ -15,6 +15,10 @@ import {
 } from '@/api/panel'
 import PanelCard from '@/components/panel/PanelCard.vue'
 import { bindingCellState, countMissingBindings } from '@/components/panel/panelConfig'
+import {
+  PC_MAX_SCALE, PC_MIN_SCALE, PC_WIDTH_OPTIONS, PC_WIDTH_STORAGE_KEY, clampPcScale, formatScale, parsePcCanvasWidth, pcFitScale,
+  pcZoomStep, type PcCanvasWidth
+} from '@/components/panel/panelCanvas'
 import {
   getPanelGrid, normalizePanelLayout, nextLayoutY, defaultItemSize, panelGridVars,
   resolveAllDeviceLayouts, deriveScreenLayout, deriveMobileLayout, serializeLayoutBox,
@@ -33,7 +37,8 @@ import { useUserStore } from '@/stores/user'
  * 顶部切换「电脑 / 大屏 / 手机」：
  *  - 共用图表、筛选器和字段绑定；
  *  - 大屏和手机默认按电脑布局自动派生，拖动/调尺寸/隐藏后成为该端独立布局，互不影响；
- *  - 大屏画布按固定设计稿（1920x1080 或 3840x2160）等比缩小显示，拖动通过 transformScale 跟手。
+ *  - 大屏画布按固定设计稿（1920x1080 或 3840x2160）等比缩小显示，拖动通过 transformScale 跟手；
+ *  - 电脑端画布默认也按固定参考宽度（1280）排布再整体缩放，可以切回「自适应」（见 panelCanvas.ts）。
  */
 const route = useRoute()
 const router = useRouter()
@@ -329,6 +334,7 @@ function switchDevice(dev: PanelDevice) {
   commitCanvasToMap()
   activeDevice.value = dev
   rebuildActiveCanvas()
+  nextTick(measureScrollArea)
 }
 
 function resetDeviceFromPc(dev: 'screen' | 'mobile') {
@@ -341,7 +347,9 @@ function resetDeviceFromPc(dev: 'screen' | 'mobile') {
 
 // ---------- 大屏等比缩放与超屏提示 ----------
 const canvasScrollRef = ref<HTMLDivElement>()
+/** 中间滚动区域的宽和高（量出来的），缩放比例和页面最小高度按它算 */
 const scrollWidth = ref(1000)
+const scrollHeight = ref(600)
 let scrollResizeObserver: ResizeObserver | null = null
 
 const screenScale = computed(() => {
@@ -375,6 +383,110 @@ const screenPageStyle = computed(() => {
       minHeight: `${devices.value.screen.designHeight}px`,
       background: activeAppearance.value.background,
       transform: `scale(${screenScale.value})`,
+      transformOrigin: 'top left'
+    }
+  }
+  return { background: activeAppearance.value.background }
+})
+
+// ---------- 电脑端画布：按参考宽度排布，整体缩放（思路同大屏，见 panelCanvas.ts） ----------
+/** 上次选的参考宽度记在浏览器里；存不了（隐私模式等）就只用这一次 */
+function readPcCanvasWidth(): PcCanvasWidth {
+  try { return parsePcCanvasWidth(localStorage.getItem(PC_WIDTH_STORAGE_KEY)) } catch { return 1280 }
+}
+
+/** 参考宽度：按这个宽度排卡片；'auto' = 跟着中间区域变（以前的做法）。只影响设计器，不改面板数据 */
+const pcCanvasWidth = ref<PcCanvasWidth>(readPcCanvasWidth())
+watch(pcCanvasWidth, (v) => {
+  try { localStorage.setItem(PC_WIDTH_STORAGE_KEY, String(v)) } catch { /* 存不了就算了 */ }
+})
+
+/** 手动调过的比例；null = 适应中间区域 */
+const pcZoom = ref<number | null>(null)
+const pcReferenceWidth = computed(() => (pcCanvasWidth.value === 'auto' ? null : pcCanvasWidth.value))
+const pcScale = computed(() =>
+  pcZoom.value === null ? pcFitScale(scrollWidth.value, pcReferenceWidth.value || 0) : clampPcScale(pcZoom.value)
+)
+const pcScaleText = computed(() => formatScale(pcScale.value))
+
+/** 页面自己（没缩放时）的高度：外层占位块按它乘以比例占位，缩放以后下面才不会空出一块 */
+const pcPageHeight = ref(0)
+const pageEl = ref<HTMLElement>()
+let pageResizeObserver: ResizeObserver | null = null
+
+/** 页面元素的引用回调：每次更新都会被调用，元素换了才重新挂观察器 */
+function onPageEl(el: unknown) {
+  const next = (el as HTMLElement | null) ?? undefined
+  if (next === pageEl.value) return
+  pageEl.value = next
+  pageResizeObserver?.disconnect()
+  if (!next) return
+  if (!pageResizeObserver && typeof ResizeObserver !== 'undefined') {
+    pageResizeObserver = new ResizeObserver(() => {
+      if (pageEl.value) pcPageHeight.value = pageEl.value.offsetHeight
+    })
+  }
+  pageResizeObserver?.observe(next)
+}
+
+/** 当前端画布的缩放比例：大屏按设计稿宽，电脑端按参考宽度（自适应时为 1），手机端不缩放。网格组件按它换算鼠标位移 */
+const canvasScale = computed(() => {
+  if (activeDevice.value === 'screen') return screenScale.value
+  if (activeDevice.value === 'pc' && pcReferenceWidth.value) return pcScale.value
+  return 1
+})
+
+/** 电脑端是否处于「按参考宽度缩放」 */
+const pcCanvasScaled = computed(() => activeDevice.value === 'pc' && pcReferenceWidth.value !== null)
+
+function setPcCanvasWidth(v: PcCanvasWidth) {
+  pcCanvasWidth.value = v
+  pcZoom.value = null
+}
+
+function zoomPc(direction: 1 | -1) {
+  pcZoom.value = pcZoomStep(pcScale.value, direction)
+}
+
+/**
+ * 现在就量一次中间区域。尺寸监听要等下一帧绘制才回调：面板刚载入、切换展示端、拖完分隔条的时候
+ * 马上就要用正确的比例，先量一次，免得先闪一下错误的比例。
+ */
+function measureScrollArea() {
+  const el = canvasScrollRef.value
+  if (!el) return
+  scrollWidth.value = el.clientWidth || 1000
+  scrollHeight.value = el.clientHeight || 600
+  if (pageEl.value) pcPageHeight.value = pageEl.value.offsetHeight
+}
+
+// 拖分隔条松手后量一次（拖动过程中由尺寸监听跟着变）
+watch(resizing, (r) => { if (!r) measureScrollArea() })
+
+/** 画布外层的占位块：按缩放以后的尺寸占位，里面才是原尺寸的页面 */
+const canvasStageStyle = computed(() => {
+  if (activeDevice.value === 'screen') return screenStageStyle.value
+  const width = pcReferenceWidth.value
+  if (activeDevice.value === 'pc' && width) {
+    return {
+      width: `${Math.round(width * pcScale.value)}px`,
+      height: pcPageHeight.value ? `${Math.round(pcPageHeight.value * pcScale.value)}px` : undefined
+    }
+  }
+  return undefined
+})
+
+/** 页面本身：缩放时按参考宽度排，再用 transform 整体缩放 */
+const canvasPageStyle = computed(() => {
+  if (activeDevice.value === 'screen') return screenPageStyle.value
+  const width = pcReferenceWidth.value
+  if (activeDevice.value === 'pc' && width) {
+    return {
+      width: `${width}px`,
+      // 至少把看得见的区域铺满（上下各留 14 像素）；按没缩放时的高度给，所以除以比例
+      minHeight: `${Math.max(360, Math.round((scrollHeight.value - 28) / pcScale.value))}px`,
+      background: activeAppearance.value.background,
+      transform: `scale(${pcScale.value})`,
       transformOrigin: 'top left'
     }
   }
@@ -681,9 +793,11 @@ onMounted(async () => {
   }, 1000)
   if (canvasScrollRef.value) {
     scrollWidth.value = canvasScrollRef.value.clientWidth || 1000
+    scrollHeight.value = canvasScrollRef.value.clientHeight || 600
     scrollResizeObserver = new ResizeObserver((entries) => {
-      const w = entries[0]?.contentRect.width
-      if (w) scrollWidth.value = w
+      const rect = entries[0]?.contentRect
+      if (rect?.width) scrollWidth.value = rect.width
+      if (rect?.height) scrollHeight.value = rect.height
     })
     scrollResizeObserver.observe(canvasScrollRef.value)
   }
@@ -700,8 +814,14 @@ async function openPanel(id: number) {
   activeTab.value = 'panel'
   editingFilterId.value = ''
   panelId.value = id > 0 ? id : null
-  if (id > 0 && await loadPanel(id)) return
+  if (id > 0 && await loadPanel(id)) {
+    await nextTick()
+    measureScrollArea()
+    return
+  }
   await resetToBlankPanel()
+  await nextTick()
+  measureScrollArea()
 }
 
 /** 回到一张空白面板（新建时的样子）。等这些改动触发的监听跑完之前不记"未保存" */
@@ -735,6 +855,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('beforeunload', onBeforeUnload)
   scrollResizeObserver?.disconnect()
+  pageResizeObserver?.disconnect()
   if (clockTimer) clearInterval(clockTimer)
   results.value.clear()
 })
@@ -1045,6 +1166,30 @@ watch(() => route.params.id, (id, old) => {
             <span v-if="activeDevice === 'screen'" class="scale-badge">
               {{ devices.screen.designWidth }}×{{ devices.screen.designHeight }} · {{ Math.round(screenScale * 100) }}%
             </span>
+            <template v-else-if="activeDevice === 'pc'">
+              <el-select
+                :model-value="pcCanvasWidth"
+                size="small"
+                class="pc-width-select"
+                title="设计器里按哪个宽度排卡片。实际页面的宽度跟着窗口变，这里只是预览用的参考宽度"
+                @update:model-value="setPcCanvasWidth"
+              >
+                <el-option v-for="o in PC_WIDTH_OPTIONS" :key="String(o.value)" :label="o.label" :value="o.value" />
+              </el-select>
+              <template v-if="pcReferenceWidth">
+                <el-button-group size="small" class="pc-zoom">
+                  <el-button :icon="ZoomOut" title="缩小" :disabled="pcScale <= PC_MIN_SCALE" @click="zoomPc(-1)" />
+                  <el-button
+                    :class="{ 'is-fit': pcZoom === null }"
+                    :title="pcZoom === null ? `适应中间区域：${pcScaleText}` : `当前 ${pcScaleText}，点这里回到适应中间区域`"
+                    @click="pcZoom = null"
+                  >{{ pcScaleText }}</el-button>
+                  <el-button :icon="ZoomIn" title="放大" :disabled="pcScale >= PC_MAX_SCALE" @click="zoomPc(1)" />
+                </el-button-group>
+                <span class="hint" title="实际页面的宽度跟着窗口变化；设计器里按这个宽度排好卡片，再整体缩放到看得下的大小">按 {{ pcReferenceWidth }} 宽预览</span>
+              </template>
+              <span v-else class="hint"><el-icon class="hint-icon"><Rank /></el-icon>画布跟着中间区域变化；拖卡片标题栏移动，拖右下角调整大小</span>
+            </template>
             <span v-else class="hint"><el-icon class="hint-icon"><Rank /></el-icon>拖卡片标题栏移动，拖右下角调整大小</span>
           </div>
           <div class="tool-right">
@@ -1080,9 +1225,19 @@ watch(() => route.params.id, (id, old) => {
         </div>
 
         <div ref="canvasScrollRef" class="canvas-scroll" @mousedown.self="selectedKey = ''">
-          <div class="canvas-stage" :class="{ 'is-screen-stage': activeDevice === 'screen' }" :style="screenStageStyle">
-            <!-- 模拟实际页面：PC 流体宽度；大屏按固定设计稿缩放；手机 390 框 -->
-            <div class="panel-page" :class="[pageClass, { 'is-dark-page': activeAppearance.dark }]" :style="screenPageStyle" @mousedown.self="selectedKey = ''">
+          <div
+            class="canvas-stage"
+            :class="{ 'is-screen-stage': activeDevice === 'screen', 'is-pc-stage': pcCanvasScaled }"
+            :style="canvasStageStyle"
+          >
+            <!-- 模拟实际页面：PC 按参考宽度排布再整体缩放（或自适应）；大屏按固定设计稿缩放；手机 390 框 -->
+            <div
+              :ref="onPageEl"
+              class="panel-page"
+              :class="[pageClass, { 'is-dark-page': activeAppearance.dark, 'is-pc-scaled': pcCanvasScaled }]"
+              :style="canvasPageStyle"
+              @mousedown.self="selectedKey = ''"
+            >
               <div
                 v-if="activeDevice === 'screen'"
                 class="page-header screen-header"
@@ -1122,7 +1277,7 @@ watch(() => route.params.id, (id, old) => {
                   :col-num="grid.colNum"
                   :row-height="grid.rowHeight"
                   :margin="grid.margin"
-                  :transform-scale="activeDevice === 'screen' ? screenScale : 1"
+                  :transform-scale="canvasScale"
                   :is-draggable="canvasEditable.isDraggable"
                   :is-resizable="canvasEditable.isResizable"
                   :vertical-compact="true"
@@ -1619,6 +1774,18 @@ watch(() => route.params.id, (id, old) => {
   margin: 14px auto;
   overflow: visible;
   position: relative;
+}
+// 电脑端按参考宽度缩放：占位块居中，页面加一圈投影，看得出 1280 宽的边界
+.canvas-stage.is-pc-stage {
+  margin: 14px auto;
+  position: relative;
+}
+.panel-page.is-pc-scaled { box-shadow: 0 2px 12px rgba(15, 23, 42, 0.14); }
+.pc-width-select { width: 96px; }
+.pc-zoom {
+  // 「适应」状态下的比例用主题色加粗，一眼看出现在不是手动调的
+  .el-button + .el-button { margin-left: 0; }
+  .is-fit { color: #409eff; font-weight: 600; }
 }
 
 .panel-page {
