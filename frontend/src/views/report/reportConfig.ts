@@ -582,6 +582,8 @@ export interface TablePaginationInput {
   totalRows: number
   /** 表体最后几行是合计行：只出现在最后一段的末尾，不单独占一页 */
   footerRows?: number
+  /** 小计行排在表体的第几行（从 0 起，按先后）：分组表每个分组后面一行。哪一段都不从小计行开头——它跟着它上面那一行 */
+  subtotalRows?: number[]
 }
 
 export interface TableSegment {
@@ -609,7 +611,8 @@ function rowsFit(height: number, rowHeight: number): number {
 
 /**
  * 一张表怎么分段：原页的框里放得下的前几行，其余的按整页版心切成若干续页。
- * 小计行跟着它原来的位置；合计行只出现在最后一段的末尾——最后一段只剩合计一行时，从前一段挪一行过来，
+ * 哪一段都不从小计行开头：切口正好落在小计行前面时往前挪一行，小计跟着它上面那一行走（原页的框里因此可能空出一行）。
+ * 合计行只出现在最后一段的末尾——最后一段只剩合计一行时，从前一段挪一行过来，
  * 不让它孤零零占一页（前一段挪完就空了的不挪）。
  * 分不了段（表头比版心还高、或者一行数据都没有）时 segments 是空的：调用方按原来的方式整张表显示。
  */
@@ -621,15 +624,23 @@ export function paginateTable(input: TablePaginationInput): TablePaginationPlan 
   const rowsPerPage = rowsFit(input.contentHeight - PAGE_SAFETY_MM - headerHeight - frameExtra, rowHeight)
   if (!(rowHeight > 0) || totalRows <= 0 || rowsPerPage <= 0) return { segments: [], rowsPerPage }
 
-  const first = Math.min(totalRows, rowsFit(input.frameHeight - headerHeight, rowHeight))
-  const segments: TableSegment[] = [{ start: 0, end: first, page: 0 }]
-  let start = first
-  let page = 1
+  // 小计行不当一段的第一行：从 from 到 to 的一段，to 正好是（连着的）小计行时往前挪；这一段至少留一行
+  const keepWithPrev = new Set((input.subtotalRows ?? []).filter(i => Number.isInteger(i) && i >= 0 && i < totalRows))
+  const cutBefore = (from: number, to: number) => {
+    while (to > from + 1 && to < totalRows && keepWithPrev.has(to)) to--
+    return to
+  }
+
+  // 第一段在原来的框里（放得下几行画几行），其余的按整页版心切
+  const segments: TableSegment[] = []
+  let start = 0
+  let page = 0
   while (start < totalRows) {
-    const end = Math.min(totalRows, start + rowsPerPage)
+    const capacity = page === 0 ? rowsFit(input.frameHeight - headerHeight, rowHeight) : rowsPerPage
+    const end = cutBefore(start, Math.min(totalRows, start + capacity))
     segments.push({ start, end, page })
-    page++
     start = end
+    page++
   }
 
   const footerRows = Math.min(Math.max(input.footerRows ?? 0, 0), totalRows)
@@ -637,8 +648,9 @@ export function paginateTable(input: TablePaginationInput): TablePaginationPlan 
   if (footerRows > 0 && segments.length > 1 && last.end - last.start <= footerRows) {
     const prev = segments[segments.length - 2]!
     if (prev.end - prev.start > 1) {
-      prev.end -= 1
-      last.start -= 1
+      // 挪过来的那一行是小计的话，把它上面那一行也挪过来：最后一段同样不从小计行开头
+      prev.end = cutBefore(prev.start, last.start - 1)
+      last.start = prev.end
     }
   }
   return { segments, rowsPerPage }
@@ -706,7 +718,8 @@ export function planReportPages(
         rowHeight,
         headerRows: info.head,
         totalRows: info.rows,
-        footerRows: info.footer
+        footerRows: info.footer,
+        subtotalRows: info.subtotals
       })
       // 有数据却一段都分不出来：续页连表头都放不下
       if (plan.segments.length === 0) blocked.push(j)

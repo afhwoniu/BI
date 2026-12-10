@@ -12,7 +12,7 @@ import ReportDocument from './components/ReportDocument.vue'
 import {
   DEFAULT_TABLE_ROW_HEIGHT, PAGE_SAFETY_MM, contentSizeMm, describeDesignItem, describeItem, itemInnerHeightMm,
   paginateTable, parseReportLayout, parseTablePagination, planReportPages, withTablePagination,
-  type ReportLayout
+  type ReportLayout, type TablePaginationInput
 } from './reportConfig'
 
 type RenderItem = Parameters<typeof describeItem>[0]
@@ -130,6 +130,34 @@ describe('paginateTable：一张表怎么分段', () => {
     expect(paginateTable({ ...base, frameHeight: 66, totalRows: 100, frameExtra: -3 }).rowsPerPage).toBe(31)
   })
 
+  it('哪一段都不从小计行开头：切口正好落在小计行前面时往前挪一行，小计跟着它上面那一行', () => {
+    const cuts = (input: Omit<TablePaginationInput, keyof typeof base>) => paginateTable({ ...base, ...input }).segments.map(s => [s.start, s.end])
+
+    // 框里放得下第 0—6 行，第 7 行是小计：原页只画到第 5 行，续页从第 6 行开始，后面跟着它的小计
+    expect(cuts({ frameHeight: 66, totalRows: 60, footerRows: 1, subtotalRows: [7, 20] })).toEqual([[0, 6], [6, 37], [37, 60]])
+
+    // 续页之间的切口也是一样：第 38 行是小计，这一页只放到第 37 行；后面的页仍然放满 31 行
+    expect(cuts({ frameHeight: 66, totalRows: 70, footerRows: 1, subtotalRows: [38, 67] })).toEqual([[0, 7], [7, 37], [37, 68], [68, 70]])
+
+    // 连着两行小计（多级分组）：一起挪到下一页
+    expect(cuts({ frameHeight: 66, totalRows: 70, footerRows: 1, subtotalRows: [37, 38] })).toEqual([[0, 7], [7, 36], [36, 67], [67, 70]])
+
+    // 切口不在小计行上：和没有这条规则时一模一样
+    expect(cuts({ frameHeight: 66, totalRows: 60, footerRows: 1, subtotalRows: [20] })).toEqual([[0, 7], [7, 38], [38, 60]])
+    expect(cuts({ frameHeight: 66, totalRows: 60, footerRows: 1 })).toEqual([[0, 7], [7, 38], [38, 60]])
+  })
+
+  it('最后一段只剩合计时挪一行过来，挪过来的是小计就连它上面那一行一起挪', () => {
+    // 第 37 行是小计、第 38 行是合计：第二页本来到第 37 行为止（[7,38)），最后一段 [38,39) 只剩合计；
+    // 挪过来的第 37 行是小计，再挪一行 → 第二页 [7,36)，最后一段 [36,39) = 数据行 + 小计 + 合计
+    const plan = paginateTable({ ...base, frameHeight: 66, totalRows: 39, footerRows: 1, subtotalRows: [37] })
+    expect(plan.segments.map(s => [s.start, s.end])).toEqual([[0, 7], [7, 36], [36, 39]])
+
+    // 原页的框里只放得下 1 行：不能再让（让了原页就是空的），后面的小计只好到续页开头
+    expect(paginateTable({ ...base, frameHeight: 16, totalRows: 3, footerRows: 1, subtotalRows: [1] }).segments.map(s => [s.start, s.end]))
+      .toEqual([[0, 1], [1, 3]])
+  })
+
   it('刚好整除时不因为浮点误差少算一行', () => {
     // 框里放内容 72 毫米：去掉表头 64 毫米 = 8 行
     expect(paginateTable({ ...base, frameHeight: 72, totalRows: 50 }).segments[0]).toEqual({ start: 0, end: 8, page: 0 })
@@ -149,7 +177,7 @@ describe('planReportPages：整份报表的页面计划', () => {
   const plainTable = item({ id: 31 })
   const text = item({ id: 12, itemType: 'text', chartId: null, chartType: null, textContent: '说明', layoutJson: '{"unit":"mm","x":0,"y":0,"width":80,"height":20}' })
   // 框 70 毫米，去掉内边距和边框以后放内容 65.6 毫米：(65.6 − 8) / 8 = 7 行
-  const rows100 = { rows: 100, head: 1, footer: 1 }
+  const rows100 = { rows: 100, head: 1, footer: 1, subtotals: [] as number[] }
   // 续页上还是这个框：内边距 2 毫米 + 边框 0.5 磅，每页能放行的高度再扣掉 4.35 毫米 → (257 − 1 − 8 − 4.35) / 8 = 30 行
   const frameExtra = 4 + 0.5 * (25.4 / 72) * 2
   /** 页面计划吃的是 describeItem 读出来的描述（查看页、设计器都是先读再排） */
@@ -180,13 +208,22 @@ describe('planReportPages：整份报表的页面计划', () => {
     expect(plan.pageCount).toBe(6)
   })
 
+  it('切口落在小计行前面时按规则挪：原页少画一行，续页从它上面那一行开始', () => {
+    // 小计在第 7、36、65 行：原页的框里放得下 7 行，但第 7 行是小计 → 原页只画 6 行；
+    // 续页之间的切口也一样（每页本来到第 36、65 行）
+    const plan = planOf([[table]], { '0.0': { ...rows100, subtotals: [7, 36, 65] } })
+    expect(plan.pages[0]!.ranges).toEqual({ 0: [0, 6] })
+    expect(plan.pages[0]!.continuations.map(c => c.range)).toEqual([[6, 35], [35, 64], [64, 94], [94, 100]])
+    expect(plan.pageCount).toBe(5)
+  })
+
   it('没开自动跨页、不是表格、还没取到数：都不跨页，页数就是报表的页面数', () => {
     expect(planOf([[item(), text], [plainTable]], { '0.0': rows100 })).toMatchObject({ extraPages: [0, 0], pageCount: 2 })
     // 行数还没报上来
     expect(planOf([[table]]).pages[0]!.ranges).toEqual({})
     expect(planOf([[table]])).toMatchObject({ extraPages: [0], pageCount: 1 })
     // 框里放得下
-    expect(planOf([[table]], { '0.0': { rows: 7, head: 1, footer: 0 } })).toMatchObject({ extraPages: [0], pageCount: 1 })
+    expect(planOf([[table]], { '0.0': { rows: 7, head: 1, footer: 0, subtotals: [] } })).toMatchObject({ extraPages: [0], pageCount: 1 })
     // 文字元素即使有行数也不算
     expect(planOf([[text]], { '0.0': rows100 })).toMatchObject({ extraPages: [0], pageCount: 1 })
   })
@@ -243,7 +280,7 @@ vi.mock('./components/reportQuery', async (importOriginal) => {
     ...actual,
     useReportQueries: (...args: Parameters<typeof actual.useReportQueries>) => {
       const state = actual.useReportQueries(...args)
-      state.ctx.tableRows['0.0'] = { rows: NAMES.length, head: 1, footer: 0 }
+      state.ctx.tableRows['0.0'] = { rows: NAMES.length, head: 1, footer: 0, subtotals: [] }
       state.ctx.results['0.0'] = { result: tableResult, pending: [], failed: false }
       // 原页上的元素会报一个空上来：别让它把填好的行数冲掉
       const report = state.ctx.reportTableRows

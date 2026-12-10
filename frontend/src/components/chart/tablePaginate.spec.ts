@@ -62,26 +62,26 @@ describe('sliceBodyRows：按最终显示的行切片', () => {
 })
 
 describe('tableShape：这张表画出来有多少行', () => {
-  it('表体行数含小计、合计；表头几行跟着列设置；最后是合计行记 1', () => {
-    expect(tableShape({ table: group } as ChartQueryResult, null)).toEqual({ rows: 7, head: 1, footer: 1 })
+  it('表体行数含小计、合计；表头几行跟着列设置；最后是合计行记 1；小计行记下排在第几行', () => {
+    expect(tableShape({ table: group } as ChartQueryResult, null)).toEqual({ rows: 7, head: 1, footer: 1, subtotals: [2, 5] })
     // 后两列带了上级表头：两层表头
     const two: ChartTableResult = {
       ...group,
       columns: [columns[0]!, { ...columns[1]!, measureKey: '医生数', group: '门诊' }, { ...columns[2]!, group: '门诊' }]
     }
-    expect(tableShape({ table: two } as ChartQueryResult, null)).toEqual({ rows: 7, head: 2, footer: 1 })
+    expect(tableShape({ table: two } as ChartQueryResult, null)).toEqual({ rows: 7, head: 2, footer: 1, subtotals: [2, 5] })
     // 设计器里把带上级表头的列都隐藏了：表头变回一层（设置按度量的键匹配）
     const hidden = { table: { columns: [{ key: '医生数', hidden: true }, { key: '人次', hidden: true }] } }
     expect(tableShape({ table: two } as ChartQueryResult, hidden)!.head).toBe(1)
     // 只隐藏其中一个：另一列还带着上级表头，还是两层
     expect(tableShape({ table: two } as ChartQueryResult, { table: { columns: [{ key: '人次', hidden: true }] } })!.head).toBe(2)
     // 没有合计行
-    expect(tableShape({ table: { ...group, rows: group.rows.slice(0, 6) } } as ChartQueryResult, null)).toEqual({ rows: 6, head: 1, footer: 0 })
+    expect(tableShape({ table: { ...group, rows: group.rows.slice(0, 6) } } as ChartQueryResult, null)).toEqual({ rows: 6, head: 1, footer: 0, subtotals: [2, 5] })
   })
 
-  it('旧后端没有表格模型：按「类别 × 度量」的简单表算；没有结果返回 null', () => {
-    expect(tableShape({ categories: ['甲', '乙'], series: [{ name: '人次', data: [1, 2] }], kpi: { current: 3 } } as ChartQueryResult, null)).toEqual({ rows: 3, head: 1, footer: 1 })
-    expect(tableShape({ categories: ['甲'], series: [{ name: '人次', data: [1] }] } as ChartQueryResult, null)).toEqual({ rows: 1, head: 1, footer: 0 })
+  it('旧后端没有表格模型：按「类别 × 度量」的简单表算（没有小计行）；没有结果返回 null', () => {
+    expect(tableShape({ categories: ['甲', '乙'], series: [{ name: '人次', data: [1, 2] }], kpi: { current: 3 } } as ChartQueryResult, null)).toEqual({ rows: 3, head: 1, footer: 1, subtotals: [] })
+    expect(tableShape({ categories: ['甲'], series: [{ name: '人次', data: [1] }] } as ChartQueryResult, null)).toEqual({ rows: 1, head: 1, footer: 0, subtotals: [] })
     expect(tableShape(null, null)).toBeNull()
   })
 })

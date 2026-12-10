@@ -1488,6 +1488,17 @@ watch(isTableType, (v) => { if (!v && activeTab.value === 'table') activeTab.val
 /** 当前图表类型用得上的样式项：用不上的不显示（饼图没有 X 轴旋转、堆叠，改了也没反应） */
 const caps = computed(() => styleCaps(form.value.chartType))
 
+/**
+ * 行维度带日期粒度、没选排序依据、开了 TOP N：后端按数值挑出前 N 个时间点（不是时间上最早的 N 个），图上仍按时间先后排。
+ * 右侧据此给出一句说明
+ */
+const topByValueOnDate = computed(() => {
+  const s = spec.value
+  if (!s.topN.enabled || s.sort.field) return false
+  const first = s.dimensions[0]
+  return !!first?.granularity && first.granularity !== 'none'
+})
+
 /** 某个度量在"列设置"里的一条（按别名对应）。条目在 ensureColumnSettings 里建好，这里只读 */
 function columnSetting(m: any): any {
   const key = m.alias || m.field
@@ -2036,6 +2047,9 @@ const enableCompare = computed({
                 <el-checkbox v-model="spec.topN.showOther" style="margin-left:12px">其余合并为"其他"</el-checkbox>
                 <div v-if="spec.seriesDimension" class="hint" style="width:100%;line-height:1.7">
                   带系列维度时按类别的合计（各系列相加）排名，每个类别的全部系列都保留{{ spec.dimensions.length > 1 ? '；表格有多个行维度时，类别指行维度的组合' : '' }}。
+                </div>
+                <div v-if="topByValueOnDate" class="hint" style="width:100%;line-height:1.7">
+                  行维度是日期又没选排序依据：按数值挑出前 N 个时间点，图上仍按时间先后排。
                 </div>
               </el-form-item>
             </div>

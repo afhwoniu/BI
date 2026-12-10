@@ -123,6 +123,8 @@ export interface TableShape {
   head: number
   /** 表体最后有几行是合计行 */
   footer: number
+  /** 小计行在表体里排第几行（从 0 起，按先后）：跨页时不让哪一页从小计行开头 */
+  subtotals: number[]
 }
 
 /**
@@ -135,14 +137,17 @@ export function tableShape(result: ChartQueryResult | null, spec: any): TableSha
   if (table) {
     const columns = applyColumnSettings(table.columns ?? [], spec?.table?.columns).filter(c => !c.hidden)
     const rows = table.rows ?? []
+    const subtotals: number[] = []
+    rows.forEach((row, index) => { if (row.kind === 'subtotal') subtotals.push(index) })
     return {
       rows: rows.length,
       head: headerRows(columns).length,
-      footer: rows.length > 0 && rows[rows.length - 1]!.kind === 'total' ? 1 : 0
+      footer: rows.length > 0 && rows[rows.length - 1]!.kind === 'total' ? 1 : 0,
+      subtotals
     }
   }
   const categories = result.categories || []
-  return { rows: categories.length + (result.kpi ? 1 : 0), head: 1, footer: result.kpi ? 1 : 0 }
+  return { rows: categories.length + (result.kpi ? 1 : 0), head: 1, footer: result.kpi ? 1 : 0, subtotals: [] }
 }
 
 /**
