@@ -49,6 +49,19 @@ public class ChartQueryPlan
     /// <summary>TopN 生效行数</summary>
     public int TopNRows { get; set; }
 
+    /// <summary>
+    /// 带系列维度的 TOP N：按「类别」取前 N 个——每个类别的全部系列都保留，而不是把 类别×系列 的组合行硬截断
+    /// （那样一个类别可能只剩部分系列）。这时 <see cref="MainSql"/> 和 <see cref="OtherSql"/> 只是模板，
+    /// 要等 <see cref="TopCategoriesSql"/> 查出名单、补上「只取这些类别」的条件以后才能执行（见 ChartRowLoader）。
+    /// </summary>
+    public bool TopNByCategory { get; set; }
+
+    /// <summary>带系列的 TOP N：按类别合计排出来的前 N 个类别（一行一个类别；TopNByCategory 时才有）</summary>
+    public string? TopCategoriesSql { get; set; }
+
+    /// <summary><see cref="FilteredSql"/> 里有没有 WHERE 条件（往后面追加条件时要知道该接 WHERE 还是 AND）</summary>
+    public bool FilteredHasWhere { get; set; }
+
     // ---------- 表格（图表类型 table）：多维查询与补充重算所需的信息 ----------
 
     /// <summary>进入查询的行维度（已过白名单；表格最多 3 个，其余图表 1 个）</summary>
@@ -138,7 +151,8 @@ public static class ChartQueryEngine
     public const int MaxTableDims = 3;
     /// <summary>交叉表格列维度（系列维度）取值上限</summary>
     public const int MaxPivotColumns = 60;
-    private const string OtherLabel = "其他";
+    /// <summary>TOP N 合并出来的那一类叫「其他」；也是交叉表里溢出列的名字</summary>
+    public const string OtherLabel = "其他";
     private const string TotalLabel = "合计";
 
     private static readonly HashSet<string> AllowedAggs = new(StringComparer.OrdinalIgnoreCase)
@@ -360,6 +374,7 @@ public static class ChartQueryEngine
         if (whereParts.Count > 0)
             inner += $" WHERE {string.Join(" AND ", whereParts)}";
         plan.FilteredSql = inner;
+        plan.FilteredHasWhere = whereParts.Count > 0;
         plan.ParamSnapshot = parameters.Select(p => new BusinessSqlParam(p.Name, p.Value)).ToList();
         plan.SeriesField = seriesDim?.Field;
         plan.SeriesExpr = seriesDim == null ? null : DateGrainExpr(seriesDim.Field, seriesDim.Granularity, dialect);
@@ -405,8 +420,6 @@ public static class ChartQueryEngine
             selectParts.Add($"{seriesExpr} AS {seriesDim.Field}");
             groupParts.Add(seriesExpr);
             plan.HasSeriesSplit = true;
-            if (spec.TopN is { Enabled: true, ShowOther: true })
-                plan.Skipped.Add("启用系列维度时 TOP N 不做\"其他\"合并（其余分组直接丢弃）");
         }
 
         selectParts.AddRange(measureParts);
@@ -436,7 +449,43 @@ public static class ChartQueryEngine
             : innerWithGroup;
 
         var topN = spec.TopN;
-        if (topN is { Enabled: true })
+        if (topN is { Enabled: true } && seriesDim != null)
+        {
+            // 带系列维度的 TOP N：按「类别」取前 N 个，每个类别的全部系列都保留（见 ChartQueryPlan.TopNByCategory）。
+            // 分三步查，由 ChartRowLoader 执行：① 类别合计排名取前 N 个类别；② 主查询只取名单内的类别（类别 × 系列）；
+            // ③ 勾了「其他」时，名单之外的全部类别按系列合计。不用 CTE 和 IN 子查询：MySQL 5.7、Doris 都能跑，
+            // 同环比的平移查询也能沿用本期的名单（只平移日期参数），上下两期才对得上。
+            var n = Math.Clamp(topN.Count <= 0 ? 10 : topN.Count, 1, 100);
+            plan.TopNRows = n;
+            plan.TopNByCategory = true;
+
+            // 类别合计：不带系列分组，所以排序依据的度量是在类别内跨系列求和（平均这类非可加度量则是重新聚合）。
+            // 列里没有系列列，排序列的序号要按「维度之后就是度量」重新算；方向与主查询一致（上面已经定好）
+            // 缺省排序遇到日期粒度维度时按时间升序（上面已经定好）：类别排名也按第 1 列，取的是最早的 N 个
+            var byTime = !explicitField && HasGrain(dim);
+            var categoryOrdinal = byTime ? 1 : ResolveSortOrdinal(sort?.Field, dims.Select(d => d.Field), measureAliases, dims.Count);
+            var categoryOrderBy = BuildOrderBy(categoryOrdinal, dir, false, dims.Count);
+            var categoryGrouped =
+                $"SELECT {string.Join(", ", selectParts.Take(dims.Count))}, {string.Join(", ", measureParts)} FROM ({inner}) AS t" +
+                $" GROUP BY {string.Join(", ", groupParts.Take(dims.Count))}";
+            plan.TopCategoriesSql = dialect switch
+            {
+                "sqlserver" => $"SELECT TOP {n} * FROM ({categoryGrouped}) __gw {categoryOrderBy}",
+                // 排序带着 LIMIT：Doris 会丢弃派生表里不带 LIMIT 的排序
+                _ => $"{categoryGrouped} {categoryOrderBy} LIMIT {n}"
+            };
+
+            // 主查询和「其他」查询先留成模板（内层是 plan.FilteredSql 原文），名单出来后由 ApplyCategoryFilter 补条件
+            plan.MainSql = $"{innerWithGroup} {orderBy}";
+            if (topN.ShowOther)
+            {
+                plan.OtherSql =
+                    $"SELECT '{OtherLabel}' AS {dims[0].Field}, {plan.SeriesExpr} AS {seriesDim!.Field}, {string.Join(", ", measureParts)}" +
+                    $" FROM ({inner}) AS t GROUP BY {plan.SeriesExpr}";
+                plan.OtherParameters = parameters.ToList();
+            }
+        }
+        else if (topN is { Enabled: true })
         {
             var n = Math.Clamp(topN.Count <= 0 ? 10 : topN.Count, 1, 100);
             plan.TopNRows = n;
@@ -483,13 +532,16 @@ public static class ChartQueryEngine
 
     /// <summary>
     /// 生成表格在计划阶段就能确定的补充查询：分组小计（按前 Level 个行维度）、交叉表的行合计（按全部行维度）、合计。
-    /// 只在含非可加度量且未启用 TOP N 时生成——TOP N 截断后的小计/合计只按显示出来的数据在内存里加总。
+    /// 只在含非可加度量时生成——求和、计数可以直接把下级相加；平均、去重计数、最大最小、公式度量必须回到库里按分组级别重新聚合。
+    /// 不带系列的 TOP N 截断后小计没有意义，不生成；带系列的 TOP N 是「前 N 个类别 + 其他」，数据是全的，
+    /// 照常生成，执行时由 ChartTableRunner 给小计、行合计带上「只取名单内的类别」的条件（合计是全部数据的）。
     /// </summary>
+    /// <param name="plan">查询计划（这里要看它是不是按类别取前 N）</param>
     private static void BuildTableQueries(
         ChartSpecV2 spec, List<ChartSpecDimension> dims, ChartSpecDimension? seriesDim,
         string inner, ChartQueryPlan plan)
     {
-        if (spec.TopN is { Enabled: true }) return;
+        if (spec.TopN is { Enabled: true } && !plan.TopNByCategory) return;
         if (plan.TableMeasures.All(IsAdditiveMeasure)) return;
 
         var cfg = spec.Table ?? new ChartSpecTable();
@@ -501,7 +553,9 @@ public static class ChartQueryEngine
 
         if (mode == "group" && cfg.ShowSubtotal && dims.Count >= 2)
         {
-            for (var level = 1; level < dims.Count; level++)
+            // 带系列维度时最后一个行维度下面还有一层系列行，它也是一级分组，也要小计；不带系列时它下面直接是数据行，不用
+            var lastLevel = seriesDim != null ? dims.Count : dims.Count - 1;
+            for (var level = 1; level <= lastLevel; level++)
                 plan.TableQueries.Add(new ChartTableQuery("subtotal", level,
                     $"SELECT {DimSelect(level)}, {measures} FROM ({inner}) AS t GROUP BY {DimGroup(level)}",
                     plan.ParamSnapshot));
@@ -509,6 +563,12 @@ public static class ChartQueryEngine
         if (isPivot && cfg.ShowRowTotal)
             plan.TableQueries.Add(new ChartTableQuery("rowtotal", dims.Count,
                 $"SELECT {DimSelect(dims.Count)}, {measures} FROM ({inner}) AS t GROUP BY {DimGroup(dims.Count)}",
+                plan.ParamSnapshot));
+        // 带系列的 TOP N：「其他」这一组（分组表的小计）或这一行（交叉表的行合计）是名单之外的全部数据重新聚合，
+        // 上面的查询算不到它。执行时由 ChartTableRunner 把「只取名单内的类别」的条件取反
+        if (plan.TopNByCategory && plan.OtherSql != null && ((mode == "group" && cfg.ShowSubtotal) || (isPivot && cfg.ShowRowTotal)))
+            plan.TableQueries.Add(new ChartTableQuery("other", 1,
+                $"SELECT '{OtherLabel}' AS {dims[0].Field}, {measures} FROM ({inner}) AS t",
                 plan.ParamSnapshot));
         if (cfg.ShowTotal)
             plan.TableQueries.Add(new ChartTableQuery("total", 0,
@@ -620,13 +680,16 @@ public static class ChartQueryEngine
         rows = SortRows(spec, rows, dim, seriesDim);
         result.RawData = rows;
 
+        // 按类别取前 N 时，维度值为空的类别是一个正经类别（参与排名、可能进「其他」），显示成「(空)」而不是一片空白
+        var labelNull = IsTopNByCategory(spec);
         string DimVal(Dictionary<string, object?> r) =>
             r.TryGetValue(dim.Field, out var v) ? v?.ToString() ?? string.Empty : string.Empty;
+        string DimLabel(string v) => v.Length == 0 && labelNull ? NullLabel : v;
 
         if (seriesDim == null)
         {
             // 常规：每行一个类别，每度量一条系列
-            result.Categories = rows.Select(DimVal).ToList();
+            result.Categories = rows.Select(r => DimLabel(DimVal(r))).ToList();
             foreach (var m in spec.Measures)
             {
                 var alias = MeasureAlias(m);
@@ -655,6 +718,8 @@ public static class ChartQueryEngine
         {
             // 系列拆分：每 seriesDim 值一条系列；超过 MaxSeries 的取值合并成一条"其他(n+)"
             var categories = new List<string>();
+            // 与 categories 一一对应的原始取值：空的类别显示成「(空)」，查值时还得用它原来的名字（空串）
+            var rawCats = new List<string>();
             var seenCats = new HashSet<string>(StringComparer.Ordinal);
             var seriesValues = new List<string>();
             var seenSeries = new HashSet<string>(StringComparer.Ordinal);
@@ -668,7 +733,12 @@ public static class ChartQueryEngine
             {
                 var cat = DimVal(r);
                 var sv = SeriesVal(r);
-                if (seenCats.Add(cat) && cat.Length > 0) categories.Add(cat);
+                // 没有名字的类别平时不列出来（点不出来、也没法当筛选值）；按类别取前 N 时它是「(空)」，要列出来
+                if (seenCats.Add(cat) && (cat.Length > 0 || labelNull))
+                {
+                    categories.Add(DimLabel(cat));
+                    rawCats.Add(cat);
+                }
                 if (seenSeries.Add(sv))
                 {
                     if (seriesValues.Count < MaxSeries) seriesValues.Add(sv);
@@ -681,9 +751,10 @@ public static class ChartQueryEngine
             result.Categories = categories;
             foreach (var sv in seriesValues)
             {
-                var data = new List<object?>();
-                foreach (var cat in categories)
+                var data = new List<object?>(categories.Count);
+                for (var i = 0; i < categories.Count; i++)
                 {
+                    var cat = rawCats[i];
                     if (sv.StartsWith(OtherLabel) && sv.Contains('+'))
                     {
                         // 合并溢出系列：取所有未单独列出的系列值在当前类别上的合计
@@ -748,7 +819,14 @@ public static class ChartQueryEngine
         if (seriesField == null)
         {
             // 按类别名对齐：yoy 系列的下标与 categories 对齐（缺失补 null）
-            var map = shiftedRows.ToDictionary(r => Val(r, dimField), r => r.TryGetValue(measureAlias, out var v) ? v : null);
+            // 按类别取前 N 时空的类别显示成「(空)」，对齐时也用这个名字去找
+            var nullLabel = IsTopNByCategory(spec) ? NullLabel : null;
+            string Cat(Dictionary<string, object?> r)
+            {
+                var k = Val(r, dimField);
+                return k.Length == 0 && nullLabel != null ? nullLabel : k;
+            }
+            var map = shiftedRows.ToDictionary(Cat, r => r.TryGetValue(measureAlias, out var v) ? v : null);
             var series = new SeriesDataV2
             {
                 Name = $"{MeasureAliasOrFirst(spec)}（{(isYoy ? "同比" : "环比")}）",
@@ -760,8 +838,15 @@ public static class ChartQueryEngine
         else
         {
             // 系列拆分模式：汇总各系列值合计形成一条对比线
+            // 按类别取前 N 时空的类别显示成「(空)」，对齐时也用这个名字去找
+            var nullLabel = IsTopNByCategory(spec) ? NullLabel : null;
+            string Cat(Dictionary<string, object?> r)
+            {
+                var k = Val(r, dimField);
+                return k.Length == 0 && nullLabel != null ? nullLabel : k;
+            }
             var byCat = shiftedRows
-                .GroupBy(r => Val(r, dimField))
+                .GroupBy(Cat)
                 .ToDictionary(
                     g => g.Key,
                     g => g.Select(r => r.TryGetValue(measureAlias, out var v) ? v : null)
@@ -1044,29 +1129,34 @@ public static class ChartQueryEngine
             return rows;
         }
 
+        // 其余的行维度（表格最多 3 个）：第一个维度相同的行，再按后面几个维度定先后。
+        // 不排的话下级的先后就是数据库返回的顺序，Doris 每次都可能不一样（2026-12-10 实测：同一份定义连查 4 次 4 种顺序）。
+        // 只有一个行维度的图表这里是空的，排序与原来完全一样
+        var restDimFields = spec.Dimensions.Skip(1).Select(d => d.Field).ToList();
+
         List<Dictionary<string, object?>> sorted;
         if (seriesDim == null)
         {
             // 一行一个类别
             if (byDim)
             {
-                sorted = (ascending
-                        ? rows.OrderBy(r => DimValue(r, dim.Field), StringComparer.Ordinal)
-                        : rows.OrderByDescending(r => DimValue(r, dim.Field), StringComparer.Ordinal))
-                    .ToList();
+                var byName = ascending
+                    ? rows.OrderBy(r => DimValue(r, dim.Field), StringComparer.Ordinal)
+                    : rows.OrderByDescending(r => DimValue(r, dim.Field), StringComparer.Ordinal);
+                sorted = ThenRestDims(byName).ToList();
             }
             else
             {
                 var nonNullFirst = rows.OrderBy(r => MeasureValue(r).HasValue ? 0 : 1);
-                sorted = (ascending
-                        ? nonNullFirst.ThenBy(r => MeasureValue(r)).ThenBy(r => DimValue(r, dim.Field), StringComparer.Ordinal)
-                        : nonNullFirst.ThenByDescending(r => MeasureValue(r)).ThenByDescending(r => DimValue(r, dim.Field), StringComparer.Ordinal))
-                    .ToList();
+                var byValue = ascending
+                    ? nonNullFirst.ThenBy(r => MeasureValue(r)).ThenBy(r => DimValue(r, dim.Field), StringComparer.Ordinal)
+                    : nonNullFirst.ThenByDescending(r => MeasureValue(r)).ThenByDescending(r => DimValue(r, dim.Field), StringComparer.Ordinal);
+                sorted = ThenRestDims(byValue).ToList();
             }
         }
         else
         {
-            // 系列拆分：类别按维度值（或该类别各系列的合计）排序，类别内按系列值排序
+            // 系列拆分：类别按维度值（或该类别各系列的合计）排序，类别内按后面几个行维度、再按系列值排序
             var groups = rows.GroupBy(r => DimValue(r, dim.Field)).ToList();
             IOrderedEnumerable<IGrouping<string, Dictionary<string, object?>>> orderedGroups;
             if (byDim)
@@ -1083,12 +1173,117 @@ public static class ChartQueryEngine
                     ? nonEmptyFirst.ThenBy(g => g.Sum(r => MeasureValue(r) ?? 0)).ThenBy(g => g.Key, StringComparer.Ordinal)
                     : nonEmptyFirst.ThenByDescending(g => g.Sum(r => MeasureValue(r) ?? 0)).ThenByDescending(g => g.Key, StringComparer.Ordinal);
             }
-            sorted = orderedGroups
-                .SelectMany(g => g.OrderBy(r => DimValue(r, seriesDim.Field), StringComparer.Ordinal))
-                .ToList();
+            var withinKeys = restDimFields.Append(seriesDim.Field).ToList();
+            List<Dictionary<string, object?>> Within(IEnumerable<Dictionary<string, object?>> group)
+            {
+                var ordered = group.OrderBy(r => DimValue(r, withinKeys[0]), StringComparer.Ordinal);
+                foreach (var key in withinKeys.Skip(1))
+                    ordered = ordered.ThenBy(r => DimValue(r, key), StringComparer.Ordinal);
+                return ordered.ToList();
+            }
+            sorted = orderedGroups.SelectMany(Within).ToList();
+            // 「其他」的几行（每个系列取值一行）那一条查询没写排序，数据库给什么顺序就是什么顺序；也按系列值排一下，每次查询的先后才一样
+            otherRows = Within(otherRows);
         }
         sorted.AddRange(otherRows);
         return sorted;
+
+        IOrderedEnumerable<Dictionary<string, object?>> ThenRestDims(IOrderedEnumerable<Dictionary<string, object?>> source)
+        {
+            foreach (var field in restDimFields)
+                source = source.ThenBy(r => DimValue(r, field), StringComparer.Ordinal);
+            return source;
+        }
+    }
+
+    // ---------- 带系列维度的 TOP N：按类别取前 N ----------
+
+    /// <summary>按类别取前 N 时，维度值为空的类别显示成这个（它照常参与排名，也可能并入「其他」）</summary>
+    public const string NullLabel = "(空)";
+
+    /// <summary>图表是否按「类别」取前 N：开了 TOP N 且带系列维度。这时只列前 N 个类别，每个类别的全部系列都保留</summary>
+    public static bool IsTopNByCategory(ChartSpecV2 spec)
+        => spec.TopN is { Enabled: true } && spec.SeriesDimension != null;
+
+    /// <summary>
+    /// 「只取这些类别」的条件。memberRows 是前 N 个类别（<see cref="ChartQueryPlan.TopCategoriesSql"/> 查出来的行，
+    /// 或从结果行里归并出来的类别）。同一个参数在一条 SQL 里只用一次，所以每个取值各起一个参数名。
+    /// 维度值为空的类别用 IS NULL 匹配；等值比较包在 CASE WHEN 里，让整个条件只有真、假两种结果——
+    /// 直接写 NOT (a = @x) 时，a 为空的行整个条件是「未知」，会被查询丢掉：这些行既进不了前 N，也进不了「其他」。
+    /// 名单是空的（没有任何数据）时返回 1 = 0。
+    /// </summary>
+    public static (string Sql, List<BusinessSqlParam> Parameters) BuildCategoryFilter(
+        ChartQueryPlan plan, IReadOnlyList<Dictionary<string, object?>> memberRows)
+    {
+        var parameters = new List<BusinessSqlParam>();
+        var exprs = plan.DimExprs;
+        var members = new List<object?[]>();
+        foreach (var r in memberRows)
+        {
+            var keys = new object?[plan.TableDims.Count];
+            for (var i = 0; i < keys.Length; i++)
+                keys[i] = KeyValue(r.TryGetValue(plan.TableDims[i].Field, out var v) ? v : null);
+            members.Add(keys);
+        }
+        // 参数名和引擎里其它参数一样带 @（@p0、@ov0），网关加参数时统一处理
+        string Add(object? value, string name)
+        {
+            parameters.Add(new BusinessSqlParam(name, value!));
+            return name;
+        }
+        // 一个类别 = 一个只有真、假两种结果的条件（见方法说明）
+        string Match(string cond) => $"CASE WHEN {cond} THEN 1 ELSE 0 END = 1";
+
+        if (exprs.Count == 1)
+        {
+            // 一个行维度：非空的取值放进 IN 列表，空的类别用 IS NULL
+            var conds = new List<string>();
+            var names = new List<string>();
+            for (var i = 0; i < members.Count; i++)
+                if (members[i][0] != null) names.Add(Add(members[i][0], $"@tc{names.Count}"));
+            if (names.Count > 0) conds.Add($"{exprs[0]} IN ({string.Join(", ", names)})");
+            if (names.Count < members.Count) conds.Add($"{exprs[0]} IS NULL");
+            return conds.Count == 0 ? ("1 = 0", parameters) : (Match(string.Join(" OR ", conds)), parameters);
+        }
+
+        // 多个行维度（表格多级分组）：类别 = 行维度的组合，逐个类别写「每个维度都相等」
+        var memberSql = new List<string>();
+        for (var mi = 0; mi < members.Count; mi++)
+        {
+            var conds = new string[exprs.Count];
+            for (var i = 0; i < exprs.Count; i++)
+                conds[i] = members[mi][i] == null
+                    ? $"{exprs[i]} IS NULL"
+                    : $"{exprs[i]} = {Add(members[mi][i], $"@tc{mi}_{i}")}";
+            memberSql.Add(Match(string.Join(" AND ", conds)));
+        }
+        // 类别之间是「或」的关系：超过一个时整体加括号（和别的条件拼接、取反时才不会被拆开）
+        return (memberSql.Count == 0 ? "1 = 0" : memberSql.Count == 1 ? memberSql[0] : "(" + string.Join(" OR ", memberSql) + ")", parameters);
+    }
+
+    /// <summary>
+    /// 把「只取这些类别」的条件加进一条查询模板：条件加在内层（先过滤明细行，再分组），
+    /// 图表自己的筛选和数据权限的行级约束（都在内层的 WHERE 里）原样保留。negate = true 取名单之外的全部（「其他」）。
+    /// </summary>
+    public static string ApplyCategoryFilter(ChartQueryPlan plan, string sql, string filterSql, bool negate)
+    {
+        var inner = plan.FilteredSql;
+        if (sql.IndexOf(inner, StringComparison.Ordinal) < 0)
+            throw new InvalidOperationException("查询里找不到筛选后的内层查询，加不上「只取前 N 个类别」的条件");
+        // 名单条件自己带了一层括号（多个类别用 OR 连接）时不再套一层
+        var condition = negate ? (filterSql.StartsWith('(') ? $"NOT {filterSql}" : $"NOT ({filterSql})") : filterSql;
+        return sql.Replace(inner, inner + (plan.FilteredHasWhere ? " AND " : " WHERE ") + condition);
+    }
+
+    /// <summary>
+    /// 维度取值原样带回去当参数：空就是空；字符串、数字、日期直接用（它们本来就是从同一个字段读出来的）；
+    /// 其它类型当空处理——比如结果缓存里用来顶替 null 的占位对象。
+    /// </summary>
+    private static object? KeyValue(object? value)
+    {
+        if (value == null || value is DBNull) return null;
+        if (value is string || value is IConvertible) return value;
+        return null;
     }
 
     /// <summary>把筛选参数值解析为日期（JsonElement 传入时多为字符串）</summary>

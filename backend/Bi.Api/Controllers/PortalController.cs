@@ -376,39 +376,29 @@ public class PortalController : ControllerBase
             if (rowDecision != null && !ChartRowPermission.IsEnforced(plan, rowDecision))
                 return Ok(new { code = -1, message = "行级数据权限未能生效，已拒绝查询。请联系管理员检查数据集的机构/科室字段设置。", data = (object?)null });
 
-            var gw = await _sqlGateway.ExecuteAsync(new BusinessQueryRequest
-            {
-                Sql = plan.MainSql,
-                Parameters = plan.Parameters,
-                MaxRows = 5000,
-                DatasourceType = chart.Dataset.Datasource.Type,
-                ConnString = chart.Dataset.Datasource.ConnString,
-                DatasourceId = chart.Dataset.Datasource.Id,
-                ChartId = chartId,
-                Purpose = "PortalQuery",
-                UserId = portalUserId
-            });
-
-            var rows = gw.Rows;
-            if (plan.OtherSql != null && plan.NeedOtherWhenFull && rows.Count == plan.TopNRows)
-            {
-                var other = await _sqlGateway.ExecuteAsync(new BusinessQueryRequest
+            // 取数走统一的入口：主查询、「其他」、带系列的 TOP N 的前 N 个类别
+            var datasource = chart.Dataset.Datasource;
+            var rowSet = await ChartRowLoader.LoadAsync(plan, 5000, async (sql, parameters, step, maxRows) =>
+                await _sqlGateway.ExecuteAsync(new BusinessQueryRequest
                 {
-                    Sql = plan.OtherSql,
-                    Parameters = plan.OtherParameters,
-                    MaxRows = 2,
-                    DatasourceType = chart.Dataset.Datasource.Type,
-                    ConnString = chart.Dataset.Datasource.ConnString,
-                    DatasourceId = chart.Dataset.Datasource.Id,
+                    Sql = sql,
+                    Parameters = parameters,
+                    MaxRows = maxRows,
+                    DatasourceType = datasource.Type,
+                    ConnString = datasource.ConnString,
+                    DatasourceId = datasource.Id,
                     ChartId = chartId,
-                    Purpose = "PortalQueryOther",
+                    Purpose = step switch
+                    {
+                        ChartQueryStep.TopCategories => "PortalQueryTop",
+                        ChartQueryStep.Other => "PortalQueryOther",
+                        _ => "PortalQuery"
+                    },
                     UserId = portalUserId
-                });
-                var otherRow = other.Rows.FirstOrDefault();
-                if (otherRow != null) rows.Add(otherRow);
-            }
+                }));
+            var rows = rowSet.Rows;
 
-            var result2 = ChartQueryEngine.Reshape(spec, chart.Dataset.Datasource.Type, rows, null, null, null);
+            var result2 = ChartQueryEngine.Reshape(spec, datasource.Type, rows, null, null, null);
             var resp = new ChartQueryResult
             {
                 Categories = result2.Categories,
@@ -434,7 +424,7 @@ public class PortalController : ControllerBase
                         ChartId = chartId,
                         Purpose = "PortalQueryTable",
                         UserId = portalUserId
-                    })).Rows);
+                    })).Rows, rowSet);
 
             // 更新访问统计（轻量：仅计数）
             publish.ViewCount++;

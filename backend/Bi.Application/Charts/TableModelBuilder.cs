@@ -137,6 +137,8 @@ public static class TableModelBuilder
         public Leaf? Leaf;
         public bool HasValue;
         public decimal Sum;
+        /// <summary>这个分组（或它下面的某一行）是 TOP N 合并出来的「其他」：固定排在同级最后</summary>
+        public bool IsOther;
     }
 
     private sealed class Ctx
@@ -148,6 +150,12 @@ public static class TableModelBuilder
         public bool ShowSubtotal;
         /// <summary>显示用的行维度（非交叉表里列维度作为最后一列行维度显示）</summary>
         public List<ChartSpecDimension> RowDims = new();
+        /// <summary>真正的行维度个数（RowDims 里超出这个数的是列维度）</summary>
+        public int RealDimCount;
+        /// <summary>按类别取前 N（带系列的 TOP N）：行维度为空的类别显示成「(空)」</summary>
+        public bool LabelNullDims;
+        /// <summary>带系列的 TOP N 按类别取前 N：名单之外的类别并成「其他」，它没有后面几级行维度</summary>
+        public bool ByCategory;
         public List<string> Aliases = new();
         public List<ChartSpecMeasure> Defs = new();
         public bool[] Additive = Array.Empty<bool>();
@@ -225,7 +233,6 @@ public static class TableModelBuilder
             EmitGroups(ctx, ordered, result.Rows, lk);
         else
             EmitFlat(ctx, ordered, pivotCols, result.Rows, lk);
-
         if (ctx.Cfg.ShowTotal && n > 0)
             result.Rows.Add(BuildTotalRow(ctx, ordered, pivotCols, lk));
 
@@ -299,6 +306,9 @@ public static class TableModelBuilder
         }
 
         ctx.RowDims.AddRange(plan.TableDims);
+        ctx.RealDimCount = plan.TableDims.Count;
+        ctx.LabelNullDims = plan.TopNByCategory;
+        ctx.ByCategory = plan.TopNByCategory;
         // 基本表/分组表里列维度没有专门的去处：作为最后一个行维度列显示，否则同一维度组合会出现多行
         if (!ctx.IsPivot && plan.SeriesField != null && spec.SeriesDimension != null)
             ctx.RowDims.Add(spec.SeriesDimension);
@@ -365,15 +375,16 @@ public static class TableModelBuilder
         var leaves = new List<Leaf>();
         if (!ctx.IsPivot)
         {
-            // TOP N 的"其他"行是查询追加在最后的那一行
-            var hasOther = ctx.TopNWithOther && rows.Count == plan.TopNRows + 1;
+            // TOP N 合并出来的「其他」行在最后，可能不止一行（带系列维度时每个系列取值一行）。
+            // 从最后一行往前数，连续的、类别名是「其他」的行就是它——不能按「行数 = N + 1」认，带系列后行数不再是 N + 1
+            var firstOther = FirstOtherRow(plan, rows);
             for (var i = 0; i < rows.Count; i++)
             {
                 var r = rows[i];
                 var leaf = new Leaf
                 {
-                    Dims = ctx.RowDims.Select(d => CellText(Get(r, d.Field))).ToArray(),
-                    IsOther = hasOther && i == rows.Count - 1
+                    Dims = DimValues(ctx, r),
+                    IsOther = ctx.TopNWithOther && i >= firstOther
                 };
                 foreach (var alias in ctx.Aliases)
                     leaf.Vals[alias] = Clean(Get(r, alias));
@@ -390,7 +401,10 @@ public static class TableModelBuilder
             var key = string.Join(KeySep, dimVals);
             if (!byDims.TryGetValue(key, out var leaf))
             {
-                leaf = new Leaf { Dims = dimVals };
+                // 「其他」类别（名单之外的全部类别）单独一行，排在最后；它只有第一级的名字，后面几级留空
+                var isOther = ctx.ByCategory && dimVals.Length > 0 && dimVals[0] == OtherLabel;
+                if (isOther) dimVals = dimVals.Select((v, i) => i == 0 ? v : string.Empty).ToArray();
+                leaf = new Leaf { Dims = dimVals, IsOther = isOther };
                 byDims[key] = leaf;
                 leaves.Add(leaf);
             }
@@ -457,16 +471,21 @@ public static class TableModelBuilder
         foreach (var leaf in leaves)
         {
             var node = root;
-            for (var i = 0; i < n; i++)
+            var path = PathOf(ctx, leaf);
+            foreach (var dim in path)
             {
-                if (!node.ByKey.TryGetValue(leaf.Dims[i], out var child))
+                if (!node.ByKey.TryGetValue(dim, out var child))
                 {
-                    child = new Node { Key = leaf.Dims[i] };
+                    child = new Node { Key = dim };
                     node.ByKey[child.Key] = child;
                 }
                 node = child;
             }
             node.Leaf = leaf;
+            // 「其他」记在它那个分组上（多级行维度时它是第一级「其他」下面的一个分组），排序时把这个分组挪到最后。
+            // 它下面的系列行不记：记了会被当成「其他」挪到最后，组内就不按数值排了
+            if (!leaf.IsOther) continue;
+            root.ByKey[path[0]].IsOther = true;
         }
 
         // 排序依据：指定了度量别名/字段名就用那个度量，否则第一个度量
@@ -525,8 +544,8 @@ public static class TableModelBuilder
                 }
             }
             node.Children = children.ToList();
-            // TOP N 的"其他"行固定在最后（它的合计通常最大，按数值排会跑到最前面）
-            var other = node.Children.FirstOrDefault(c => c.Leaf?.IsOther == true);
+            // TOP N 的「其他」固定在最后（它的合计通常最大，按数值排会跑到最前面）
+            var other = node.Children.FirstOrDefault(c => c.IsOther);
             if (other != null)
             {
                 node.Children.Remove(other);
@@ -575,14 +594,25 @@ public static class TableModelBuilder
                 var rows = extra.Get("subtotal", level);
                 if (rows == null) continue;
                 var map = new Dictionary<string, Dictionary<string, object?>>(StringComparer.Ordinal);
-                foreach (var r in rows) map.TryAdd(string.Join(KeySep, ctx.RowDims.Take(level).Select(d => CellText(Get(r, d.Field)))), r);
+                foreach (var r in rows) map.TryAdd(string.Join(KeySep, DimPrefix(ctx, r, level)), r);
                 _subtotals[level] = map;
             }
             var rt = extra.Get("rowtotal", dimCount);
             if (rt != null)
             {
                 _rowTotal = new Dictionary<string, Dictionary<string, object?>>(StringComparer.Ordinal);
-                foreach (var r in rt) _rowTotal.TryAdd(string.Join(KeySep, ctx.RowDims.Select(d => CellText(Get(r, d.Field)))), r);
+                foreach (var r in rt) _rowTotal.TryAdd(string.Join(KeySep, DimValues(ctx, r)), r);
+            }
+            // 带系列的 TOP N：「其他」那一组（分组表）的小计、那一行（交叉表）的行合计 = 名单之外的全部数据重新聚合，
+            // 是单独一次查询算出来的（只按名单内的类别回库重算的那两次查不到它）
+            var other = extra.Get("other", 1)?.FirstOrDefault();
+            if (other != null)
+            {
+                if (!_subtotals.TryGetValue(1, out var firstLevel))
+                    _subtotals[1] = firstLevel = new Dictionary<string, Dictionary<string, object?>>(StringComparer.Ordinal);
+                firstLevel.TryAdd(OtherLabel, other);
+                _rowTotal ??= new Dictionary<string, Dictionary<string, object?>>(StringComparer.Ordinal);
+                _rowTotal.TryAdd(OtherLabel, other);
             }
             var ct = extra.Get("columntotal", 0);
             if (ct != null)
@@ -704,11 +734,11 @@ public static class TableModelBuilder
         foreach (var leaf in ordered)
         {
             var node = root;
-            for (var i = 0; i < ctx.RowDims.Count; i++)
+            foreach (var key in PathOf(ctx, leaf))
             {
-                if (!node.ByKey.TryGetValue(leaf.Dims[i], out var child))
+                if (!node.ByKey.TryGetValue(key, out var child))
                 {
-                    child = new Node { Key = leaf.Dims[i] };
+                    child = new Node { Key = key };
                     node.ByKey[child.Key] = child;
                     node.Children.Add(child);
                 }
@@ -718,6 +748,15 @@ public static class TableModelBuilder
         }
         foreach (var top in root.Children) EmitGroup(ctx, top, 1, new List<ChartTableCell>(), new List<string>(), rows, lk);
     }
+
+    /// <summary>
+    /// 一行数据挂在分组树的哪条路径上。带系列的 TOP N：「其他」是名单之外全部类别的合计，没有中间几级行维度，
+    /// 直接挂它每个系列的行（科室 → 其他 → 门诊 / 住院），不再多出一层空白的医生。
+    /// </summary>
+    private static string[] PathOf(Ctx ctx, Leaf leaf)
+        => leaf.IsOther && ctx.ByCategory && !ctx.IsPivot && leaf.Dims.Length > 2
+            ? [leaf.Dims[0], leaf.Dims[^1]]
+            : leaf.Dims;
 
     /// <summary>一个分组块占的行数：下级各块之和，加上自己的小计行</summary>
     private static int Height(Node node, bool showSubtotal)
@@ -743,7 +782,12 @@ public static class TableModelBuilder
             var leaf = node.Leaf;
             var row = new ChartTableRow { Category = leaf.Dims[0] };
             foreach (var p in pending) row.Cells.Add(new ChartTableCell { Col = p.Col, Key = p.Key, Value = p.Value, RowSpan = p.RowSpan });
-            row.Cells.Add(new ChartTableCell { Col = depth - 1, Key = $"dim:{depth - 1}", Value = node.Key });
+            // 「其他」下面直接是系列行（路径比别的行短）：系列名仍然写在最后一列（列维度那一列），跳过的几列留空，和别的分组对得齐
+            var leafPath = PathOf(ctx, leaf);
+            var col = depth - 1;
+            for (; col < n - 1 && leafPath.Length < n; col++)
+                row.Cells.Add(new ChartTableCell { Col = col, Key = $"dim:{col}", Value = null });
+            row.Cells.Add(new ChartTableCell { Col = col, Key = $"dim:{col}", Value = node.Key });
             for (var j = 0; j < ctx.Aliases.Count; j++)
                 row.Cells.Add(new ChartTableCell { Col = n + j, Key = ctx.Aliases[j], Value = leaf.Vals.GetValueOrDefault(ctx.Aliases[j]) });
             rows.Add(row);
@@ -936,8 +980,44 @@ public static class TableModelBuilder
 
     private static object? Get(Dictionary<string, object?> r, string key) => r.TryGetValue(key, out var v) ? v : null;
 
+    /// <summary>一行数据的各个行维度（含作为最后一列显示的列维度）的显示文字</summary>
     private static string[] DimValues(Ctx ctx, Dictionary<string, object?> r)
-        => ctx.RowDims.Select(d => CellText(Get(r, d.Field))).ToArray();
+    {
+        var values = new string[ctx.RowDims.Count];
+        for (var i = 0; i < values.Length; i++) values[i] = DimText(ctx, Get(r, ctx.RowDims[i].Field), i);
+        return values;
+    }
+
+    /// <summary>一行数据的前 count 个行维度的显示文字（补充查询的结果只有前几级维度）</summary>
+    private static string[] DimPrefix(Ctx ctx, Dictionary<string, object?> r, int count)
+    {
+        var values = new string[count];
+        for (var i = 0; i < count; i++) values[i] = DimText(ctx, Get(r, ctx.RowDims[i].Field), i);
+        return values;
+    }
+
+    /// <summary>
+    /// 维度单元格的文字。按类别取前 N（带系列的 TOP N）时，行维度为空的类别显示成「(空)」：
+    /// 它是一个正经类别，参与排名、也可能并入「其他」，留一片空白看不出这是一行数据。
+    /// </summary>
+    private static string DimText(Ctx ctx, object? value, int index)
+    {
+        var text = CellText(value);
+        return text.Length == 0 && ctx.LabelNullDims && index < ctx.RealDimCount ? ChartQueryEngine.NullLabel : text;
+    }
+
+    /// <summary>
+    /// 「其他」行从第几行开始：从最后一行往前数，连续的、第一个维度是「其他」的行。
+    /// 带系列维度时「其他」每个系列取值一行，所以是一个连续的块；数不到就返回行数（没有「其他」）。
+    /// </summary>
+    private static int FirstOtherRow(ChartQueryPlan plan, List<Dictionary<string, object?>> rows)
+    {
+        if (plan.TableDims.Count == 0) return rows.Count;
+        var firstDim = plan.TableDims[0].Field;
+        var i = rows.Count;
+        while (i > 0 && string.Equals(CellText(Get(rows[i - 1], firstDim)), OtherLabel, StringComparison.Ordinal)) i--;
+        return i;
+    }
 
     private static string PivotKey(string alias, string seriesValue) => alias + KeySep + seriesValue;
 

@@ -280,7 +280,7 @@ public class ChartSpecAndEngineTests
     }
 
     [Fact]
-    public void Build_Should_Disable_Other_When_Series_Split()
+    public void Build_Should_Rank_Categories_And_Merge_Other_When_Series_Split()
     {
         var spec = NewSpec(s =>
         {
@@ -293,9 +293,15 @@ public class ChartSpecAndEngineTests
         var plan = ChartQueryEngine.BuildPlan(spec, "SELECT 1", "mysql", null, Allowed);
 
         Assert.True(plan.HasSeriesSplit);
-        Assert.Null(plan.OtherSql);
+        // 带系列维度的 TOP N：按类别（月份）合计排出前 N 个，每个类别的全部系列都保留；名单之外的并成「其他」。
+        // 以前是把「类别 × 系列」的组合行硬截断，也不出「其他」
+        Assert.True(plan.TopNByCategory);
         Assert.Contains("GROUP BY 月份, 科室", plan.MainSql);
-        Assert.NotEmpty(plan.Skipped); // 提示 TOP N 不做其他合并
+        Assert.DoesNotContain("LIMIT", plan.MainSql);
+        Assert.Contains("GROUP BY 月份 ORDER BY 2 DESC, 1 DESC LIMIT 10", plan.TopCategoriesSql);
+        Assert.NotNull(plan.OtherSql);
+        Assert.Contains("GROUP BY 科室", plan.OtherSql);
+        Assert.Empty(plan.Skipped);
     }
 
     // ---------- 系列拆分 ----------

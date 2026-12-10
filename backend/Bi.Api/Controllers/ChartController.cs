@@ -296,46 +296,19 @@ public class ChartController : ControllerBase
                 ? JsonSerializer.Serialize(new { f = external, s = dto?.SpecJson })
                 : null;
 
-            // 主查询（带缓存：缓存合并"其他"行后的最终行集，命中后直接整形）
+            // 取数（带缓存：缓存的是合并"其他"行后的最终行集，命中后直接整形）
             List<Dictionary<string, object?>> rows;
+            ChartRowSet rowSet;
             var cached = skipCache ? null : await _cacheService.GetAsync(id, filterJson);
             if (cached != null)
             {
                 rows = cached;
+                rowSet = ChartRowLoader.Restore(plan, rows);
             }
             else
             {
-                var main = await _sqlGateway.ExecuteAsync(new BusinessQueryRequest
-                {
-                    Sql = plan.MainSql,
-                    Parameters = plan.Parameters,
-                    MaxRows = 5000,
-                    DatasourceType = datasource.Type,
-                    ConnString = datasource.ConnString,
-                    DatasourceId = datasource.Id,
-                    ChartId = id,
-                    Purpose = "ChartQuery",
-                    UserId = userId
-                });
-                rows = main.Rows;
-
-                if (plan.OtherSql != null && plan.NeedOtherWhenFull && rows.Count == plan.TopNRows)
-                {
-                    var other = await _sqlGateway.ExecuteAsync(new BusinessQueryRequest
-                    {
-                        Sql = plan.OtherSql,
-                        Parameters = plan.OtherParameters,
-                        MaxRows = 2,
-                        DatasourceType = datasource.Type,
-                        ConnString = datasource.ConnString,
-                        DatasourceId = datasource.Id,
-                        ChartId = id,
-                        Purpose = "ChartQueryOther",
-                        UserId = userId
-                    });
-                    var otherRow = other.Rows.FirstOrDefault();
-                    if (otherRow != null) rows.Add(otherRow);
-                }
+                rowSet = await ChartRowLoader.LoadAsync(plan, 5000, ChartExec(datasource, id, userId, "ChartQuery"));
+                rows = rowSet.Rows;
 
                 // null 值替换为占位对象，避免缓存序列化差异（与旧实现一致）
                 await _cacheService.SetAsync(id, filterJson,
@@ -343,25 +316,7 @@ public class ChartController : ControllerBase
             }
 
             // 趋势同环比：平移日期区间参数再查
-            List<Dictionary<string, object?>>? yoyRows = null, momRows = null;
-            if (spec.Dimensions.Count > 0 && plan.DateRange != null && spec.Compare != null)
-            {
-                if (spec.Compare.YoyEnabled)
-                {
-                    var y = ChartQueryEngine.BuildShiftedQuery(plan, plan.DateRange, yearShift: -1, dayShift: 0);
-                    if (y != null)
-                        yoyRows = (await ExecuteChartQueryAsync(y.Value.Sql, y.Value.Params, datasource, id, userId)).Rows;
-                }
-                if (spec.Compare.MomEnabled)
-                {
-                    var spanDays = plan.DateRange.StartValue.HasValue && plan.DateRange.EndValue.HasValue
-                        ? (plan.DateRange.EndValue.Value - plan.DateRange.StartValue.Value).Days + 1
-                        : 30;
-                    var m = ChartQueryEngine.BuildShiftedQuery(plan, plan.DateRange, yearShift: 0, dayShift: -spanDays);
-                    if (m != null)
-                        momRows = (await ExecuteChartQueryAsync(m.Value.Sql, m.Value.Params, datasource, id, userId)).Rows;
-                }
-            }
+            var (yoyRows, momRows) = await LoadCompareRowsAsync(spec, plan, rowSet, datasource, id, userId);
 
             // KPI 条件聚合（本期/上期/去年同期）
             KpiCompareResult? kpi = null;
@@ -388,7 +343,7 @@ public class ChartController : ControllerBase
 
             // 表格类型：整理成表格模型（多维行、小计/合计、交叉表），渲染器直接按它画
             if (ChartQueryEngine.IsTableType(chart.ChartType))
-                resp.Table = await ChartTableRunner.BuildAsync(spec, plan, rows, TableExec(datasource, id, userId, "ChartTableQuery"));
+                resp.Table = await ChartTableRunner.BuildAsync(spec, plan, rows, TableExec(datasource, id, userId, "ChartTableQuery"), rowSet);
 
             return Ok(ApiResponse<ChartQueryResult>.Success(resp));
         }
@@ -430,55 +385,10 @@ public class ChartController : ControllerBase
             var datasource = run.Datasource;
             var plan = run.Plan;
 
-            var main = await _sqlGateway.ExecuteAsync(new BusinessQueryRequest
-            {
-                Sql = plan.MainSql,
-                Parameters = plan.Parameters,
-                MaxRows = 2000,
-                DatasourceType = datasource.Type,
-                ConnString = datasource.ConnString,
-                DatasourceId = datasource.Id,
-                Purpose = "ChartPreview",
-                UserId = userId
-            });
-            var rows = main.Rows;
+            var rowSet = await ChartRowLoader.LoadAsync(plan, 2000, ChartExec(datasource, null, userId, "ChartPreview"));
+            var rows = rowSet.Rows;
 
-            if (plan.OtherSql != null && plan.NeedOtherWhenFull && rows.Count == plan.TopNRows)
-            {
-                var other = await _sqlGateway.ExecuteAsync(new BusinessQueryRequest
-                {
-                    Sql = plan.OtherSql,
-                    Parameters = plan.OtherParameters,
-                    MaxRows = 2,
-                    DatasourceType = dataset.Datasource.Type,
-                    ConnString = dataset.Datasource.ConnString,
-                    DatasourceId = dataset.Id,
-                    Purpose = "ChartPreviewOther",
-                    UserId = userId
-                });
-                var otherRow = other.Rows.FirstOrDefault();
-                if (otherRow != null) rows.Add(otherRow);
-            }
-
-            List<Dictionary<string, object?>>? yoyRows = null, momRows = null;
-            if (spec.Dimensions.Count > 0 && plan.DateRange != null && spec.Compare != null)
-            {
-                if (spec.Compare.YoyEnabled)
-                {
-                    var y = ChartQueryEngine.BuildShiftedQuery(plan, plan.DateRange, yearShift: -1, dayShift: 0);
-                    if (y != null)
-                        yoyRows = (await ExecuteChartQueryAsync(y.Value.Sql, y.Value.Params, dataset.Datasource, null, userId)).Rows;
-                }
-                if (spec.Compare.MomEnabled)
-                {
-                    var spanDays = plan.DateRange.StartValue.HasValue && plan.DateRange.EndValue.HasValue
-                        ? (plan.DateRange.EndValue.Value - plan.DateRange.StartValue.Value).Days + 1
-                        : 30;
-                    var m = ChartQueryEngine.BuildShiftedQuery(plan, plan.DateRange, yearShift: 0, dayShift: -spanDays);
-                    if (m != null)
-                        momRows = (await ExecuteChartQueryAsync(m.Value.Sql, m.Value.Params, dataset.Datasource, null, userId)).Rows;
-                }
-            }
+            var (yoyRows, momRows) = await LoadCompareRowsAsync(spec, plan, rowSet, datasource, null, userId);
 
             KpiCompareResult? kpi = null;
             if (plan.KpiCompareSql != null)
@@ -503,7 +413,7 @@ public class ChartController : ControllerBase
             };
 
             if (ChartQueryEngine.IsTableType(dto.ChartType))
-                resp.Table = await ChartTableRunner.BuildAsync(spec, plan, rows, TableExec(datasource, null, userId, "ChartPreviewTableQuery"));
+                resp.Table = await ChartTableRunner.BuildAsync(spec, plan, rows, TableExec(datasource, null, userId, "ChartPreviewTableQuery"), rowSet);
 
             return Ok(ApiResponse<ChartQueryResult>.Success(resp));
         }
@@ -582,39 +492,13 @@ public class ChartController : ControllerBase
 
             var datasource = run.Datasource;
             var plan = run.Plan;
-            var main = await _sqlGateway.ExecuteAsync(new BusinessQueryRequest
-            {
-                Sql = plan.MainSql,
-                Parameters = plan.Parameters,
-                MaxRows = TableExporter.MaxExportRows,
-                DatasourceType = datasource.Type,
-                ConnString = datasource.ConnString,
-                DatasourceId = datasource.Id,
-                Purpose = "ChartExportPreview",
-                UserId = userId
-            });
-            var rows = main.Rows;
-            if (plan.OtherSql != null && plan.NeedOtherWhenFull && rows.Count == plan.TopNRows)
-            {
-                var other = await _sqlGateway.ExecuteAsync(new BusinessQueryRequest
-                {
-                    Sql = plan.OtherSql,
-                    Parameters = plan.OtherParameters,
-                    MaxRows = 2,
-                    DatasourceType = datasource.Type,
-                    ConnString = datasource.ConnString,
-                    DatasourceId = datasource.Id,
-                    Purpose = "ChartExportPreviewOther",
-                    UserId = userId
-                });
-                var otherRow = other.Rows.FirstOrDefault();
-                if (otherRow != null) rows.Add(otherRow);
-            }
+            var rowSet = await ChartRowLoader.LoadAsync(plan, TableExporter.MaxExportRows, ChartExec(datasource, null, userId, "ChartExportPreview"));
+            var rows = rowSet.Rows;
 
-            var table = await ChartTableRunner.BuildAsync(run.Spec, plan, rows, TableExec(datasource, null, userId, "ChartExportPreviewTableQuery"));
+            var table = await ChartTableRunner.BuildAsync(run.Spec, plan, rows, TableExec(datasource, null, userId, "ChartExportPreviewTableQuery"), rowSet);
             if (table == null)
                 return ExportError(400, "当前配置没有可导出的表格数据");
-            if (main.Truncated || rows.Count >= TableExporter.MaxExportRows)
+            if (rowSet.Truncated || rows.Count >= TableExporter.MaxExportRows)
                 table.Notice = $"数据超过 {TableExporter.MaxExportRows:N0} 行上限，只导出了前面的部分；请先加筛选再导出";
 
             return ExportFile(table, dto.Title, dto.Format, run.Spec.Table?.Rules);
@@ -708,7 +592,8 @@ public class ChartController : ControllerBase
                 MaxRows = pageSize,
                 DatasourceType = target.Datasource.Type,
                 ConnString = target.Datasource.ConnString,
-                DatasourceId = target.Id,
+                // 网关按这个编号检查「数据源存在且启用」，必须是数据源的编号（target 是明细数据集）
+                DatasourceId = target.Datasource.Id,
                 ChartId = id,
                 Purpose = "ChartDetail",
                 UserId = userId
@@ -719,7 +604,7 @@ public class ChartController : ControllerBase
                 Parameters = parameters,
                 DatasourceType = target.Datasource.Type,
                 ConnString = target.Datasource.ConnString,
-                DatasourceId = target.Id,
+                DatasourceId = target.Datasource.Id,
                 ChartId = id,
                 Purpose = "ChartDetailCount",
                 UserId = userId
@@ -798,6 +683,52 @@ public class ChartController : ControllerBase
         var text = new string(chars).Trim();
         if (text.Length > 80) text = text[..80];
         return text.Length == 0 ? "表格" : text;
+    }
+
+    /// <summary>
+    /// 图表取数的执行器（给 ChartRowLoader 用）：主查询、前 N 个类别、「其他」各用各的用途名称，
+    /// 审计和慢查询日志里分得开。
+    /// </summary>
+    private ChartQueryExecutor ChartExec(Datasource datasource, long? chartId, long? userId, string purpose)
+        => async (sql, parameters, step, maxRows) => await _sqlGateway.ExecuteAsync(new BusinessQueryRequest
+        {
+            Sql = sql,
+            Parameters = parameters,
+            MaxRows = maxRows,
+            DatasourceType = datasource.Type,
+            ConnString = datasource.ConnString,
+            DatasourceId = datasource.Id,
+            ChartId = chartId,
+            Purpose = step switch
+            {
+                ChartQueryStep.TopCategories => purpose + "Top",
+                ChartQueryStep.Other => purpose + "Other",
+                _ => purpose
+            },
+            UserId = userId
+        });
+
+    /// <summary>
+    /// 趋势同环比：把本期的日期区间平移到上期 / 去年同期，主查询各再查一遍。
+    /// 带系列维度的 TOP N 仍只查本期的前 N 个类别（「其他」也跟着查），上下两期才对得上。
+    /// </summary>
+    private async Task<(List<Dictionary<string, object?>>? Yoy, List<Dictionary<string, object?>>? Mom)> LoadCompareRowsAsync(
+        ChartSpecV2 spec, ChartQueryPlan plan, ChartRowSet rowSet, Datasource datasource, long? chartId, long? userId)
+    {
+        if (spec.Dimensions.Count == 0 || plan.DateRange == null || spec.Compare == null) return (null, null);
+
+        var compareExec = ChartExec(datasource, chartId, userId, "ChartCompare");
+        List<Dictionary<string, object?>>? yoy = null, mom = null;
+        if (spec.Compare.YoyEnabled)
+            yoy = (await ChartRowLoader.LoadShiftedAsync(rowSet, plan.DateRange, yearShift: -1, dayShift: 0, 5000, compareExec))?.Rows;
+        if (spec.Compare.MomEnabled)
+        {
+            var spanDays = plan.DateRange.StartValue.HasValue && plan.DateRange.EndValue.HasValue
+                ? (plan.DateRange.EndValue.Value - plan.DateRange.StartValue.Value).Days + 1
+                : 30;
+            mom = (await ChartRowLoader.LoadShiftedAsync(rowSet, plan.DateRange, yearShift: 0, dayShift: -spanDays, 5000, compareExec))?.Rows;
+        }
+        return (yoy, mom);
     }
 
     private async Task<BusinessQueryResult> ExecuteChartQueryAsync(

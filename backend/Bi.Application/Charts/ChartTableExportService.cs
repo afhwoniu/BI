@@ -14,40 +14,29 @@ public sealed class ChartTableExportService(IBusinessSqlGateway sqlGateway)
     {
         var datasource = run.Datasource;
         var plan = run.Plan;
-        var main = await sqlGateway.ExecuteAsync(new BusinessQueryRequest
-        {
-            Sql = plan.MainSql,
-            Parameters = plan.Parameters,
-            MaxRows = TableExporter.MaxExportRows,
-            DatasourceType = datasource.Type,
-            ConnString = datasource.ConnString,
-            DatasourceId = datasource.Id,
-            ChartId = chartId,
-            Purpose = "ChartExport",
-            UserId = userId
-        });
-        var rows = main.Rows;
-        if (plan.OtherSql != null && plan.NeedOtherWhenFull && rows.Count == plan.TopNRows)
-        {
-            var other = await sqlGateway.ExecuteAsync(new BusinessQueryRequest
+        var rowSet = await ChartRowLoader.LoadAsync(plan, TableExporter.MaxExportRows, async (sql, parameters, step, maxRows) =>
+            await sqlGateway.ExecuteAsync(new BusinessQueryRequest
             {
-                Sql = plan.OtherSql,
-                Parameters = plan.OtherParameters,
-                MaxRows = 2,
+                Sql = sql,
+                Parameters = parameters,
+                MaxRows = maxRows,
                 DatasourceType = datasource.Type,
                 ConnString = datasource.ConnString,
                 DatasourceId = datasource.Id,
                 ChartId = chartId,
-                Purpose = "ChartExportOther",
+                Purpose = step switch
+                {
+                    ChartQueryStep.TopCategories => "ChartExportTop",
+                    ChartQueryStep.Other => "ChartExportOther",
+                    _ => "ChartExport"
+                },
                 UserId = userId
-            });
-            var otherRow = other.Rows.FirstOrDefault();
-            if (otherRow != null) rows.Add(otherRow);
-        }
+            }));
+        var rows = rowSet.Rows;
 
-        var table = await ChartTableRunner.BuildAsync(run.Spec, plan, rows, TableExec(datasource, chartId, userId));
+        var table = await ChartTableRunner.BuildAsync(run.Spec, plan, rows, TableExec(datasource, chartId, userId), rowSet);
         if (table == null) return null;
-        if (main.Truncated || rows.Count >= TableExporter.MaxExportRows)
+        if (rowSet.Truncated || rows.Count >= TableExporter.MaxExportRows)
             table.Notice = string.IsNullOrEmpty(table.Notice)
                 ? $"数据超过 {TableExporter.MaxExportRows:N0} 行上限，只导出了前面的部分；请先加筛选再导出"
                 : $"{table.Notice}；数据超过 {TableExporter.MaxExportRows:N0} 行上限，只导出了前面的部分；请先加筛选再导出";

@@ -690,7 +690,8 @@ public partial class DatasetController : ControllerBase
                 MaxRows = maxRows,
                 DatasourceType = dataset.Datasource.Type,
                 ConnString = dataset.Datasource.ConnString,
-                DatasourceId = dataset.Id,
+                // 网关按这个编号检查「数据源存在且启用」，必须是数据源的编号（不是数据集的）
+                DatasourceId = dataset.Datasource.Id,
                 Purpose = "DatasetParamOptions",
                 UserId = CurrentUser.Id(HttpContext)
             }, HttpContext.RequestAborted);

@@ -355,24 +355,32 @@ public class AiDatasetController : ControllerBase
             foreach (var name in calcBase.Names) allowedFields.Add(name);
             var plan = ChartQueryEngine.BuildPlan(spec, calcBase.Sql, datasource.Type, new List<ChartFilterSpec>(), allowedFields,
                 userId: userId, datasourceId: dataset.Id);
-            var data = await _sqlGateway.ExecuteAsync(new BusinessQueryRequest
-            {
-                Sql = plan.MainSql,
-                Parameters = plan.Parameters,
-                MaxRows = 2000,
-                DatasourceType = datasource.Type,
-                ConnString = datasource.ConnString,
-                DatasourceId = dataset.Id,
-                Purpose = "AiDatasetChat",
-                UserId = userId
-            }, ct);
-            var result2 = ChartQueryEngine.Reshape(spec, datasource.Type, data.Rows, null, null, null);
+            // 取数走统一的入口：开了 TOP N 时「其他」行也会带上（以前这里漏了，AI 配出来的图没有「其他」）。
+            // 传给网关的是数据源的编号：网关按它检查「数据源存在且启用」，传数据集编号会对不上
+            var rowSet = await ChartRowLoader.LoadAsync(plan, 2000, async (sql, parameters, step, maxRows) =>
+                await _sqlGateway.ExecuteAsync(new BusinessQueryRequest
+                {
+                    Sql = sql,
+                    Parameters = parameters,
+                    MaxRows = maxRows,
+                    DatasourceType = datasource.Type,
+                    ConnString = datasource.ConnString,
+                    DatasourceId = datasource.Id,
+                    Purpose = step switch
+                    {
+                        ChartQueryStep.TopCategories => "AiDatasetChatTop",
+                        ChartQueryStep.Other => "AiDatasetChatOther",
+                        _ => "AiDatasetChat"
+                    },
+                    UserId = userId
+                }, ct));
+            var result2 = ChartQueryEngine.Reshape(spec, datasource.Type, rowSet.Rows, null, null, null);
             return new ChartQueryResult
             {
                 Categories = result2.Categories,
                 Series = result2.Series.Select(s => new SeriesData { Name = s.Name, Data = s.Data }).ToList(),
                 RawData = result2.RawData,
-                Truncated = result2.Truncated,
+                Truncated = rowSet.Truncated || result2.Truncated,
                 Skipped = plan.Skipped.Count > 0 ? plan.Skipped : null,
                 ParamMap = ChartParamRoleMap.Build(dataset)
             };
