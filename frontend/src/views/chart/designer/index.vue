@@ -2,20 +2,44 @@
 import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
 import { useRoute, useRouter, onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Close, Delete, Edit as EditIcon, Plus, Rank, Search, MagicStick, DArrowLeft, DArrowRight, ArrowLeft, ArrowRight } from '@element-plus/icons-vue'
+import { Close, Delete, Plus, Rank, Search, MagicStick, DArrowLeft, DArrowRight, ArrowLeft, ArrowRight } from '@element-plus/icons-vue'
 import {
   getDatasetList, getDatasetDetail, syncDatasetFields, updateDatasetField, updateDataset, createDataset, previewDataset,
   type Dataset, type DatasetDetail, type DatasetField, type PreviewResult
 } from '@/api/dataset'
 import { getDatasourceList, type Datasource } from '@/api/datasource'
 import PermissionFieldSelects, { type PermissionFields } from '@/components/permission/PermissionFieldSelects.vue'
-import { getChartDetail, getChartList, createChart, updateChart, previewChart, assignChartCategory, type ChartQueryResult, type TableExportFormat } from '@/api/chart'
+import {
+  getChartDetail, getChartList, createChart, updateChart, previewChart, assignChartCategory,
+  type ChartQueryResult, type TableExportFormat,
+  type ChartSpecV2, type ChartSpecDimension, type ChartSpecStyle, type ChartSpecTable, type ChartSpecSort, type ChartSpecTopN, type ChartSpecFormat,
+  type TableSpecColumn, type TableSpecRule
+} from '@/api/chart'
 import ChartRenderer from '@/components/chart/ChartRenderer.vue'
 import { downloadChartDraft } from '@/components/chart/tableExport'
-import { CHART_TYPES } from '@/utils/chartTypes'
+import { CHART_TYPES, isValidSpecAlias, styleCaps } from '@/utils/chartTypes'
+import { measureKey, renameMeasureAlias } from '@/utils/chartSpecEdit'
 import { useSplitLayout } from '@/composables/useSplitLayout'
 import { aiDatasetChat } from '@/api/ai'
 import { useUserStore } from '@/stores/user'
+
+/**
+ * 设计器里的图表定义。载入、新建、AI 配图都先经过 normalizeSpec 补齐缺省值，所以在这里：
+ * 样式、排序、TOP N 一定在；每个度量的数值格式一定是对象；表格配置只要存在，列设置和条件格式一定是数组。
+ * 类型按这个事实写，槽位和「字段设置」里的输入框就能直接读写，不用到处判空。
+ * 存库、发给后端的形状与 api/chart.ts 的 ChartSpecV2 完全一致。
+ */
+type DesignMeasure = Omit<ChartSpecV2['measures'][number], 'format'> & { format: ChartSpecFormat }
+type DesignFilter = Omit<ChartSpecV2['filters'][number], 'value'> & { value?: any }
+type DesignTable = Omit<ChartSpecTable, 'columns' | 'rules'> & { columns: TableSpecColumn[]; rules: TableSpecRule[] }
+type DesignSpec = Omit<ChartSpecV2, 'measures' | 'filters' | 'sort' | 'topN' | 'style' | 'table'> & {
+  measures: DesignMeasure[]
+  filters: DesignFilter[]
+  sort: ChartSpecSort
+  topN: ChartSpecTopN
+  style: ChartSpecStyle
+  table: DesignTable | null
+}
 
 const route = useRoute()
 const router = useRouter()
@@ -61,13 +85,13 @@ async function loadCategories() {
 }
 
 // 样式的缺省值：老定义、AI 生成的定义里缺哪些键就补哪些（normalizeSpec 用同一份）
-const DEFAULT_STYLE = () => ({
+const DEFAULT_STYLE = (): ChartSpecStyle => ({
   showLegend: true, showLabel: false, stack: false, colors: [], xAxisRotate: 0, yAxisName: '', gaugeMax: null,
   animation: true, animationDuration: 1000
 })
 
 // 表格配置的缺省值（与后端 ChartSpecTable 的缺省值一致）；只有表格类型的图表才有
-const DEFAULT_TABLE = () => ({
+const DEFAULT_TABLE = (): DesignTable => ({
   mode: 'matrix',
   showTotal: false,
   showSubtotal: true,
@@ -75,8 +99,8 @@ const DEFAULT_TABLE = () => ({
   maxColumns: 60,
   showRowTotal: true,
   showRowNumber: false,
-  columns: [] as any[],
-  rules: [] as any[]
+  columns: [],
+  rules: []
 })
 
 /** 阈值高亮的比较方式 */
@@ -94,7 +118,7 @@ const TABLE_MODE_HINTS: Record<string, string> = {
 }
 
 /** 一张空白图的定义（新建，或换了编号还没读出来时的起点）；样式、表格配置的缺省值在上面 */
-const defaultSpec = () => ({
+const defaultSpec = (): DesignSpec => ({
   version: 2,
   title: '',
   dimensions: [],
@@ -105,10 +129,12 @@ const defaultSpec = () => ({
   topN: { enabled: false, count: 10, showOther: true },
   compare: null,
   style: DEFAULT_STYLE(),
-  click: null
+  click: null,
+  table: null
 })
 
-const spec = ref<any>(defaultSpec())
+/** 图表定义（类型见 api/chart.ts 的 ChartSpecV2，与后端一致） */
+const spec = ref<DesignSpec>(defaultSpec())
 
 // 图表类型：全站共用的中文名与槽位说明（下拉框里显示中文名，存库的是类型代码）
 const chartTypes = CHART_TYPES
@@ -148,6 +174,8 @@ async function aiApply() {
     if (res.code === 0 && res.data) {
       const applied = normalizeSpec(JSON.parse(res.data.specJson))
       spec.value = applied
+      // 定义整体换掉了：原来选中的字段已经不在了
+      selectedField.value = null
       if (res.data.recommendation?.chartType) {
         form.value.chartType = res.data.recommendation.chartType
         aiHint.value = `已应用 AI 定义；按数据特征推荐图表类型：${form.value.chartType}（${res.data.recommendation.reason}）`
@@ -248,16 +276,17 @@ function isDateParamField(fieldName: string): boolean {
 
 function addDrillStep() {
   if (!spec.value.click) return
-  spec.value.click.drillPath = spec.value.click.drillPath || []
-  const used = new Set(spec.value.click.drillPath.map((x: any) => x.field))
+  const path = spec.value.click.drillPath || []
+  spec.value.click.drillPath = path
+  const used = new Set(path.map(x => x.field))
   const next = fields.value.find(f => !used.has(f.fieldName))
-  spec.value.click.drillPath.push({ field: next?.fieldName || '', granularity: next?.role === 'date' ? 'month' : undefined })
+  path.push({ field: next?.fieldName || '', granularity: next?.role === 'date' ? 'month' : undefined })
   markDirty()
 }
 
 function removeDrillStep(i: number) {
   if (!spec.value.click) return
-  spec.value.click.drillPath.splice(i, 1)
+  spec.value.click.drillPath?.splice(i, 1)
   markDirty()
   schedulePreview()
 }
@@ -368,6 +397,7 @@ async function openChart(id: number) {
     aiHint.value = ''
     draggingField.value = null
     hoverSlot.value = ''
+    selectedField.value = null
     fieldKeyword.value = ''
     roleFilter.value = 'all'
     activeTab.value = 'style'
@@ -449,17 +479,6 @@ async function addFormulaMeasure() {
   } catch { /* 取消 */ }
 }
 
-async function editFormula(index: number) {
-  const m = spec.value.measures[index]
-  if (!m) return
-  try {
-    const { value } = await ElMessageBox.prompt('公式（[[度量别名]] 引用其他度量）', '编辑公式', { inputValue: m.formula || '' })
-    m.formula = value.trim()
-    markDirty()
-    schedulePreview()
-  } catch { /* 取消 */ }
-}
-
 function applyDatasetDetail(d: DatasetDetail) {
   currentDataset.value = d
   fields.value = [...(d.fields || []), ...calcFieldEntries(d.calcFields)]
@@ -530,7 +549,7 @@ function parseSpec(configJson: string): any {
 }
 
 // 度量数值格式的缺省值：不带 decimals 键 = 自动（显示时最多 2 位）
-const DEFAULT_MEASURE_FORMAT = () => ({ type: 'number', unit: '' })
+const DEFAULT_MEASURE_FORMAT = (): ChartSpecFormat => ({ type: 'number', unit: '' })
 
 /**
  * 发给后端 / 存库的定义。小数位留空（自动）时去掉 decimals 键：
@@ -540,26 +559,31 @@ function specToJson(): string {
   const s = spec.value
   return JSON.stringify({
     ...s,
-    measures: (s.measures || []).map((m: any) =>
-      (m.format && m.format.decimals == null ? { ...m, format: { ...m.format, decimals: undefined } } : m))
+    measures: s.measures.map(m =>
+      (m.format.decimals == null ? { ...m, format: { ...m.format, decimals: undefined } } : m))
   })
 }
 
-// 补齐旧定义里缺的节点，保证 v-model 绑定到存在的属性
-function normalizeSpec(s: any) {
-  s.dimensions = s.dimensions || []
-  s.seriesDimension = s.seriesDimension || null
-  // 旧版图表、AI 生成的定义里度量没有 format（或为 null），槽位上的"小数位"输入框要读写它，必须补成对象
-  s.measures = (s.measures || []).map((m: any) => ({ ...m, format: { ...DEFAULT_MEASURE_FORMAT(), ...(m.format || {}) } }))
-  s.filters = s.filters || []
-  s.sort = { field: '', dir: 'desc', ...(s.sort || {}) }
-  s.topN = { enabled: false, count: 10, showOther: true, ...(s.topN || {}) }
-  if (s.click && !s.click.action) s.click = null
-  s.style = { ...DEFAULT_STYLE(), ...(s.style || {}) }
-  s.table = s.table
-    ? { ...DEFAULT_TABLE(), ...s.table, columns: s.table.columns || [], rules: s.table.rules || [] }
-    : null
-  return s
+/** 表格配置补齐缺省值：列设置、条件格式一定是数组（设计器里按别名往里加条目） */
+function normalizeTable(raw: ChartSpecTable): DesignTable {
+  return { ...DEFAULT_TABLE(), ...raw, columns: raw.columns || [], rules: raw.rules || [] }
+}
+
+/** 把读出来的定义补齐成设计器里的样子：缺的节点补上缺省值，输入框才能直接读写 */
+function normalizeSpec(raw: ChartSpecV2): DesignSpec {
+  return {
+    ...raw,
+    dimensions: raw.dimensions || [],
+    seriesDimension: raw.seriesDimension || null,
+    // 旧版图表、AI 生成的定义里度量没有 format（或为 null），补成对象
+    measures: (raw.measures || []).map(m => ({ ...m, format: { ...DEFAULT_MEASURE_FORMAT(), ...(m.format || {}) } })),
+    filters: (raw.filters || []).map(f => ({ ...f })),
+    sort: { field: '', dir: 'desc', ...(raw.sort || {}) },
+    topN: { enabled: false, count: 10, showOther: true, ...(raw.topN || {}) },
+    click: raw.click && raw.click.action ? raw.click : null,
+    style: { ...DEFAULT_STYLE(), ...(raw.style || {}) },
+    table: raw.table ? normalizeTable(raw.table) : null
+  }
 }
 
 const isTableType = computed(() => form.value.chartType === 'table')
@@ -633,7 +657,7 @@ function addToSlot(f: DatasetField | undefined, slot: SlotKind) {
   } else {
     const agg = defaultAgg(f)
     if (spec.value.measures.find((m: any) => m.field === f.fieldName && m.agg === agg)) {
-      ElMessage.info('该字段已在度量中，可在度量标签上切换聚合方式')
+      ElMessage.info('该字段已在度量中；想换聚合方式，点它的标签后在右侧「字段设置」里改')
       return
     }
     spec.value.measures.push({ field: f.fieldName, alias, agg, format: DEFAULT_MEASURE_FORMAT() })
@@ -718,6 +742,7 @@ function clearSlots() {
   spec.value.seriesDimension = null
   spec.value.measures = []
   result.value = null
+  selectedField.value = null
   markDirty()
 }
 
@@ -961,6 +986,7 @@ const MAX_TABLE_DIMS = 3
 /** 移除第 i 个行维度；其余图表只认第一个，从表格切过来时可能留着多个，这里按个删 */
 function removeDimension(i: number) {
   spec.value.dimensions.splice(i, 1)
+  dropSelectionAfter('dim', i)
   markDirty()
   schedulePreview()
 }
@@ -972,20 +998,222 @@ function moveDimension(i: number, step: number) {
   if (j < 0 || j >= dims.length) return
   const [d] = dims.splice(i, 1)
   dims.splice(j, 0, d)
+  swapSelection('dim', i, j)
   markDirty()
   schedulePreview()
 }
 
 function removeSeriesDimension() {
   spec.value.seriesDimension = null
+  if (selectedField.value?.kind === 'series') selectedField.value = null
   markDirty()
   schedulePreview()
 }
 
 function removeMeasure(i: number) {
   spec.value.measures.splice(i, 1)
+  dropSelectionAfter('measure', i)
   markDirty()
   schedulePreview()
+}
+
+/** 调整度量的顺序：图上的系列、表格里的列按这个顺序排 */
+function moveMeasure(i: number, step: number) {
+  const ms = spec.value.measures
+  const j = i + step
+  if (j < 0 || j >= ms.length) return
+  const [m] = ms.splice(i, 1)
+  ms.splice(j, 0, m)
+  swapSelection('measure', i, j)
+  markDirty()
+  schedulePreview()
+}
+
+// ---------- 选中的字段 ----------
+// 「字段配置」里的标签只显示名称和一行小字；点一下选中，显示名称、聚合方式、数值格式、日期粒度到右侧「字段设置」里改。
+// 原来每个标签里都塞着下拉框和数字框，一行放不下几个度量，也容易点错。
+
+type FieldSelKind = 'dim' | 'series' | 'measure'
+type FieldSel = { kind: FieldSelKind; index: number }
+
+const selectedField = ref<FieldSel | null>(null)
+
+const isSelected = (kind: FieldSelKind, index = 0) =>
+  selectedField.value?.kind === kind && selectedField.value.index === index
+
+function selectField(kind: FieldSelKind, index = 0) {
+  selectedField.value = { kind, index }
+  // 配置区收起着的话先展开，不然点了标签看不到设置在哪
+  if (layout.value.hideRight) layout.value.hideRight = false
+  activeTab.value = 'field'
+}
+
+function clearFieldSelection() { selectedField.value = null }
+
+/** 删掉一项后，选中项的下标跟着变：删的就是它 → 取消选中；它排在被删项后面 → 往前挪一位 */
+function dropSelectionAfter(kind: FieldSelKind, removedIndex: number) {
+  const sel = selectedField.value
+  if (!sel || sel.kind !== kind) return
+  if (sel.index === removedIndex) selectedField.value = null
+  else if (sel.index > removedIndex) sel.index -= 1
+}
+
+/** 两项换了位置（上移 / 下移）：选中的那一项跟着挪 */
+function swapSelection(kind: FieldSelKind, a: number, b: number) {
+  const sel = selectedField.value
+  if (!sel || sel.kind !== kind) return
+  if (sel.index === a) sel.index = b
+  else if (sel.index === b) sel.index = a
+}
+
+/** 选中的度量、行维度、列 / 系列维度；没选中，或者它已经被删了，就是 null */
+const selMeasure = computed(() => {
+  const sel = selectedField.value
+  return sel?.kind === 'measure' ? spec.value.measures[sel.index] ?? null : null
+})
+const selSeries = computed(() => (selectedField.value?.kind === 'series' ? spec.value.seriesDimension : null))
+const selDim = computed(() => {
+  const sel = selectedField.value
+  return sel?.kind === 'dim' ? spec.value.dimensions[sel.index] ?? null : null
+})
+/** 选中的维度（行维度，或列 / 系列维度）：能设置的项一样 */
+const selDimension = computed(() => selDim.value || selSeries.value)
+
+// 选中的那一项没了（清空、智能配图、换了一张图……）：取消选中；
+// 取消后「字段设置」的入口跟着消失，正停在这个面板就回到「样式」
+watch([selMeasure, selSeries, selDim], ([m, s, d]) => { if (!m && !s && !d) selectedField.value = null })
+watch(selectedField, (sel) => { if (!sel && activeTab.value === 'field') activeTab.value = 'style' })
+
+/** 选中项里维度的日期粒度。el-select 不接受 null，这里在 undefined 和 null 之间转一下 */
+const selectedGranularity = computed({
+  get: () => selDimension.value?.granularity || undefined,
+  set: (v: string | undefined) => { if (selDimension.value) selDimension.value.granularity = v || null }
+})
+
+function removeSelected() {
+  const sel = selectedField.value
+  if (!sel) return
+  if (sel.kind === 'measure') removeMeasure(sel.index)
+  else if (sel.kind === 'series') removeSeriesDimension()
+  else removeDimension(sel.index)
+}
+
+function moveSelected(step: number) {
+  const sel = selectedField.value
+  if (!sel) return
+  if (sel.kind === 'measure') moveMeasure(sel.index, step)
+  else if (sel.kind === 'dim') moveDimension(sel.index, step)
+}
+
+/** 选中的字段能不能上移 / 下移：度量可以（不止一个时）；行维度要表格里放了不止一个 */
+const selCanMove = computed(() => {
+  const sel = selectedField.value
+  if (!sel) return false
+  return sel.kind === 'measure' ? spec.value.measures.length > 1
+    : sel.kind === 'dim' ? spec.value.dimensions.length > 1 : false
+})
+
+/** 选中的字段是否已经排在头（step < 0）或尾（step > 0） */
+function selAtEdge(step: number): boolean {
+  const sel = selectedField.value
+  if (!sel) return true
+  const len = sel.kind === 'measure' ? spec.value.measures.length : spec.value.dimensions.length
+  return step < 0 ? sel.index === 0 : sel.index >= len - 1
+}
+
+const aggLabel = (agg?: string) => aggOptions.find(o => o.value === agg)?.label || (agg === 'formula' ? '公式' : agg || '')
+const grainLabel = (g?: string | null) => grainOptions.find(o => o.value === g)?.label || g || ''
+
+/** 度量在图上显示的名字：别名；没有别名时后端用字段的物理名（ChartQueryEngine.ResolveAlias） */
+const measureName = (m: DesignMeasure) => m.alias || m.field
+/** 维度的别名只用在设计器的标签上；没有别名用字段的中文名 */
+const dimName = (d: ChartSpecDimension) => d.alias || fieldByName(d.field)?.fieldAlias || d.field
+
+/** 度量标签下面的一行小字：聚合方式 · 小数位 · 百分比 · 单位 */
+function measureSubText(m: DesignMeasure): string {
+  const parts = [aggLabel(m.agg)]
+  const fmt = m.format || DEFAULT_MEASURE_FORMAT()
+  if (fmt.decimals !== null && fmt.decimals !== undefined) parts.push(`${fmt.decimals} 位小数`)
+  if (fmt.type === 'percent') parts.push('百分比')
+  if (fmt.unit) parts.push(fmt.unit)
+  // 没有别名时图上显示的是物理名，小字里带上中文名，方便认
+  const cn = m.alias ? '' : fieldByName(m.field)?.fieldAlias
+  if (cn && cn !== m.field) parts.push(cn)
+  return parts.filter(Boolean).join(' · ')
+}
+
+/** 维度标签下面的一行小字：日期字段显示粒度；改过名的显示物理字段名 */
+function dimSubText(d: ChartSpecDimension): string {
+  if (dimIsDateLike(d)) return d.granularity ? `按${grainLabel(d.granularity)}汇总` : '未按时间汇总'
+  return dimName(d) !== d.field ? d.field : ''
+}
+
+/** 改度量的显示名称：表格的列设置、条件格式、排序、别的公式里的引用一起改（见 utils/chartSpecEdit.ts） */
+function setMeasureAlias(m: DesignMeasure, alias: string) {
+  renameMeasureAlias(spec.value, m, alias)
+}
+
+/** 选中度量的名称有没有问题：不合法的名称查询时不会被采用；重名的查询时会被自动改名，小数位、单位就对不上 */
+const selAliasProblem = computed(() => {
+  const m = selMeasure.value
+  if (!m) return ''
+  const key = measureKey(m)
+  if (!key) return m.agg === 'formula' ? '计算度量必须有名称' : ''
+  if (!isValidSpecAlias(key)) return '名称只能用中英文、数字、下划线。现在的名称查询时不会被采用，会用字段名代替'
+  if (spec.value.measures.some(x => x !== m && measureKey(x) === key)) return '和另一个度量重名：查询时会自动改名（后面加 2、3），小数位、单位就对不上了'
+  return ''
+})
+
+/** 「字段设置」顶上的类别和名称 */
+const selKindLabel = computed(() => (selMeasure.value ? '度量'
+  : selSeries.value ? (isTableType.value ? '列维度' : '系列维度') : '行维度'))
+const selName = computed(() => (selMeasure.value ? measureName(selMeasure.value)
+  : selDimension.value ? dimName(selDimension.value) : ''))
+/** 鼠标悬停在名称上看的东西：计算度量看公式，其余看物理字段名 */
+const selHeadTitle = computed(() => {
+  const m = selMeasure.value
+  if (m) return m.agg === 'formula' ? (m.formula || '') : m.field
+  return selDimension.value?.field || ''
+})
+
+/** 选中的字段已经不在当前数据集里了（数据集的 SQL 改过）；字段表还没读出来时不判断 */
+const selMissing = computed(() => {
+  const m = selMeasure.value
+  return isMissingField(m ? (m.agg === 'formula' ? '' : m.field) : selDimension.value?.field || '')
+})
+
+function isTypingTarget(t: EventTarget | null): boolean {
+  const el = t as HTMLElement | null
+  if (!el || !el.tagName) return false
+  const tag = el.tagName.toLowerCase()
+  return tag === 'input' || tag === 'textarea' || el.isContentEditable
+}
+
+/** 有对话框开着时不响应删除键：焦点可能在对话框的按钮上，删的是背后的字段 */
+function hasOpenOverlay(): boolean {
+  return dsDialog.value.visible || showSqlVisible.value || !!document.querySelector('.el-overlay:not([style*="display: none"])')
+}
+
+/** 选中字段后：Delete 删除它，Escape 取消选中。光标在输入框里时不响应（那是在编辑文字） */
+function onFieldKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape') {
+    if (selectedField.value && !isTypingTarget(e.target) && !hasOpenOverlay()) selectedField.value = null
+    return
+  }
+  if (e.key !== 'Delete') return
+  if (!selectedField.value || isTypingTarget(e.target) || hasOpenOverlay()) return
+  e.preventDefault()
+  removeSelected()
+}
+
+onMounted(() => window.addEventListener('keydown', onFieldKeydown))
+onBeforeUnmount(() => window.removeEventListener('keydown', onFieldKeydown))
+
+/** 点了「字段配置」区的空白处：取消选中（点在标签、按钮、输入框上不算） */
+function onSlotsMousedown(e: MouseEvent) {
+  const t = e.target as HTMLElement | null
+  if (t && t.closest('.slot-tag, button, a, input, .el-select, .el-switch')) return
+  clearFieldSelection()
 }
 
 function addFilter() {
@@ -1239,9 +1467,11 @@ async function showSqlDialog() {
 
 // 右侧配置区：按钮式导航（原来用页签，300px 宽里 8 个页签挤成一行还溢出）。
 // "数据表""定义"不在这里：数据表在预览区切换（更宽），定义用预览区右上角的"查看定义"。
-// 表格类型多一个"表格"面板（形态、列设置、小计合计、条件格式），同环比对表格没有作用，不显示
+// 表格类型多一个"表格"面板（形态、列设置、小计合计、条件格式），同环比对表格没有作用，不显示；
+// 在「字段配置」里点选了一个标签时，最前面多一个"字段设置"
 const configSections = computed(() => {
   const sections = [
+    ...(selectedField.value ? [{ key: 'field', label: '字段设置' }] : []),
     { key: 'style', label: '样式' },
     ...(isTableType.value ? [{ key: 'table', label: '表格' }] : []),
     { key: 'sort', label: '排序 / TOP N' },
@@ -1254,6 +1484,9 @@ const configSections = computed(() => {
 const activeTab = ref('style')
 // 从表格切成别的类型：正停在"表格"面板就回到"样式"
 watch(isTableType, (v) => { if (!v && activeTab.value === 'table') activeTab.value = 'style' })
+
+/** 当前图表类型用得上的样式项：用不上的不显示（饼图没有 X 轴旋转、堆叠，改了也没反应） */
+const caps = computed(() => styleCaps(form.value.chartType))
 
 /** 某个度量在"列设置"里的一条（按别名对应）。条目在 ensureColumnSettings 里建好，这里只读 */
 function columnSetting(m: any): any {
@@ -1437,8 +1670,8 @@ const enableCompare = computed({
             </div>
           </template>
 
-          <!-- 槽位（拖拽放置区） -->
-          <div class="slots">
+          <!-- 槽位（拖拽放置区）。标签只显示名称和一行小字，点一下选中，到右侧「字段设置」里改 -->
+          <div class="slots" @mousedown="onSlotsMousedown">
             <div class="slots-head">
               <span>字段配置</span>
               <div>
@@ -1453,18 +1686,18 @@ const enableCompare = computed({
               <div class="slot-content">
                 <span v-if="spec.dimensions.length === 0" class="hint">{{ isTableType ? `把左侧字段拖到这里，最多 ${MAX_TABLE_DIMS} 个，按顺序逐级分组` : '把左侧字段拖到这里，或点击字段行的“行”' }}</span>
                 <div v-for="(d, i) in spec.dimensions" :key="`${i}:${d.field}`" class="slot-tag dim"
-                     :class="{ missing: isMissingField(d.field) }" :title="isMissingField(d.field) ? '该字段已不在当前数据集中，请重新选择' : ''">
-                  <template v-if="spec.dimensions.length > 1">
-                    <el-icon class="mv" :class="{ off: i === 0 }" title="上移（先按它分组）" @click="moveDimension(Number(i), -1)"><ArrowLeft /></el-icon>
-                    <el-icon class="mv" :class="{ off: i === spec.dimensions.length - 1 }" title="下移" @click="moveDimension(Number(i), 1)"><ArrowRight /></el-icon>
-                  </template>
-                  {{ d.alias || d.field }}
-                  <el-select v-if="dimIsDateLike(d)" v-model="d.granularity" size="small"
-                             style="width:76px;margin-left:6px" placeholder="粒度" clearable
-                             @clear="d.granularity = null">
-                    <el-option v-for="g in grainOptions" :key="g.value" :label="g.label" :value="g.value" />
-                  </el-select>
-                  <el-icon class="rm" title="移除" @click="removeDimension(Number(i))"><Close /></el-icon>
+                     :class="{ missing: isMissingField(d.field), selected: isSelected('dim', Number(i)) }"
+                     :title="isMissingField(d.field) ? '该字段已不在当前数据集中，请重新选择' : '点击后在右侧设置名称、日期粒度'"
+                     @click="selectField('dim', Number(i))">
+                  <span class="tag-main">
+                    <template v-if="spec.dimensions.length > 1">
+                      <el-icon class="mv" :class="{ off: i === 0 }" title="上移（先按它分组）" @click.stop="moveDimension(Number(i), -1)"><ArrowLeft /></el-icon>
+                      <el-icon class="mv" :class="{ off: i === spec.dimensions.length - 1 }" title="下移" @click.stop="moveDimension(Number(i), 1)"><ArrowRight /></el-icon>
+                    </template>
+                    <span class="tag-name">{{ dimName(d) }}</span>
+                    <el-icon class="rm" title="移除" @click.stop="removeDimension(Number(i))"><Close /></el-icon>
+                  </span>
+                  <span v-if="dimSubText(d)" class="tag-sub">{{ dimSubText(d) }}</span>
                 </div>
               </div>
             </div>
@@ -1474,14 +1707,14 @@ const enableCompare = computed({
               <div class="slot-content">
                 <span v-if="!spec.seriesDimension" class="hint">{{ isTableType ? '可选；表格形态选「交叉」时，它的取值横向展开成列' : '可选；每个取值一条系列' }}</span>
                 <div v-if="spec.seriesDimension" class="slot-tag dim"
-                     :class="{ missing: isMissingField(spec.seriesDimension.field) }" :title="isMissingField(spec.seriesDimension.field) ? '该字段已不在当前数据集中，请重新选择' : ''">
-                  {{ spec.seriesDimension.alias || spec.seriesDimension.field }}
-                  <el-select v-if="dimIsDateLike(spec.seriesDimension)" v-model="spec.seriesDimension.granularity" size="small"
-                             style="width:76px;margin-left:6px" placeholder="粒度" clearable
-                             @clear="spec.seriesDimension.granularity = null">
-                    <el-option v-for="g in grainOptions" :key="g.value" :label="g.label" :value="g.value" />
-                  </el-select>
-                  <el-icon class="rm" title="移除" @click="removeSeriesDimension"><Close /></el-icon>
+                     :class="{ missing: isMissingField(spec.seriesDimension.field), selected: isSelected('series') }"
+                     :title="isMissingField(spec.seriesDimension.field) ? '该字段已不在当前数据集中，请重新选择' : '点击后在右侧设置名称、日期粒度'"
+                     @click="selectField('series')">
+                  <span class="tag-main">
+                    <span class="tag-name">{{ dimName(spec.seriesDimension) }}</span>
+                    <el-icon class="rm" title="移除" @click.stop="removeSeriesDimension"><Close /></el-icon>
+                  </span>
+                  <span v-if="dimSubText(spec.seriesDimension)" class="tag-sub">{{ dimSubText(spec.seriesDimension) }}</span>
                 </div>
               </div>
             </div>
@@ -1491,21 +1724,21 @@ const enableCompare = computed({
               <div class="slot-content">
                 <span v-if="spec.measures.length === 0" class="hint">把左侧字段拖到这里，或点击字段行的“＋”；可放多个</span>
                 <div v-for="(m, i) in spec.measures" :key="i" class="slot-tag measure"
-                     :class="{ missing: m.agg !== 'formula' && isMissingField(m.field) }" :title="m.agg !== 'formula' && isMissingField(m.field) ? '该字段已不在当前数据集中，请重新选择' : ''">
-                  <el-select v-model="m.agg" size="small" style="width:96px">
-                    <el-option v-for="o in aggOptionsFor(m)" :key="o.value" :label="o.label" :value="o.value" />
-                  </el-select>
-                  <span class="mname" :title="m.agg === 'formula' ? m.formula : ''">{{ m.alias || m.field }}</span>
-                  <el-icon v-if="m.agg === 'formula'" class="rm" title="编辑公式" @click="editFormula(Number(i))"><EditIcon /></el-icon>
-                  <!-- 数值格式：标签/提示里保留几位小数，留空 = 自动（最多 2 位） -->
-                  <span class="fmt-label" title="数值保留几位小数，留空 = 自动（最多 2 位）">小数位</span>
-                  <el-input-number v-model="m.format.decimals" size="small" style="width:58px" :min="0" :max="4" placeholder="自动"
-                                   controls-position="right" title="数值保留几位小数，留空 = 自动（最多 2 位）" />
-                  <el-icon class="rm" title="移除" @click="removeMeasure(Number(i))"><Close /></el-icon>
+                     :class="{ missing: m.agg !== 'formula' && isMissingField(m.field), selected: isSelected('measure', Number(i)) }"
+                     :title="m.agg === 'formula' ? `公式：${m.formula || ''}` : (isMissingField(m.field) ? '该字段已不在当前数据集中，请重新选择' : '点击后在右侧设置名称、聚合方式、小数位')"
+                     @click="selectField('measure', Number(i))">
+                  <span class="tag-main">
+                    <span class="tag-name">{{ measureName(m) }}</span>
+                    <el-icon class="rm" title="移除" @click.stop="removeMeasure(Number(i))"><Close /></el-icon>
+                  </span>
+                  <span v-if="measureSubText(m)" class="tag-sub">{{ measureSubText(m) }}</span>
                 </div>
-                <el-button link type="primary" size="small" style="margin-top:4px" @click="addFormulaMeasure">添加计算度量</el-button>
-                <div class="hint">计算度量：对其他度量的聚合值做四则运算（如 人均费用 = [[总费用]] / NULLIF([[就诊人次]], 0)），按当前粒度重新聚合。</div>
+                <el-button link type="primary" size="small" @click="addFormulaMeasure">添加计算度量</el-button>
               </div>
+            </div>
+            <div class="hint slots-hint">
+              点标签选中字段，在右侧「字段设置」里改；按 Delete 删除选中的字段。
+              计算度量：对其他度量的聚合值做四则运算（如 人均费用 = [[总费用]] / NULLIF([[就诊人次]], 0)）。
             </div>
           </div>
 
@@ -1514,14 +1747,16 @@ const enableCompare = computed({
           </el-alert>
 
           <!-- 数据表：查询返回的原始行（类别顺序与图上一致）；核对数值时用，比挤在右侧配置区里宽得多 -->
-          <div v-if="previewMode === 'data'" class="data-area">
+          <div v-if="previewMode === 'data'" class="data-area" @mousedown.capture="clearFieldSelection">
             <el-table v-if="result && result.rawData.length > 0" :data="result.rawData" size="small" height="100%" border>
               <el-table-column v-for="k in Object.keys(result.rawData[0] || {})" :key="k" :prop="k" :label="k" min-width="110" show-overflow-tooltip />
             </el-table>
             <div v-else class="empty">暂无数据</div>
           </div>
 
+          <!-- 点预览区取消选中的字段（capture：ECharts 不会把点击冒泡出来，捕获阶段一定收得到） -->
           <div v-else class="chart-area" :class="{ 'drop-over': hoverSlot === 'chart', 'is-dark': darkPreview }"
+               @mousedown.capture="clearFieldSelection"
                @dragover.prevent="hoverSlot = 'chart'" @dragleave="onDragLeave('chart', $event)" @drop.prevent="onDrop('auto')">
             <div v-if="!result" class="empty">配置维度与度量后自动预览</div>
             <ChartRenderer
@@ -1571,31 +1806,108 @@ const enableCompare = computed({
                       :class="{ active: activeTab === s.key }" @click="activeTab = s.key">{{ s.label }}</button>
             </div>
 
+            <!-- 字段设置：显示的是「字段配置」里点选的那个标签。度量改名称、聚合、公式、数值格式；维度改名称、日期粒度 -->
+            <div v-show="activeTab === 'field'" class="config-pane">
+              <template v-if="selMeasure || selDimension">
+                <div class="field-head">
+                  <span class="field-kind" :class="selMeasure ? 'measure' : 'dim'">{{ selKindLabel }}</span>
+                  <span class="field-name" :title="selHeadTitle">{{ selName }}</span>
+                </div>
+                <el-alert v-if="selMissing" type="warning" :closable="false" show-icon style="margin-bottom:12px"
+                          title="这个字段已不在当前数据集中（数据集的 SQL 改过），请移除后重新选择" />
+
+                <template v-if="selMeasure">
+                  <el-form-item label="显示名称">
+                    <el-input :model-value="selMeasure.alias || ''" :placeholder="selMeasure.field || '计算度量必须填名称'"
+                              @update:model-value="setMeasureAlias(selMeasure, $event)" />
+                    <div class="hint">图例、提示框、表格表头上显示的名字。留空用字段的物理名{{ selMeasure.field ? `（${selMeasure.field}）` : '' }}。</div>
+                    <div v-if="selAliasProblem" class="hint warn">{{ selAliasProblem }}</div>
+                  </el-form-item>
+
+                  <el-form-item v-if="selMeasure.agg === 'formula'" label="公式">
+                    <el-input v-model="selMeasure.formula" type="textarea" :rows="3" spellcheck="false"
+                              placeholder="[[总费用]] / NULLIF([[就诊人次]], 0)" />
+                    <div class="hint">用 [[其他度量的名称]] 引用它的聚合值，支持四则运算和 NULLIF（除零保护）；按当前的粒度重新计算。</div>
+                  </el-form-item>
+
+                  <template v-else>
+                    <el-form-item label="聚合方式">
+                      <el-select v-model="selMeasure.agg" style="width:100%">
+                        <el-option v-for="o in aggOptionsFor(selMeasure)" :key="o.value" :label="o.label" :value="o.value" />
+                      </el-select>
+                    </el-form-item>
+                    <el-form-item label="小数位">
+                      <el-input-number v-model="selMeasure.format.decimals" :min="0" :max="4" placeholder="自动（最多 2 位）" style="width:100%" />
+                    </el-form-item>
+                    <el-form-item label="单位">
+                      <el-input v-model="selMeasure.format.unit" placeholder="可空，如 万元、人次" />
+                    </el-form-item>
+                    <el-form-item label="显示成百分比">
+                      <el-switch :model-value="selMeasure.format.type === 'percent'"
+                                 @update:model-value="selMeasure.format.type = $event ? 'percent' : 'number'" />
+                      <div class="hint">在数值后面加 %。数值本身要是百分数（比如用计算度量算出的占比 12.5），这里只管显示。</div>
+                    </el-form-item>
+                  </template>
+                </template>
+
+                <template v-else-if="selDimension">
+                  <el-form-item label="名称">
+                    <el-input :model-value="selDimension.alias || ''" :placeholder="selDimension.field"
+                              @update:model-value="selDimension.alias = $event" />
+                    <div class="hint">只是「字段配置」里标签上的名字，方便辨认（图上显示的是字段的取值）；留空用字段的中文名。</div>
+                  </el-form-item>
+                  <el-form-item label="日期粒度">
+                    <el-select v-if="dimIsDateLike(selDimension)" v-model="selectedGranularity" clearable
+                               placeholder="按原始取值分组" style="width:100%">
+                      <el-option v-for="g in grainOptions" :key="g.value" :label="g.label" :value="g.value" />
+                    </el-select>
+                    <div v-else class="hint">不是日期字段：按取值分组，不能按时间汇总。</div>
+                    <div v-if="dimIsDateLike(selDimension)" class="hint">按年 / 季度 / 月 / 周 / 日汇总；清空就按这个字段的原始取值分组。</div>
+                  </el-form-item>
+                </template>
+
+                <div class="field-ops">
+                  <el-button size="small" :disabled="!selCanMove || selAtEdge(-1)" @click="moveSelected(-1)">上移</el-button>
+                  <el-button size="small" :disabled="!selCanMove || selAtEdge(1)" @click="moveSelected(1)">下移</el-button>
+                  <el-button size="small" type="danger" plain @click="removeSelected">移除</el-button>
+                </div>
+                <div class="hint">按 Delete 删除这个字段；点预览区的空白处取消选中。</div>
+              </template>
+              <div v-else class="hint">点「字段配置」里的标签，设置那个字段的名称、聚合方式、数值格式。</div>
+            </div>
+
+            <!-- 样式：只列当前图表类型用得上的项（见 utils/chartTypes.ts 的 styleCaps） -->
             <div v-show="activeTab === 'style'" class="config-pane">
               <div v-if="isTableType" class="hint" style="line-height:1.7">表格的显示设置在「表格」面板里：形态、序号、小计合计、列设置、条件格式。</div>
               <template v-else>
-              <el-form-item label="图例"><el-switch v-model="spec.style.showLegend" /></el-form-item>
-              <el-form-item label="数值标签"><el-switch v-model="spec.style.showLabel" /></el-form-item>
-              <el-form-item label="堆叠">
+              <el-form-item v-if="caps.legend" label="图例"><el-switch v-model="spec.style.showLegend" /></el-form-item>
+              <el-form-item v-if="caps.label" label="数值标签"><el-switch v-model="spec.style.showLabel" /></el-form-item>
+              <el-form-item v-if="caps.stack" label="堆叠">
                 <el-switch v-model="stackOn" />
                 <div class="hint">各系列的值叠在同一根柱（或同一条线上）上，总高 = 该类别的合计；关闭则各系列并排</div>
               </el-form-item>
-              <el-form-item v-if="form.chartType === 'gauge'" label="仪表盘最大值">
+              <el-form-item v-if="caps.gaugeMax" label="仪表盘最大值">
                 <el-input-number v-model="spec.style.gaugeMax" :min="0" :step="10" placeholder="默认 100" style="width:100%" />
               </el-form-item>
-              <el-form-item label="X轴标签旋转（度）">
+              <el-form-item v-if="caps.xAxisRotate" label="X轴标签旋转（度）">
                 <el-input-number v-model="spec.style.xAxisRotate" :min="0" :max="90" :step="15" />
+                <div class="hint">0 = 自动：标签放不下时才转</div>
               </el-form-item>
-              <el-form-item label="Y轴名称">
+              <el-form-item v-if="caps.yAxisName" label="Y轴名称">
                 <el-input v-model="spec.style.yAxisName" placeholder="可空" />
               </el-form-item>
-              <el-form-item label="动效">
-                <el-switch v-model="spec.style.animation" />
-                <span class="hint" style="margin-left:8px">数据变化时的入场动画；面板、报表、大屏里同样生效</span>
-              </el-form-item>
-              <el-form-item v-if="spec.style.animation !== false" label="动效时长（毫秒）">
-                <el-input-number v-model="spec.style.animationDuration" :min="0" :max="5000" :step="100" />
-              </el-form-item>
+              <template v-if="caps.animation">
+                <el-form-item label="动效">
+                  <el-switch v-model="spec.style.animation" />
+                  <span class="hint" style="margin-left:8px">数据变化时的入场动画；面板、报表、大屏里同样生效</span>
+                </el-form-item>
+                <el-form-item v-if="spec.style.animation !== false" label="动效时长（毫秒）">
+                  <el-input-number v-model="spec.style.animationDuration" :min="0" :max="5000" :step="100" />
+                </el-form-item>
+              </template>
+              <div v-if="form.chartType === 'kpi'" class="hint" style="line-height:1.7">
+                KPI 卡的数值格式在「字段设置」里（点度量的标签）；同环比在「同环比」面板里。
+              </div>
               </template>
             </div>
 
@@ -1609,7 +1921,7 @@ const enableCompare = computed({
                   <el-radio-button value="group">分组</el-radio-button>
                   <el-radio-button value="pivot">交叉</el-radio-button>
                 </el-radio-group>
-                <div class="hint" style="line-height:1.7">{{ TABLE_MODE_HINTS[spec.table.mode] }}</div>
+                <div class="hint" style="line-height:1.7">{{ TABLE_MODE_HINTS[spec.table.mode || 'matrix'] }}</div>
                 <div v-if="spec.table.mode === 'group' && spec.dimensions.length < 2" class="hint warn">分组表格需要至少 2 个行维度，当前按基本表显示</div>
                 <div v-if="spec.table.mode === 'pivot' && (!spec.seriesDimension || spec.dimensions.length === 0)" class="hint warn">交叉表格需要行维度和列维度，当前按基本表显示</div>
               </el-form-item>
@@ -1636,7 +1948,7 @@ const enableCompare = computed({
               <el-divider border-style="dashed" style="margin:8px 0 12px">列设置</el-divider>
               <div v-if="isTableType && spec.table.mode === 'pivot'" class="hint" style="margin-bottom:8px">交叉表格里，一条设置作用于该度量的各个列（含行合计列）。</div>
               <div v-for="m in spec.measures" :key="m.alias || m.field" class="col-setting">
-                <div class="col-name" :title="m.agg === 'formula' ? m.formula : m.field">{{ m.alias || m.field }}</div>
+                <div class="col-name" :title="m.agg === 'formula' ? (m.formula || '') : m.field">{{ m.alias || m.field }}</div>
                 <el-input v-model="columnSetting(m).group" size="small" clearable placeholder="上级表头（分组名）" />
                 <div class="col-ops">
                   <el-checkbox v-model="columnSetting(m).hidden">隐藏</el-checkbox>
@@ -1734,7 +2046,7 @@ const enableCompare = computed({
                     <el-select v-model="f.operator" size="small" style="width:88px">
                       <el-option v-for="op in operatorOptions" :key="op" :label="op" :value="op" />
                     </el-select>
-                    <el-input v-if="!['notnull', 'isnull'].includes(f.operator)" v-model="f.value" size="small" placeholder="值" style="flex:1" />
+                    <el-input v-if="!['notnull', 'isnull'].includes(f.operator || '')" v-model="f.value" size="small" placeholder="值" style="flex:1" />
                     <el-switch v-model="f.enabled" size="small" />
                     <el-icon class="rm" @click="spec.filters.splice(i, 1)"><Delete /></el-icon>
                   </div>
@@ -1795,13 +2107,14 @@ const enableCompare = computed({
 
                 <template v-if="clickAction === 'drill'">
                   <el-form-item label="下钻路径（从第一级开始）">
-                    <div v-for="(step, i) in spec.click.drillPath" :key="i" class="drill-step">
+                    <div v-for="(step, i) in spec.click?.drillPath || []" :key="i" class="drill-step">
                       <el-select v-model="step.field" size="small" filterable placeholder="字段" style="width:100%"
                                  @change="() => { markDirty(); schedulePreview() }">
                         <el-option v-for="f in fields" :key="f.id" :label="fieldLabel(f)" :value="f.fieldName" />
                       </el-select>
-                      <el-select v-if="isDateParamField(step.field)" v-model="step.granularity" size="small" style="width:100%;margin-top:4px"
-                                 @change="() => { markDirty(); schedulePreview() }">
+                      <el-select v-if="isDateParamField(step.field)" :model-value="step.granularity || undefined" size="small"
+                                 style="width:100%;margin-top:4px" clearable placeholder="按原始取值"
+                                 @update:model-value="(v: string) => { step.granularity = v || null; markDirty(); schedulePreview() }">
                         <el-option v-for="g in grainOptions" :key="g.value" :label="g.label" :value="g.value" />
                       </el-select>
                       <el-icon class="rm" @click="removeDrillStep(Number(i))"><Delete /></el-icon>
@@ -2048,23 +2361,41 @@ const enableCompare = computed({
 }
 .slot-label { width: 68px; font-size: 13px; font-weight: 600; color: #606266; padding-top: 4px; flex-shrink: 0; }
 .slot-content { flex: 1; display: flex; flex-wrap: wrap; gap: 6px; min-height: 26px; align-items: center; }
+// 标签：上面一行是名称，下面一行小字（聚合方式、粒度）。不带输入框，一行能放下好几个；点一下选中，到右侧「字段设置」里改
 .slot-tag {
-  display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border-radius: 6px; font-size: 13px;
+  display: inline-flex; flex-direction: column; align-items: stretch; gap: 1px; padding: 3px 8px 4px; border-radius: 6px;
+  font-size: 13px; line-height: 20px; cursor: pointer; user-select: none; max-width: 100%;
+  border: 1px solid transparent;
+  &:hover { border-color: currentColor; }
   &.dim { background: #ecf5ff; color: #409eff; }
   &.measure { background: #f0f9eb; color: #67c23a; }
-  &.missing { background: #fef0f0; color: #f56c6c; text-decoration: line-through; }
-  .rm { cursor: pointer; color: #909399; &:hover { color: #f56c6c; } }
+  // 选中的标签加一圈蓝框（度量的绿底上也能一眼看出来）
+  &.selected { border-color: #409eff; box-shadow: 0 0 0 1px #409eff; }
+  &.missing { background: #fef0f0; color: #f56c6c; .tag-name { text-decoration: line-through; } }
+  .tag-main { display: flex; align-items: center; gap: 4px; min-width: 0; }
+  .tag-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tag-sub { font-size: 11px; line-height: 14px; opacity: .85; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .rm { cursor: pointer; flex-shrink: 0; &:hover { color: #f56c6c; } }
   // 行维度的上移、下移：调整分组顺序（到头的箭头变淡、不可点）
   .mv {
     cursor: pointer;
     color: #79bbff;
+    flex-shrink: 0;
     &:hover { color: #337ecc; }
     &.off { color: #d9ecff; cursor: default; &:hover { color: #d9ecff; } }
   }
-  .mname { margin: 0 4px; }
-  .fmt-label { font-size: 11px; color: #909399; margin-left: 2px; }
 }
+.slots-hint { margin: 2px 0 6px; line-height: 1.6; }
 .hint.warn { color: #e6a23c; }
+// 「字段设置」面板：顶上一行是类别和名称，底下一排操作按钮
+.field-head { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
+.field-kind {
+  flex-shrink: 0; font-size: 12px; line-height: 20px; padding: 0 8px; border-radius: 10px;
+  &.dim { color: #409eff; background: #ecf5ff; }
+  &.measure { color: #67c23a; background: #f0f9eb; }
+}
+.field-name { font-size: 14px; font-weight: 600; color: #303133; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.field-ops { display: flex; gap: 8px; margin: 4px 0 8px; }
 // 表格面板：三个开关并排；列设置、条件格式一条一行
 .form-inline { display: flex; gap: 18px; flex-wrap: wrap; :deep(.el-form-item) { margin-bottom: 12px; } }
 .col-setting {
