@@ -210,6 +210,101 @@ export interface ChartSpecTable {
   rules?: TableSpecRule[]
 }
 
+/**
+ * 下面是图表定义（ChartSpec v2）的类型，与后端 `ChartSpecV2.cs` 一一对应，存库就是这份定义的 JSON。
+ * 权威定义在后端；这里改了字段，后端也要跟着改（后端按类型反序列化，不认识的键会被丢掉）。
+ */
+
+/** 行维度、系列维度、下钻路径里的一个字段 */
+export interface ChartSpecDimension {
+  field: string
+  /** 显示名称；空 = 用字段的中文名 */
+  alias?: string | null
+  /** 日期粒度 year / quarter / month / week / day；不是日期字段时为空 */
+  granularity?: string | null
+}
+
+export interface ChartSpecMeasure {
+  field: string
+  alias?: string | null
+  /** 聚合方式：sum / count / count_distinct / avg / max / min；formula = 公式度量 */
+  agg?: string
+  /** agg = formula 时的公式，如 [[总费用]] / NULLIF([[就诊人次]], 0)；[[ ]] 里是其它度量的别名 */
+  formula?: string | null
+  format?: ChartSpecFormat | null
+}
+
+export interface ChartSpecFilter {
+  field: string
+  operator?: string
+  value?: unknown
+  enabled?: boolean
+}
+
+export interface ChartSpecSort {
+  /** 空 = 按度量；dimension = 按行维度名称；否则是度量的别名 */
+  field?: string
+  dir?: string
+}
+
+export interface ChartSpecTopN {
+  enabled?: boolean
+  count?: number
+  showOther?: boolean
+}
+
+export interface ChartSpecCompare {
+  yoyEnabled?: boolean
+  momEnabled?: boolean
+  dateField?: string | null
+  granularity?: string
+}
+
+/** 点击图表元素后的行为；action = link / drill / detail / navigate */
+export interface ChartSpecClick {
+  action?: string | null
+  /** action = drill：下钻路径 */
+  drillPath?: ChartSpecDimension[]
+  /** action = detail：查看明细 */
+  detail?: { datasetId: number; mappings: Record<string, string> } | null
+  /** action = navigate：跳转到面板 / 图表 */
+  navigate?: { type?: string; target?: string; paramMap?: Record<string, string> } | null
+}
+
+/** 样式。后端只认前七项；动效两项由渲染器读，存库时原样保留 */
+export interface ChartSpecStyle {
+  showLegend?: boolean
+  showLabel?: boolean
+  /** 柱 / 条 / 线堆叠 */
+  stack?: boolean
+  /** 自定义色板；空 = 默认色板 */
+  colors?: string[]
+  /** X 轴标签旋转角度（0 / 30 / 45 / 90） */
+  xAxisRotate?: number
+  yAxisName?: string | null
+  /** 仪表盘量程上限；空或 <= 0 用 100 */
+  gaugeMax?: number | null
+  /** 入场动画 */
+  animation?: boolean
+  animationDuration?: number
+}
+
+/** 图表定义 v2 */
+export interface ChartSpecV2 {
+  version: number
+  title?: string | null
+  dimensions: ChartSpecDimension[]
+  seriesDimension: ChartSpecDimension | null
+  measures: ChartSpecMeasure[]
+  filters: ChartSpecFilter[]
+  sort?: ChartSpecSort | null
+  topN?: ChartSpecTopN | null
+  compare?: ChartSpecCompare | null
+  style?: ChartSpecStyle
+  click?: ChartSpecClick | null
+  table?: ChartSpecTable | null
+}
+
 export type TableExportFormat = 'xlsx' | 'csv'
 
 /** 导出表格：带上当前生效的参数、筛选，导出的数据与页面看到的一致（受行级数据权限约束） */
