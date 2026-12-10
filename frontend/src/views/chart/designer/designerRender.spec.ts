@@ -12,6 +12,8 @@ import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
 import { createPinia } from 'pinia'
 import { ID_INJECTION_KEY, ZINDEX_INJECTION_KEY } from 'element-plus'
 import Designer from './index.vue'
+// 源码原文：用来检查「按编号打开图表」的几行顺序（见文件末尾的说明）
+import designerSource from './index.vue?raw'
 
 // 接口模块都经过 request；它引入的路由用浏览器 history，这里用不到，整块换掉
 vi.mock('@/api/request', () => ({ default: vi.fn(), saveDownload: vi.fn() }))
@@ -54,5 +56,20 @@ describe('图表设计器渲染', () => {
     const { html, errors } = await renderDesigner('/chart/design')
     expect(errors.map(String)).toEqual([])
     expect(html).toContain('度量')
+  })
+})
+
+describe('按编号打开已有图表', () => {
+  // 载入在挂载以后才发生，服务端渲染走不到；这里直接检查源码里的顺序。
+  // 出过的问题：打开函数先把编号清空、载入后没记回来，结果改已有的图再保存会被存成一张新图。
+  const source = designerSource.slice(designerSource.indexOf('async function openChart('), designerSource.indexOf('async function loadDatasets('))
+
+  it('先把编号记上，再去载入图表', () => {
+    expect(source).toMatch(/chartId\.value = id > 0 \? id : null/)
+    expect(source.indexOf('chartId.value = id > 0')).toBeLessThan(source.indexOf('await loadChart(id)'))
+  })
+
+  it('图表不存在时退回空白的新建状态，不留一个没有对应图表的编号', () => {
+    expect(source).toMatch(/await loadChart\(id\)\)\) chartId\.value = null/)
   })
 })

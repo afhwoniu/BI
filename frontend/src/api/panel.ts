@@ -98,3 +98,18 @@ export function updatePanel(id: number, data: PanelUpdate) {
 export function deletePanel(id: number) {
   return request.delete<boolean>(`/panel/${id}`)
 }
+
+/** 复制面板的返回 */
+export interface PanelCopyResult {
+  id: number
+  name: string
+  /** 带过来的卡片数 */
+  itemCount: number
+  /** 没带过来的卡片数：原图已经被删除的卡片不复制 */
+  skippedItems: number
+}
+
+/** 复制面板：名称、配置和全部卡片（三端布局、筛选绑定）都带过去；不传名称时用「原名 副本」 */
+export function copyPanel(id: number, name?: string) {
+  return request.post<PanelCopyResult>(`/panel/${id}/copy`, { name: name || null })
+}

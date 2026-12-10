@@ -117,6 +117,18 @@ export function deleteReport(id: number) {
   return request.delete<void>(`/reports/${id}`)
 }
 
+/** 复制报表的返回 */
+export interface ReportCopyResult {
+  id: number
+  name: string
+  pageCount: number
+}
+
+/** 复制报表：名称、设置、全部页面和元素都带过去，新报表不是「已发布」状态；不传名称时用「原名 副本」 */
+export function copyReport(id: number, name?: string) {
+  return request.post<ReportCopyResult>(`/reports/${id}/copy`, { name: name || null })
+}
+
 // 保存页面
 export function saveReportPage(reportId: number, data: ReportPageSave) {
   return request.post<{ id: number }>(`/reports/${reportId}/pages`, data)

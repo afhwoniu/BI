@@ -156,3 +156,34 @@ export function parseItemBindings(configJson: string | undefined | null): Record
     return {}
   }
 }
+
+/** 筛选绑定矩阵里一个单元格的状态 */
+export type BindingCellState = 'auto' | 'bound' | 'missing'
+
+/**
+ * 筛选绑定矩阵的一个单元格该怎么显示：
+ * - bound：这张图给这个筛选器指定了字段；
+ * - missing：自定义角色没有指定字段——服务端不会按名字替它自动匹配，这个筛选器对该图不生效；
+ * - auto：时间/机构/科室/医生这类标准角色没指定字段，由服务端按数据集的参数字段映射自动匹配。
+ */
+export function bindingCellState(role: Pick<FilterRole, 'role'>, binding: string | undefined | null): BindingCellState {
+  if (binding) return 'bound'
+  return role.role === 'custom' ? 'missing' : 'auto'
+}
+
+/**
+ * 统计「筛选器对这张图不生效」的格数（自定义角色没绑定字段的），给页签上的提醒用。
+ */
+export function countMissingBindings(
+  roles: Pick<FilterRole, 'id' | 'role'>[],
+  charts: Array<{ bindings: Record<string, string> }>
+): number {
+  let missing = 0
+  for (const role of roles) {
+    if (role.role !== 'custom') continue
+    for (const chart of charts) {
+      if (bindingCellState(role, chart.bindings[role.id]) === 'missing') missing++
+    }
+  }
+  return missing
+}

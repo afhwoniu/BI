@@ -12,6 +12,10 @@
           <el-button :disabled="pageIndex === 0" title="上一页" @click="switchPage(pageIndex - 1)">上一页</el-button>
           <el-button :disabled="!doc || pageIndex >= doc.pages.length - 1" title="下一页" @click="switchPage(pageIndex + 1)">下一页</el-button>
         </el-button-group>
+        <el-button-group size="small" class="rd-history">
+          <el-button :icon="RefreshLeft" :disabled="!canUndo" :title="undoTitle" @click="undo" />
+          <el-button :icon="RefreshRight" :disabled="!canRedo" :title="redoTitle" @click="redo" />
+        </el-button-group>
         <el-button-group size="small" class="rd-zoom">
           <el-button :icon="ZoomOut" title="缩小" @click="setZoom(zoom - 0.1)" />
           <el-button title="缩放比例" style="min-width: 58px">{{ Math.round(zoom * 100) }}%</el-button>
@@ -57,7 +61,7 @@
           </div>
           <el-button class="rd-add-page" :icon="Plus" @click="addPage">新增页面</el-button>
           <div v-if="page" class="rd-page-tools">
-            <el-input v-model="page.title" size="small" maxlength="200" placeholder="当前页名称" />
+            <el-input :model-value="page.title" size="small" maxlength="200" placeholder="当前页名称" @update:model-value="setPageTitle" />
             <el-button-group size="small">
               <el-button :icon="ArrowUp" :disabled="pageIndex === 0" title="上移这一页" @click="movePage(-1)" />
               <el-button :icon="ArrowDown" :disabled="pageIndex >= doc.pages.length - 1" title="下移这一页" @click="movePage(1)" />
@@ -141,6 +145,7 @@
           :item="selected"
           :layout="layout"
           :filter-roles="filterRoles"
+          @will-change="willChange($event, true)"
           @pick-chart="openPicker('replace', 'chart')"
           @pick-panel="openPicker('replace', 'panel')"
           @duplicate="duplicateItem(selected)"
@@ -192,7 +197,7 @@ import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vu
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   ArrowDown, ArrowLeft, ArrowUp, CopyDocument, DataBoard, Delete, Document, Filter, FullScreen,
-  Histogram, Picture, Plus, Printer, RefreshRight, Setting, ZoomIn, ZoomOut
+  Histogram, Picture, Plus, Printer, RefreshLeft, RefreshRight, Setting, ZoomIn, ZoomOut
 } from '@element-plus/icons-vue'
 import { getChartList, type Chart } from '@/api/chart'
 import type { FilterCondition } from '@/api/chart'
@@ -208,6 +213,7 @@ import ReportSettingsDialog from './components/ReportSettingsDialog.vue'
 import ReportFilterDialog from './components/ReportFilterDialog.vue'
 import PickListDialog, { type PickRow } from './components/PickListDialog.vue'
 import { REPORT_QUERY_KEY, queryChartInReport, useReportQueries } from './components/reportQuery'
+import { cloneJson, createHistory } from './history'
 import {
   DEFAULT_LAYOUT, DEFAULT_ITEM_STYLE, PAPER_SIZES, RESIZE_HANDLES, applyResize, clampRect, contentSizeMm, defaultRect, fromDesignDocument, itemFrameStyle,
   mm, newKey, pageSizeMm, pageVars, periodText, snapMove, snapResize, toDesignDocument,
@@ -255,8 +261,83 @@ const selected = computed<DesignItem | null>(() => page.value?.items.find(i => i
 /** 报表名称：还没载入时是空的，载入后直接改在工作副本上 */
 const reportName = computed({
   get: () => doc.value?.name ?? '',
-  set: (value: string) => { if (doc.value) doc.value.name = value }
+  set: (value: string) => {
+    if (!doc.value) return
+    willChange('修改名称', true)
+    doc.value.name = value
+  }
 })
+
+// ---------- 撤销 / 重做 ----------
+// 快照式：文档每改一次存一份（见 history.ts）。文档的改动都汇到下面 watch(doc) 一处，
+// 每个改动入口先说一句「这一步叫什么」，监听里取用；没说的（右侧属性面板直接改元素）记成「编辑属性」。
+
+/** 一份快照：文档 + 当时停在第几页（撤销、重做以后回到那一页） */
+interface Snapshot {
+  doc: DesignDocument
+  page: number
+}
+
+const history = createHistory<Snapshot>({ limit: 60 })
+/** 接下来这次改动的名字；用一次就清 */
+let pendingAction: { label: string; merge: boolean } | null = null
+/** merge = true 表示和上一步同名的改动可以并成一步（打字、连续微调这类） */
+function willChange(label: string, merge = false) {
+  pendingAction = { label, merge }
+}
+
+/** 最近一次保存（或载入）时的文档内容：撤销回到这个内容就算「已保存」 */
+let savedJson = ''
+const serialize = () => (doc.value ? JSON.stringify(doc.value) : '')
+
+const { canUndo, canRedo, undoLabel, redoLabel } = history
+const undoTitle = computed(() => (canUndo.value ? `撤销：${undoLabel.value}（Ctrl+Z）` : '没有可撤销的操作'))
+const redoTitle = computed(() => (canRedo.value ? `重做：${redoLabel.value}（Ctrl+Shift+Z）` : '没有可重做的操作'))
+
+function restore(state: Snapshot | null) {
+  if (!state) return
+  // 取出来的是历史里的快照本身：复制一份再交给设计器，免得继续编辑把快照改掉
+  const work = cloneJson(state.doc)
+  withHold(() => { doc.value = work })
+  pageIndex.value = Math.min(Math.max(state.page, 0), work.pages.length - 1)
+  // 撤回到上次保存时的内容，「未保存」标记跟着去掉
+  dirty.value = serialize() !== savedJson
+}
+
+function undo() {
+  if (saving.value || !doc.value) return
+  restore(history.undo())
+}
+
+function redo() {
+  if (saving.value || !doc.value) return
+  restore(history.redo())
+}
+
+/**
+ * 保存以后：历史快照里当时还没有编号的页面、元素，按临时键对上正式编号。
+ * 这样撤销回保存之前再保存，后端按更新处理，不会重复新建。
+ */
+function rebindHistoryIds() {
+  const work = doc.value
+  if (!work) return
+  const ids = new Map<string, number>()
+  for (const p of work.pages) {
+    if (p.id !== undefined) ids.set(p.key, p.id)
+    for (const i of p.items) if (i.id !== undefined) ids.set(i.key, i.id)
+  }
+  history.rewrite(state => {
+    for (const p of state.doc.pages) {
+      const pageId = ids.get(p.key)
+      if (pageId !== undefined) p.id = pageId
+      for (const i of p.items) {
+        const id = ids.get(i.key)
+        if (id !== undefined) i.id = id
+      }
+    }
+    return state
+  })
+}
 
 // ---------- 预览取数：画布里的图表按报表筛选器（预览筛选）取数，与查看页同一套 ----------
 
@@ -284,7 +365,13 @@ function prefillPreview() {
 
 // 筛选器弹窗关掉以后（新加了带默认值的筛选器）再预填一次
 watch(filterDialog, (open) => {
-  if (!open) prefillPreview()
+  if (open) {
+    // 弹窗直接改工作副本里的筛选器：先备好这一步的名字，关窗时没用上就清掉
+    willChange('编辑筛选器', true)
+  } else {
+    pendingAction = null
+    prefillPreview()
+  }
 })
 
 const canvasVars = computed(() => pageVars({
@@ -310,8 +397,11 @@ async function loadReport() {
     const res = await getReportDetail(id)
     if (res.code === 0 && res.data) {
       // 载入不算修改
-      suspendDirty = true
-      doc.value = toDesignDocument(res.data)
+      const loaded = toDesignDocument(res.data)
+      withHold(() => { doc.value = loaded })
+      // 载入的内容就是撤销历史的起点，也是「上次保存」的内容
+      history.reset({ doc: cloneJson(loaded), page: 0 })
+      savedJson = JSON.stringify(loaded)
       pageIndex.value = 0
       selectedKey.value = null
       dirty.value = false
@@ -332,26 +422,46 @@ async function loadReport() {
   }
 }
 
+// 文档的任何改动都从这里过：标「未保存」，并存一份快照给撤销用。
+// 程序自己改的（载入、保存后记编号、撤销重做）由 withHold 拦下，不算用户的改动。
 watch(doc, () => {
-  if (suspendDirty) {
-    suspendDirty = false
-    return
-  }
+  if (suspendDirty) return
+  const work = doc.value
+  if (!work) return
   dirty.value = true
+  const action = pendingAction ?? { label: '编辑属性', merge: true }
+  pendingAction = null
+  history.push({ doc: cloneJson(work), page: pageIndex.value }, action.label, action.merge)
 }, { deep: true })
+
+/**
+ * 程序自己要改文档（载入、保存后记编号、撤销重做）：这些不算用户的改动。
+ * 这里的监听是异步的，要等这一轮更新跑完才知道有没有触发，所以等一轮再恢复。
+ * （早先是「跳过下一次」：保存一份已经保存过的报表时编号都没变、监听没触发，
+ *   开关就一直开着，之后的修改既不标「未保存」也不提醒。）
+ */
+function withHold(run: () => void) {
+  suspendDirty = true
+  try {
+    run()
+  } finally {
+    nextTick(() => { suspendDirty = false })
+  }
+}
 
 /** 保存后把新建的页面、元素的 id 记回来：再次保存时按更新处理，不会重复新建 */
 function mergeIds(saved: ReportDetail) {
   const work = doc.value
   if (!work) return
   // 记 id 不算修改：否则刚保存完又变成"未保存"
-  suspendDirty = true
-  saved.pages.forEach((savedPage, i) => {
-    const workPage = work.pages[i]
-    if (!workPage) return
-    workPage.id = savedPage.id
-    savedPage.items.forEach((savedItem, j) => {
-      if (workPage.items[j]) workPage.items[j]!.id = savedItem.id
+  withHold(() => {
+    saved.pages.forEach((savedPage, i) => {
+      const workPage = work.pages[i]
+      if (!workPage) return
+      workPage.id = savedPage.id
+      savedPage.items.forEach((savedItem, j) => {
+        if (workPage.items[j]) workPage.items[j]!.id = savedItem.id
+      })
     })
   })
 }
@@ -378,6 +488,9 @@ async function save(): Promise<boolean> {
     if (res.code === 0 && res.data) {
       mergeIds(res.data)
       dirty.value = false
+      // 现在的内容 = 已保存的内容；历史快照里的临时键换成正式编号
+      rebindHistoryIds()
+      savedJson = serialize()
       return true
     }
     ElMessage.error(res.message || '保存失败')
@@ -440,9 +553,18 @@ function addPage() {
     ElMessage.warning(`一份报表最多 ${MAX_PAGES} 页`)
     return
   }
+  willChange('新增页面')
   work.pages.push({ key: newKey('page'), title: `第${work.pages.length + 1}页`, items: [] })
   pageIndex.value = work.pages.length - 1
   selectedKey.value = null
+}
+
+/** 当前页名称：输入框里连续打字并成一步 */
+function setPageTitle(value: string) {
+  const current = page.value
+  if (!current || current.title === value) return
+  willChange('修改页名', true)
+  current.title = value
 }
 
 async function removePage() {
@@ -461,8 +583,13 @@ async function removePage() {
   } catch {
     return
   }
-  work.pages.splice(pageIndex.value, 1)
-  pageIndex.value = Math.max(0, pageIndex.value - 1)
+  // 弹窗确认期间文档可能变了（比如当前页换了）：再核对一次删的还是这一页
+  const index = work.pages.indexOf(current)
+  if (index < 0 || work.pages.length <= 1) return
+  willChange('删除页面')
+  work.pages.splice(index, 1)
+  // 删完回到前一页（删的是第一页时停在第一页）
+  pageIndex.value = Math.max(0, index - 1)
   selectedKey.value = null
 }
 
@@ -486,6 +613,7 @@ function copyPage() {
       rect: { ...item.rect }
     }))
   }
+  willChange('复制页面')
   work.pages.splice(pageIndex.value + 1, 0, copy)
   pageIndex.value += 1
 }
@@ -494,6 +622,7 @@ function movePage(delta: -1 | 1) {
   const work = doc.value
   const target = pageIndex.value + delta
   if (!work || target < 0 || target >= work.pages.length) return
+  willChange('调整页序')
   const [moved] = work.pages.splice(pageIndex.value, 1)
   work.pages.splice(target, 0, moved!)
   pageIndex.value = target
@@ -523,7 +652,8 @@ async function loadLibraries() {
 /** 图表和表格默认带一圈细边框和白底，跟纸面区分开 */
 const FRAMED_STYLE: Partial<ReportItemStyle> = { borderWidth: 0.5, background: '#ffffff' }
 
-function addElement(partial: Pick<DesignItem, 'itemType'> & Partial<DesignItem>) {
+/** 加一个元素；action 是这一步在撤销历史里的名字 */
+function addElement(partial: Pick<DesignItem, 'itemType'> & Partial<DesignItem>, action = '添加元素') {
   const current = page.value
   if (!current) return
   if (current.items.length >= MAX_ITEMS_PER_PAGE) {
@@ -537,16 +667,17 @@ function addElement(partial: Pick<DesignItem, 'itemType'> & Partial<DesignItem>)
     rect: defaultRect(partial.itemType, content.value, current.items.length),
     ...partial
   }
+  willChange(action)
   current.items.push(item)
   selectedKey.value = item.key
 }
 
 function addText() {
-  addElement({ itemType: 'text', textContent: '<p>请输入文字内容</p>' })
+  addElement({ itemType: 'text', textContent: '<p>请输入文字内容</p>' }, '添加文字')
 }
 
 function addImage() {
-  addElement({ itemType: 'image', imageUrl: '' })
+  addElement({ itemType: 'image', imageUrl: '' }, '添加图片')
 }
 
 /** 选择器有两种用途：从元素库新加一个，或者给选中的元素换一个 */
@@ -566,12 +697,13 @@ function onPickChart(row: PickRow) {
     const target = selected.value
     const { bindings: _drop, ...rest } = target.config
     // 换了图表，原来绑定的字段不一定还在新数据集里：清掉，回到自动匹配
+    willChange('更换图表')
     target.config = rest
     target.chartId = chart.id
     target.chartName = chart.name
     target.chartType = chart.chartType
   } else {
-    addElement({ itemType: 'chart', chartId: chart.id, chartName: chart.name, chartType: chart.chartType })
+    addElement({ itemType: 'chart', chartId: chart.id, chartName: chart.name, chartType: chart.chartType }, '添加图表')
   }
 }
 
@@ -582,11 +714,12 @@ function onPickPanel(row: PickRow) {
   if (pickerMode.value === 'replace' && selected.value) {
     const target = selected.value
     const { bindings: _drop, ...rest } = target.config
+    willChange('更换面板')
     target.config = rest
     target.panelId = panel.id
     target.panelName = panel.name
   } else {
-    addElement({ itemType: 'panel', panelId: panel.id, panelName: panel.name })
+    addElement({ itemType: 'panel', panelId: panel.id, panelName: panel.name }, '添加面板')
   }
 }
 
@@ -594,7 +727,9 @@ function removeItem(item: DesignItem) {
   const current = page.value
   if (!current) return
   const index = current.items.indexOf(item)
-  if (index >= 0) current.items.splice(index, 1)
+  if (index < 0) return
+  willChange('删除元素')
+  current.items.splice(index, 1)
   if (selectedKey.value === item.key) selectedKey.value = null
 }
 
@@ -605,6 +740,8 @@ function duplicateItem(item: DesignItem) {
     ElMessage.warning(`一页最多放 ${MAX_ITEMS_PER_PAGE} 个元素`)
     return
   }
+  const index = current.items.indexOf(item)
+  if (index < 0) return
   const copy: DesignItem = {
     ...item,
     key: newKey('item'),
@@ -613,7 +750,8 @@ function duplicateItem(item: DesignItem) {
     style: { ...item.style },
     rect: clampRect({ ...item.rect, x: item.rect.x + 5, y: item.rect.y + 5 }, content.value)
   }
-  current.items.splice(current.items.indexOf(item) + 1, 0, copy)
+  willChange('复制元素')
+  current.items.splice(index + 1, 0, copy)
   selectedKey.value = copy.key
 }
 
@@ -623,6 +761,10 @@ function moveLayer(item: DesignItem, action: 'up' | 'down' | 'top' | 'bottom') {
   if (!items) return
   const index = items.indexOf(item)
   if (index < 0) return
+  // 已经在最上/最下、再挪也不变时，不留撤销记录
+  if ((action === 'top' || action === 'up') && index === items.length - 1) return
+  if ((action === 'bottom' || action === 'down') && index === 0) return
+  willChange('调整层级')
   items.splice(index, 1)
   if (action === 'up') items.splice(Math.min(index + 1, items.length), 0, item)
   else if (action === 'down') items.splice(Math.max(index - 1, 0), 0, item)
@@ -718,9 +860,18 @@ watch(() => layout.value.paper + layout.value.orientation, updateFit)
 function applyLayout(next: ReportLayout) {
   const work = doc.value
   if (!work) return
+  // 设置没变就不动文档，也不留撤销记录（元素的位置尺寸本来就都在版心以内）
+  if (JSON.stringify(next) === JSON.stringify(work.layout)) return
+  willChange('报表设置')
   work.layout = next
   const box = contentSizeMm(next)
   for (const p of work.pages) for (const item of p.items) item.rect = clampRect(item.rect, box)
+}
+
+/** 位置尺寸是否没变（四舍五入到 0.1 毫米以后比较） */
+function sameRect(a: RectMm, b: RectMm): boolean {
+  return round1(a.x) === round1(b.x) && round1(a.y) === round1(b.y)
+    && round1(a.width) === round1(b.width) && round1(a.height) === round1(b.height)
 }
 
 // ---------- 画布：拖动移动、拖手柄调大小、吸附与参考线 ----------
@@ -823,14 +974,17 @@ function endDrag() {
   guides.value = []
   if (!d) return
   const item = page.value?.items.find(i => i.key === d.key)
-  if (item) {
-    item.rect = {
-      x: round1(d.preview.x), y: round1(d.preview.y), width: round1(d.preview.width), height: round1(d.preview.height)
-    }
+  if (!item) return
+  const next: RectMm = {
+    x: round1(d.preview.x), y: round1(d.preview.y), width: round1(d.preview.width), height: round1(d.preview.height)
   }
+  // 只是点了一下、没真挪：不算改动，不留撤销记录
+  if (sameRect(next, item.rect)) return
+  willChange(d.handle === 'move' ? '移动元素' : '调整大小')
+  item.rect = next
 }
 
-// ---------- 键盘：方向键微调、Delete 删除、Ctrl+D 复制、Ctrl+S 保存 ----------
+// ---------- 键盘：方向键微调、Delete 删除、Ctrl+D 复制、Ctrl+Z 撤销、Ctrl+S 保存 ----------
 
 function isTypingTarget(target: EventTarget | null): boolean {
   const el = target as HTMLElement | null
@@ -849,7 +1003,20 @@ function onKeydown(e: KeyboardEvent) {
     save()
     return
   }
+  // 输入框里（报表名称、文字内容）和弹窗开着时，按键交给它们自己
   if (isTypingTarget(e.target) || anyDialogOpen()) return
+  const mod = e.ctrlKey || e.metaKey
+  const key = e.key.toLowerCase()
+  if (mod && key === 'z' && !e.shiftKey) {
+    e.preventDefault()
+    if (!drag.value) undo()
+    return
+  }
+  if (mod && (key === 'y' || (key === 'z' && e.shiftKey))) {
+    e.preventDefault()
+    if (!drag.value) redo()
+    return
+  }
   const item = selected.value
   if (!item) return
   const step = e.shiftKey ? 5 : 1
@@ -859,7 +1026,11 @@ function onKeydown(e: KeyboardEvent) {
   if (moves[e.key]) {
     e.preventDefault()
     const [mx, my] = moves[e.key]!
-    item.rect = clampRect({ ...item.rect, x: item.rect.x + mx, y: item.rect.y + my }, content.value)
+    const next = clampRect({ ...item.rect, x: item.rect.x + mx, y: item.rect.y + my }, content.value)
+    // 已经顶到版心边、挪不动了：不算改动
+    if (sameRect(next, item.rect)) return
+    willChange('微调位置', true)
+    item.rect = next
   } else if (e.key === 'Delete' || e.key === 'Backspace') {
     e.preventDefault()
     removeItem(item)
@@ -894,7 +1065,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
 .rd-spacer { flex: 1; }
 .rd-dirty { font-size: 12px; color: #e6a23c; }
 .rd-page-pos { font-size: 13px; color: #606266; }
-.rd-zoom .el-button + .el-button { margin-left: 0; }
+.rd-zoom .el-button + .el-button, .rd-history .el-button + .el-button { margin-left: 0; }
 
 .rd-body { flex: 1; min-height: 0; display: flex; }
 

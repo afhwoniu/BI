@@ -213,7 +213,8 @@ const routes: RouteRecordRaw[] = [
     path: '/m/charts',
     name: 'MobileCharts',
     component: () => import('@/views/mobile/MobileCharts.vue'),
-    meta: { title: '图表列表', requiresAuth: false }
+    // 和电脑端图表列表一致：要登录、要有图表查看权限（这条是早期路由，之前标成了免登录）
+    meta: { title: '图表列表', permission: PERMISSIONS.ChartView }
   },
   {
     path: '/m/ai',

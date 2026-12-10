@@ -28,9 +28,10 @@
       <el-table-column prop="createdAt" label="创建时间" width="180">
         <template #default="{ row }">{{ formatDate(row.createdAt) }}</template>
       </el-table-column>
-      <el-table-column label="操作" width="200" fixed="right">
+      <el-table-column label="操作" width="250" fixed="right">
         <template #default="{ row }">
           <el-button v-if="canDesign" type="primary" link @click="handleEdit(row)">编辑</el-button>
+          <el-button v-if="canDesign" type="primary" link @click="handleCopy(row)">复制</el-button>
           <el-button type="success" link @click="handlePreview(row)">预览</el-button>
           <el-button v-if="canDesign" type="danger" link @click="handleDelete(row)">删除</el-button>
         </template>
@@ -66,12 +67,13 @@ import { ref, computed, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Plus } from '@element-plus/icons-vue'
-import { 
-  getReportList, 
-  createReport, 
-  updateReport, 
+import {
+  getReportList,
+  createReport,
+  updateReport,
   deleteReport,
-  type ReportListItem 
+  copyReport,
+  type ReportListItem
 } from '@/api/report'
 import { useUserStore } from '@/stores/user'
 
@@ -126,6 +128,35 @@ async function handleDelete(row: ReportListItem) {
   await deleteReport(row.id)
   ElMessage.success('删除成功')
   loadList()
+}
+
+// 复制报表：页面、元素、报表设置都带过去；新报表不是「已发布」状态
+async function handleCopy(row: ReportListItem) {
+  let name = ''
+  try {
+    const { value } = await ElMessageBox.prompt('新报表的名称，留空则用「原名 副本」', '复制报表', {
+      inputValue: `${row.name} 副本`,
+      inputPattern: /^.{0,200}$/,
+      inputErrorMessage: '名称不能超过 200 个字符',
+      confirmButtonText: '复制',
+      cancelButtonText: '取消'
+    })
+    name = (value || '').trim()
+  } catch {
+    return // 点了取消
+  }
+
+  try {
+    const res = await copyReport(row.id, name)
+    if (res.code === 0 && res.data) {
+      ElMessage.success(`已复制为「${res.data.name}」（${res.data.pageCount} 页）`)
+      loadList()
+    } else {
+      ElMessage.error(res.message || '复制失败')
+    }
+  } catch (e) {
+    console.error(e)
+  }
 }
 
 async function handleSave() {

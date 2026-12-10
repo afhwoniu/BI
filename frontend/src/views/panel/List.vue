@@ -2,7 +2,7 @@
 import { ref, computed, onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { getPanelList, deletePanel, parsePanelConfig, type Panel } from '@/api/panel'
+import { getPanelList, deletePanel, copyPanel, parsePanelConfig, type Panel } from '@/api/panel'
 import { getDatasetList } from '@/api/dataset'
 import { getPublishList, type PublishItem } from '@/api/menu'
 import { aiDatasetPanel } from '@/api/ai'
@@ -152,6 +152,37 @@ async function handleDelete(row: Panel) {
     console.error(e)
   }
 }
+
+// 复制面板：三端布局、筛选绑定都带过去；新面板是新编号，发布记录、门户菜单不会跟过来
+async function handleCopy(row: Panel) {
+  let name = ''
+  try {
+    const { value } = await ElMessageBox.prompt('新面板的名称，留空则用「原名 副本」', '复制面板', {
+      inputValue: `${row.name} 副本`,
+      inputPattern: /^.{0,100}$/,
+      inputErrorMessage: '名称不能超过 100 个字符',
+      confirmButtonText: '复制',
+      cancelButtonText: '取消'
+    })
+    name = (value || '').trim()
+  } catch {
+    return // 点了取消
+  }
+
+  try {
+    const res = await copyPanel(row.id, name)
+    if (res.code === 0 && res.data) {
+      ElMessage.success(res.data.skippedItems > 0
+        ? `已复制为「${res.data.name}」，带过来 ${res.data.itemCount} 张卡片；另有 ${res.data.skippedItems} 张的图已被删除，没有带过来`
+        : `已复制为「${res.data.name}」（${res.data.itemCount} 张卡片）`)
+      loadList()
+    } else {
+      ElMessage.error(res.message || '复制失败')
+    }
+  } catch (e) {
+    console.error(e)
+  }
+}
 </script>
 
 <template>
@@ -205,9 +236,10 @@ async function handleDelete(row: Panel) {
         <el-table-column prop="createdAt" label="创建时间" width="180">
           <template #default="{ row }">{{ formatDateTime(row.createdAt) }}</template>
         </el-table-column>
-        <el-table-column label="操作" width="280" fixed="right">
+        <el-table-column label="操作" width="330" fixed="right">
           <template #default="{ row }">
             <el-button v-if="canDesign" link type="primary" @click="goDesign(row.id)">设计</el-button>
+            <el-button v-if="canDesign" link type="primary" @click="handleCopy(row)">复制</el-button>
             <el-button v-if="enabledDevicesOf(row).pc.enabled" link type="success" @click="goPreview(row.id)">预览</el-button>
             <el-button v-if="enabledDevicesOf(row).screen.enabled" link type="warning" @click="goScreen(row.id)">大屏</el-button>
             <el-button v-if="enabledDevicesOf(row).mobile.enabled" link type="info" @click="openMobileQr(row)">手机</el-button>

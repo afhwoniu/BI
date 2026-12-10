@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, reactive, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
-import { useRoute, useRouter, onBeforeRouteLeave } from 'vue-router'
+import { useRoute, useRouter, onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   Close, DArrowLeft, DArrowRight, DataBoard, Delete, Hide, Iphone, Lock,
@@ -14,6 +14,7 @@ import {
   type PanelItem, type PanelItemUpdate, type FilterRole, type PanelDevicesConfig
 } from '@/api/panel'
 import PanelCard from '@/components/panel/PanelCard.vue'
+import { bindingCellState, countMissingBindings } from '@/components/panel/panelConfig'
 import {
   getPanelGrid, normalizePanelLayout, nextLayoutY, defaultItemSize, panelGridVars,
   resolveAllDeviceLayouts, deriveScreenLayout, deriveMobileLayout, serializeLayoutBox,
@@ -46,6 +47,8 @@ const dirty = ref(false)
 /** 加载面板或切换设备期间不记"未保存"，也不误把派生端标成独立布局 */
 let loadingPanel = false
 let suppressLayoutEvent = false
+/** 第一次保存后改地址是自己发起的：内存里就是刚存的那份，编号监听不用重新加载 */
+let selfNavigation = false
 
 function markDirty() {
   if (!loadingPanel) dirty.value = true
@@ -552,7 +555,7 @@ async function applyFilters() {
   }
 }
 
-// ---------- 选中图表的筛选绑定 ----------
+// ---------- 筛选绑定（选中图表的表单和「筛选器」页签里的绑定矩阵，改的是同一份数据） ----------
 const itemFieldsCache = ref<Map<number, DatasetField[]>>(new Map())
 const selectedItemFields = computed<DatasetField[]>(() =>
   selectedItem.value ? (itemFieldsCache.value.get(selectedItem.value.chartId) || []) : []
@@ -574,23 +577,62 @@ watch(selectedItem, (item) => {
   if (item) loadItemFields(item.chartId)
 })
 
-function setSelectedBinding(roleId: string, field: string) {
-  const item = selectedItem.value
-  if (!item) return
-  const meta = panelCharts.value.find(c => c.i === item.i)
+/** 给某张图设置（或取消）某个筛选器的字段绑定，改完重查这张图 */
+function setBinding(itemKey: string, roleId: string, field: string) {
+  const meta = panelCharts.value.find(c => c.i === itemKey)
+  if (!meta) return
+  const item = canvasItems.value.find(c => c.i === itemKey)
   if (field) {
-    item.bindings[roleId] = field
-    if (meta) meta.bindings[roleId] = field
+    if (item) item.bindings[roleId] = field
+    meta.bindings[roleId] = field
   } else {
-    delete item.bindings[roleId]
-    if (meta) delete meta.bindings[roleId]
+    if (item) delete item.bindings[roleId]
+    delete meta.bindings[roleId]
   }
   markDirty()
-  renderItem(item.i)
+  renderItem(itemKey)
+}
+
+function setSelectedBinding(roleId: string, field: string) {
+  if (selectedItem.value) setBinding(selectedItem.value.i, roleId, field)
+}
+
+// ---------- 绑定矩阵：一张表看清每张图绑了哪个筛选器的哪个字段 ----------
+const matrixLoading = ref(false)
+/** 自定义筛选器没绑定字段的格数：这些筛选器对那张图不生效，页签上提醒一下 */
+const missingBindingCount = computed(() => countMissingBindings(filterRoles.value, panelCharts.value))
+
+/** 矩阵要用到每一张图的字段：打开「筛选器」页签时把还没取过的都取一遍（取过的不重复取） */
+async function loadAllItemFields() {
+  const pending = [...new Set(panelCharts.value.map(c => c.chartId))].filter(id => id && !itemFieldsCache.value.has(id))
+  if (pending.length === 0) return
+  matrixLoading.value = true
+  try {
+    await Promise.all(pending.map(loadItemFields))
+  } finally {
+    matrixLoading.value = false
+  }
+}
+
+const matrixCellState = (role: FilterRole, chart: PanelChartMeta) => bindingCellState(role, chart.bindings[role.id])
+
+/** 点矩阵里的图名：在画布上选中它，并切到它的「图表设置」 */
+function focusChart(itemKey: string) {
+  if (!canvasItems.value.some(c => c.i === itemKey)) {
+    ElMessage.info('这张图在当前端是隐藏的：先在画布上方点「显示」，再来设置')
+    return
+  }
+  selectedKey.value = itemKey
+  activeTab.value = 'item'
 }
 
 // ---------- 右侧配置区的页签 ----------
 const activeTab = ref<'panel' | 'filters' | 'item'>('panel')
+
+// 打开「筛选器」页签、或页签开着时图表清单变了：把绑定矩阵要用的字段取齐
+watch([activeTab, panelCharts], () => {
+  if (activeTab.value === 'filters') loadAllItemFields()
+})
 
 function openItemSettings(item: CanvasItem) {
   selectedKey.value = item.i
@@ -646,11 +688,48 @@ onMounted(async () => {
     scrollResizeObserver.observe(canvasScrollRef.value)
   }
   await loadCharts()
-  if (route.params.id) {
-    panelId.value = Number(route.params.id)
-    await loadPanel(panelId.value)
-  }
+  await openPanel(route.params.id ? Number(route.params.id) : 0)
 })
+
+/**
+ * 按路由上的编号打开面板：第一次进入和「同一个页面里换了编号」都走这里。
+ * 换编号时先清掉上一份留下的选中和页签；面板不存在（或没有编号）就停在空白面板上。
+ */
+async function openPanel(id: number) {
+  selectedKey.value = ''
+  activeTab.value = 'panel'
+  editingFilterId.value = ''
+  panelId.value = id > 0 ? id : null
+  if (id > 0 && await loadPanel(id)) return
+  await resetToBlankPanel()
+}
+
+/** 回到一张空白面板（新建时的样子）。等这些改动触发的监听跑完之前不记"未保存" */
+async function resetToBlankPanel() {
+  loadingPanel = true
+  try {
+    // 空白面板没有编号：面板不存在时不能留着那个编号，否则标题显示「编辑面板」、保存去更新一张不存在的图
+    panelId.value = null
+    form.value = { name: '', remark: '' }
+    filterRoles.value = []
+    linkageEnabled.value = true
+    devices.value = defaultPanelDevices()
+    customized.value = { screen: false, mobile: false }
+    filterValues.value = {}
+    activeDevice.value = 'pc'
+    panelCharts.value = []
+    deviceLayouts.pc = new Map()
+    deviceLayouts.screen = new Map()
+    deviceLayouts.mobile = new Map()
+    results.value.clear()
+    itemHints.value.clear()
+    rebuildActiveCanvas()
+    await nextTick()
+  } finally {
+    loadingPanel = false
+    dirty.value = false
+  }
+}
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKeydown)
@@ -781,7 +860,13 @@ async function handleSave(): Promise<boolean> {
         const saved = await updatePanel(panelId.value, payload)
         ok = saved.code === 0
         message = saved.message || ''
-        if (ok) router.replace({ name: 'PanelDesign', params: { id: panelId.value } })
+        if (ok) {
+          // 下面改地址是自己发起的：告诉编号监听不要重新加载（内存里就是刚存的那份）
+          selfNavigation = true
+          router.replace({ name: 'PanelDesign', params: { id: panelId.value } })
+            .then((failure) => { if (failure) selfNavigation = false })
+            .catch(() => { selfNavigation = false })
+        }
       }
     }
     if (ok) {
@@ -843,7 +928,7 @@ function onBeforeUnload(e: BeforeUnloadEvent) {
   e.returnValue = ''
 }
 
-onBeforeRouteLeave(async () => {
+async function confirmLeave(): Promise<boolean> {
   if (!dirty.value) return true
   try {
     await ElMessageBox.confirm('面板有未保存的修改，确定离开吗？', '提示', { type: 'warning' })
@@ -851,6 +936,23 @@ onBeforeRouteLeave(async () => {
   } catch {
     return false
   }
+}
+
+onBeforeRouteLeave(() => confirmLeave())
+
+// 同一个页面里换了编号（手改网址、浏览器前进后退）：有未保存的修改先确认，再按新编号重新打开
+onBeforeRouteUpdate((to, from) => {
+  if (to.params.id === from.params.id) return true
+  return confirmLeave()
+})
+
+watch(() => route.params.id, (id, old) => {
+  if (id === old) return
+  if (selfNavigation) {
+    selfNavigation = false
+    return
+  }
+  openPanel(Number(id) || 0)
 })
 </script>
 
@@ -1105,8 +1207,14 @@ onBeforeRouteLeave(async () => {
 
           <div class="config-nav">
             <button type="button" class="config-nav-btn" :class="{ active: activeTab === 'panel' }" @click="activeTab = 'panel'">面板</button>
-            <button type="button" class="config-nav-btn" :class="{ active: activeTab === 'filters' }" @click="activeTab = 'filters'">
-              筛选器{{ filterRoles.length ? ` ${filterRoles.length}` : '' }}
+            <button
+              type="button"
+              class="config-nav-btn"
+              :class="{ active: activeTab === 'filters', 'has-warning': missingBindingCount > 0 }"
+              :title="missingBindingCount > 0 ? `有 ${missingBindingCount} 处筛选器对图表不生效（自定义筛选器没绑定字段），进来看「图表绑定」` : ''"
+              @click="activeTab = 'filters'"
+            >
+              筛选器{{ filterRoles.length ? ` ${filterRoles.length}` : '' }}<span v-if="missingBindingCount > 0" class="nav-warning-dot"></span>
             </button>
             <button type="button" class="config-nav-btn" :class="{ active: activeTab === 'item' }" @click="activeTab = 'item'">图表设置</button>
           </div>
@@ -1299,10 +1407,47 @@ onBeforeRouteLeave(async () => {
             <div v-else-if="filterRoles.length > 0" class="hint">点击上面的筛选器进行编辑</div>
             <div v-else class="hint">面板还没有筛选器。添加后，画布顶部会显示筛选栏（与实际页面一致）</div>
 
+            <!-- 图表绑定：行是图，列是筛选器。这里改的和「图表设置」里的下拉是同一份数据 -->
+            <div v-if="filterRoles.length > 0" class="binding-matrix">
+              <div class="matrix-head">
+                <span class="sub-title">图表绑定</span>
+                <el-tag v-if="missingBindingCount > 0" type="warning" size="small" effect="plain">{{ missingBindingCount }} 处不生效</el-tag>
+              </div>
+              <div class="hint line">每格选这张图数据集里对应的字段。留空 = 自动匹配；自定义筛选器留空则对这张图不生效。</div>
+              <el-table v-if="panelCharts.length > 0" v-loading="matrixLoading" :data="panelCharts" size="small" border class="matrix-table">
+                <el-table-column label="图表" min-width="150" fixed>
+                  <template #default="{ row }">
+                    <el-button link type="primary" size="small" class="matrix-chart" :title="`${row.chartName}（点开这张图的设置）`" @click="focusChart(row.i)">
+                      {{ row.chartName }}
+                    </el-button>
+                  </template>
+                </el-table-column>
+                <el-table-column v-for="role in filterRoles" :key="role.id" :min-width="filterRoles.length > 2 ? 130 : 150">
+                  <template #header>
+                    <span :title="`${role.label || '未命名筛选器'}（${roleLabel[role.role] || role.role}）`">{{ role.label || '未命名筛选器' }}</span>
+                  </template>
+                  <template #default="{ row }">
+                    <el-select
+                      :model-value="row.bindings[role.id] || ''"
+                      :placeholder="matrixCellState(role, row) === 'missing' ? '不生效' : '自动匹配'"
+                      :class="['matrix-cell', `is-${matrixCellState(role, row)}`]"
+                      clearable
+                      filterable
+                      @visible-change="(visible: boolean) => visible && loadItemFields(row.chartId)"
+                      @update:model-value="(v: string) => setBinding(row.i, role.id, v || '')"
+                    >
+                      <el-option v-for="f in (itemFieldsCache.get(row.chartId) || [])" :key="f.id ?? f.fieldName" :label="bindingFieldLabel(f)" :value="f.fieldName" />
+                    </el-select>
+                  </template>
+                </el-table-column>
+              </el-table>
+              <div v-else class="hint line">面板里还没有图表。从左侧图表库添加后，在这里给每张图绑定字段。</div>
+            </div>
+
             <el-alert type="info" :closable="false" style="margin-top: 12px">
               <template #title>
                 机构/科室取值是组织节点，服务端会翻译成业务取值并核对数据范围；时间/机构/科室/医生按数据集的参数字段映射自动匹配，
-                名字对不上时在"图表设置"里给对应图表手动指定字段。
+                名字对不上时在「图表绑定」里给对应图表手动指定字段。
               </template>
             </el-alert>
           </div>
@@ -1601,4 +1746,20 @@ onBeforeRouteLeave(async () => {
 .link { font-size: 12px; color: #409eff; text-decoration: none; &:hover { text-decoration: underline; } }
 .preset-row { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; }
 .sub-title { font-size: 13px; font-weight: 600; color: #303133; margin-bottom: 4px; }
+
+// ---------- 筛选绑定矩阵 ----------
+.binding-matrix { margin-top: 16px; }
+.matrix-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.matrix-table { margin-top: 8px; width: 100%; }
+.matrix-chart { max-width: 100%; :deep(span) { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } }
+// 没绑定字段的自定义筛选器：占位文字用警示色，一眼看出哪格不生效
+.matrix-cell.is-missing :deep(.el-select__placeholder.is-transparent) { color: var(--el-color-warning); }
+.config-nav-btn {
+  position: relative;
+  .nav-warning-dot {
+    position: absolute; top: 3px; right: 3px; width: 6px; height: 6px; border-radius: 50%;
+    background: var(--el-color-warning);
+  }
+  &.active .nav-warning-dot { background: #fff; }
+}
 </style>

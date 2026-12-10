@@ -20,6 +20,8 @@ const props = defineProps<{
   filterRoles: ReportFilterRole[]
 }>()
 const emit = defineEmits<{
+  /** 改元素之前先说一声这一步叫什么：设计器用它给撤销记录起名 */
+  (e: 'will-change', label: string): void
   (e: 'pick-chart'): void
   (e: 'pick-panel'): void
   (e: 'duplicate'): void
@@ -38,7 +40,19 @@ const box = computed(() => contentSizeMm(props.layout))
 
 function setRect(field: RectField, value: number | undefined) {
   if (value === undefined || value === null || Number.isNaN(value)) return
-  props.item.rect = clampRect({ ...props.item.rect, [field]: value }, box.value)
+  const next = clampRect({ ...props.item.rect, [field]: value }, box.value)
+  // 没真变（比如本来就是 0 又输了 0）：不动，免得多出一步空的撤销记录
+  if (next.x === props.item.rect.x && next.y === props.item.rect.y
+    && next.width === props.item.rect.width && next.height === props.item.rect.height) return
+  emit('will-change', field === 'x' || field === 'y' ? '调整位置' : '调整尺寸')
+  props.item.rect = next
+}
+
+/** 文字内容：富文本编辑器里连续输入并成一步撤销 */
+function setTextContent(value: string) {
+  if (value === props.item.textContent) return
+  emit('will-change', '编辑文字')
+  props.item.textContent = value
 }
 
 /** 数字框的双向绑定：框里显示的始终是收进版心以后的值（单向绑定加事件处理时，数字框的显示不会跟着回来） */
@@ -94,6 +108,7 @@ function setBinding(roleId: string, field: string | undefined | null) {
   else delete map[roleId]
   if (Object.keys(map).length > 0) next.bindings = map
   else delete next.bindings
+  emit('will-change', '修改筛选绑定')
   props.item.config = next
 }
 
@@ -124,6 +139,7 @@ function onImageFile(event: Event) {
       return
     }
     // 内嵌图片优先于地址：两个只留一个
+    emit('will-change', '更换图片')
     props.item.imageUrl = ''
     props.item.config = { ...props.item.config, src: dataUrl }
   }
@@ -131,6 +147,8 @@ function onImageFile(event: Event) {
 }
 
 function setImageUrl(url: string) {
+  if (url === (props.item.imageUrl || '') && !props.item.config?.src) return
+  emit('will-change', '更换图片')
   props.item.imageUrl = url
   if (props.item.config?.src) {
     const { src: _drop, ...rest } = props.item.config
@@ -210,7 +228,7 @@ const usesInlineImage = computed(() => String(props.item.config?.src || '').star
 
       <template v-if="item.itemType === 'text'">
         <el-divider content-position="left">内容</el-divider>
-        <RichTextEditor :model-value="item.textContent || ''" @update:model-value="v => item.textContent = v" />
+        <RichTextEditor :model-value="item.textContent || ''" @update:model-value="setTextContent" />
       </template>
 
       <template v-if="item.itemType === 'image'">

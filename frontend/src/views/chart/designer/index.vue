@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { ref, computed, watch, onMounted } from 'vue'
-import { useRoute, useRouter, onBeforeRouteLeave } from 'vue-router'
+import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
+import { useRoute, useRouter, onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Close, Delete, Edit as EditIcon, Plus, Rank, Search, MagicStick, DArrowLeft, DArrowRight, ArrowLeft, ArrowRight } from '@element-plus/icons-vue'
 import {
@@ -93,7 +93,8 @@ const TABLE_MODE_HINTS: Record<string, string> = {
   pivot: '交叉表格：行维度在左，列维度在顶部横向展开，交叉格显示各个度量，带行合计列和合计行'
 }
 
-const spec = ref<any>({
+/** 一张空白图的定义（新建，或换了编号还没读出来时的起点）；样式、表格配置的缺省值在上面 */
+const defaultSpec = () => ({
   version: 2,
   title: '',
   dimensions: [],
@@ -106,6 +107,8 @@ const spec = ref<any>({
   style: DEFAULT_STYLE(),
   click: null
 })
+
+const spec = ref<any>(defaultSpec())
 
 // 图表类型：全站共用的中文名与槽位说明（下拉框里显示中文名，存库的是类型代码）
 const chartTypes = CHART_TYPES
@@ -334,14 +337,58 @@ const dimIsDateLike = (d: any) => {
 
 // ---------- 加载 ----------
 
+/** 正在按编号打开一张图：期间定义的变化不记"未保存" */
+let loadingChart = false
+
 onMounted(async () => {
   await Promise.all([loadDatasets(), loadCategories()])
-  if (route.params.id) {
-    chartId.value = Number(route.params.id)
-    await loadChart(chartId.value)
-  }
-  markClean()
+  await openChart(route.params.id ? Number(route.params.id) : 0)
 })
+
+/**
+ * 按路由上的编号打开一张图：第一次进入和「同一个页面里换了编号」都走这里。
+ * 换编号（手改网址、浏览器前进后退）时先把上一张留下的东西清干净——预览结果、字段、页签、
+ * AI 输入、SQL 预览、URL 参数——并让还在路上的预览请求作废；图不存在就停在空白的新建状态。
+ */
+async function openChart(id: number) {
+  loadingChart = true
+  try {
+    if (previewTimer) clearTimeout(previewTimer)
+    previewSeq += 1
+    previewing.value = false
+    result.value = null
+    skippedHints.value = []
+    queriedSignature = ''
+    fields.value = []
+    currentDataset.value = null
+    showSqlVisible.value = false
+    sqlText.value = ''
+    sqlLoading.value = false
+    aiQuestion.value = ''
+    aiHint.value = ''
+    draggingField.value = null
+    hoverSlot.value = ''
+    fieldKeyword.value = ''
+    roleFilter.value = 'all'
+    activeTab.value = 'style'
+    previewMode.value = 'chart'
+    darkPreview.value = false
+    parseUrlParams()
+    // 先把编号记上再载入：保存时按「有没有编号」决定是更新还是新建，这里不记的话，改已有的图会被存成一张新图
+    chartId.value = id > 0 ? id : null
+    savedName.value = ''
+    savedCategory = ''
+    form.value = { name: '', datasetId: 0, chartType: 'bar', remark: '', category: '' }
+    spec.value = defaultSpec()
+    // 图不存在：停在空白的新建状态，不能留着一个没有对应图表的编号
+    if (id > 0 && !(await loadChart(id))) chartId.value = null
+    // 等上面这些改动触发的监听都跑完，再记"已保存"
+    await nextTick()
+  } finally {
+    loadingChart = false
+    dirty.value = false
+  }
+}
 
 async function loadDatasets() {
   const res = await getDatasetList()
@@ -425,9 +472,13 @@ async function reloadDatasetDetail(datasetId: number) {
   if (res.code === 0 && res.data && form.value.datasetId === datasetId) currentDataset.value = res.data
 }
 
-async function loadChart(id: number) {
+/** 按编号读一张图；图不存在时提示并返回 false */
+async function loadChart(id: number): Promise<boolean> {
   const res = await getChartDetail(id)
-  if (res.code !== 0 || !res.data) return
+  if (res.code !== 0 || !res.data) {
+    ElMessage.warning(res.message || '这张图表不存在')
+    return false
+  }
   form.value = {
     name: res.data.name,
     datasetId: res.data.datasetId,
@@ -445,6 +496,7 @@ async function loadChart(id: number) {
   await loadDatasetFields(res.data.datasetId)
   ensureTableSpec()
   schedulePreview()
+  return true
 }
 
 function parseSpec(configJson: string): any {
@@ -1060,7 +1112,8 @@ function buildSpecJson(): string {
   return JSON.stringify(draft)
 }
 
-function markDirty() { dirty.value = true }
+/** 按编号打开一张图期间，定义的变化不算"未保存" */
+function markDirty() { if (!loadingChart) dirty.value = true }
 function markClean() { dirty.value = false }
 
 async function doSave(asNew = false) {
@@ -1099,8 +1152,13 @@ async function doSave(asNew = false) {
       if (res.code !== 0) { ElMessage.error(res.message || '创建失败'); return }
       chartId.value = res.data as number
       savedName.value = form.value.name
-      // 替换路由为编辑模式（不刷新页面）
+      // 替换路由为编辑模式。这是自己发起的改地址：告诉编号监听不要重新加载（内存里就是刚存的那份）。
+      // 同页切换的守卫要等这行同步代码跑完才执行，先把"已保存"记上，免得误弹确认
+      markClean()
+      selfNavigation = true
       router.replace({ name: 'ChartDesign', params: { id: String(chartId.value) } })
+        .then((failure) => { if (failure) selfNavigation = false })
+        .catch(() => { selfNavigation = false })
       ElMessage.success('创建成功')
     }
     markClean()
@@ -1109,7 +1167,8 @@ async function doSave(asNew = false) {
   }
 }
 
-onBeforeRouteLeave(async () => {
+/** 离开（或同一个页面里换编号）之前：有未保存的修改先确认 */
+async function confirmLeave(): Promise<boolean> {
   if (!dirty.value) return true
   try {
     await ElMessageBox.confirm('当前图表尚未保存，确定离开吗？', '提示', { type: 'warning' })
@@ -1117,6 +1176,43 @@ onBeforeRouteLeave(async () => {
   } catch {
     return false
   }
+}
+
+/** 第一次保存、另存为之后改地址是自己发起的：内存里就是刚存的那份，编号监听不用重新加载 */
+let selfNavigation = false
+
+onBeforeRouteLeave(() => confirmLeave())
+
+// 同一个页面里换了编号（手改网址、浏览器前进后退）：有未保存的修改先确认，再按新编号重新打开。
+// 从列表点"设计"进来每次都是新页面，不走这里。
+onBeforeRouteUpdate((to, from) => {
+  if (to.params.id === from.params.id) return true
+  return confirmLeave()
+})
+
+watch(() => route.params.id, (id, old) => {
+  if (id === old) return
+  if (selfNavigation) {
+    selfNavigation = false
+    return
+  }
+  openChart(Number(id) || 0)
+})
+
+// 刷新、关闭标签页：有未保存的修改时让浏览器弹确认
+function onBeforeUnload(e: BeforeUnloadEvent) {
+  if (!dirty.value) return
+  e.preventDefault()
+  e.returnValue = ''
+}
+
+onMounted(() => window.addEventListener('beforeunload', onBeforeUnload))
+
+onBeforeUnmount(() => {
+  window.removeEventListener('beforeunload', onBeforeUnload)
+  // 离开时别让排队的预览再发请求
+  if (previewTimer) clearTimeout(previewTimer)
+  previewSeq += 1
 })
 
 function goBack() {
