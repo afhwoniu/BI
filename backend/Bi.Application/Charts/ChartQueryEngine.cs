@@ -432,7 +432,9 @@ public static class ChartQueryEngine
         // 缺省排序：日期粒度维度按时间升序（趋势图），其余按第一个度量降序（排名/对比）
         var sort = spec.Sort;
         var explicitField = !string.IsNullOrWhiteSpace(sort?.Field);
-        var dir = SqlIdentifier.SanitizeOrderDirection(sort?.Dir) ?? "DESC";
+        // 用户选的方向（没选就是降序）
+        var sortDir = SqlIdentifier.SanitizeOrderDirection(sort?.Dir) ?? "DESC";
+        var dir = sortDir;
         var leadColumns = dims.Count + (seriesDim != null ? 1 : 0);
         var ordinal = ResolveSortOrdinal(sort?.Field, dims.Select(d => d.Field), measureAliases, leadColumns);
         if (!explicitField && HasGrain(dim))
@@ -449,6 +451,11 @@ public static class ChartQueryEngine
             : innerWithGroup;
 
         var topN = spec.TopN;
+        // 打开了 TOP N、第一个维度带日期粒度、又没有指定排序依据：挑哪几个时间点按数值算——
+        // 第一个度量（带系列的是各系列相加的合计）按用户选的方向排，取前 N 个；挑出来以后仍然按时间先后显示。
+        // 不这么定的话，取到的是时间上最早的 N 个时间点，和「TOP」的本意对不上。
+        // 指定了排序依据（比如按维度排）就听排序依据的。
+        var topByMeasure = topN is { Enabled: true } && !explicitField && HasGrain(dim);
         if (topN is { Enabled: true } && seriesDim != null)
         {
             // 带系列维度的 TOP N：按「类别」取前 N 个，每个类别的全部系列都保留（见 ChartQueryPlan.TopNByCategory）。
@@ -460,11 +467,11 @@ public static class ChartQueryEngine
             plan.TopNByCategory = true;
 
             // 类别合计：不带系列分组，所以排序依据的度量是在类别内跨系列求和（平均这类非可加度量则是重新聚合）。
-            // 列里没有系列列，排序列的序号要按「维度之后就是度量」重新算；方向与主查询一致（上面已经定好）
-            // 缺省排序遇到日期粒度维度时按时间升序（上面已经定好）：类别排名也按第 1 列，取的是最早的 N 个
-            var byTime = !explicitField && HasGrain(dim);
-            var categoryOrdinal = byTime ? 1 : ResolveSortOrdinal(sort?.Field, dims.Select(d => d.Field), measureAliases, dims.Count);
-            var categoryOrderBy = BuildOrderBy(categoryOrdinal, dir, false, dims.Count);
+            // 列里没有系列列，排序列的序号要按「维度之后就是度量」重新算；方向与主查询一致（上面已经定好）。
+            // 日期粒度的维度是例外：主查询按时间先后排，挑前 N 个按数值（方向用用户选的）
+            var categoryOrdinal = ResolveSortOrdinal(sort?.Field, dims.Select(d => d.Field), measureAliases, dims.Count);
+            var categoryDir = topByMeasure ? sortDir : dir;
+            var categoryOrderBy = BuildOrderBy(categoryOrdinal, categoryDir, false, dims.Count);
             var categoryGrouped =
                 $"SELECT {string.Join(", ", selectParts.Take(dims.Count))}, {string.Join(", ", measureParts)} FROM ({inner}) AS t" +
                 $" GROUP BY {string.Join(", ", groupParts.Take(dims.Count))}";
@@ -489,22 +496,28 @@ public static class ChartQueryEngine
         {
             var n = Math.Clamp(topN.Count <= 0 ? 10 : topN.Count, 1, 100);
             plan.TopNRows = n;
+            // 挑前 N 个用的排序：平时就是显示的排序；日期粒度按数值挑，挑完由取回后的排序（SortRows）再按时间先后排
+            var topOrderBy = topByMeasure
+                ? BuildOrderBy(ResolveSortOrdinal(null, dims.Select(d => d.Field), measureAliases, dims.Count), sortDir, false, dims.Count)
+                : orderBy;
+            var topOrderedInner = $"{innerWithGroup} {topOrderBy}";
             plan.MainSql = dialect switch
             {
-                "sqlserver" => $"SELECT TOP {n} * FROM ({innerWithGroup}) __gw {orderBy}",
-                _ => $"{orderedInner} LIMIT {n}"
+                "sqlserver" => $"SELECT TOP {n} * FROM ({innerWithGroup}) __gw {topOrderBy}",
+                _ => $"{topOrderedInner} LIMIT {n}"
             };
 
             // "其他"合并：仅无系列拆分且 ShowOther 时生成
             if (!plan.HasSeriesSplit && topN.ShowOther)
             {
+                // 和取前 N 的那条用同一个排序（连并列时的次序也一样）：边界上数值相同的行才不会两边都算、或者两边都不算
                 var otherInner = dialect switch
                 {
-                    "sqlserver" => $"SELECT * FROM ({innerWithGroup}) __gw ORDER BY {ordinal} {dir} OFFSET {n} ROWS",
-                    "postgres" => $"{orderedInner} OFFSET {n}",
+                    "sqlserver" => $"SELECT * FROM ({innerWithGroup}) __gw {topOrderBy} OFFSET {n} ROWS",
+                    "postgres" => $"{topOrderedInner} OFFSET {n}",
                     // 取 TOP N 之后的全部行：偏移量后的行数上限取网关硬上限。
                     // 不能写 ulong.MaxValue（MySQL 官方写法），Doris 等按有符号整数解析会直接语法报错
-                    _ => $"{orderedInner} LIMIT {n}, {BusinessQueryRequest.HardMaxRows}"
+                    _ => $"{topOrderedInner} LIMIT {n}, {BusinessQueryRequest.HardMaxRows}"
                 };
                 // 剩余行折叠为一行"其他"：度量在剩余行上重新 SUM
                 var otherSelect = new List<string> { $"'{OtherLabel}' AS {dim.Field}" };

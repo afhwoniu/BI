@@ -77,10 +77,10 @@ public class TopNByCategoryTests
         var byName = Plan(Spec(sortField: "dimension"));
         Assert.Contains("GROUP BY 科室 ORDER BY 1 DESC LIMIT 3", byName.TopCategoriesSql);
 
-        // 日期粒度的维度缺省按时间先后：取最早的 N 个
-        var trend = Spec();
-        trend.Dimensions[0].Granularity = "month";
-        Assert.Contains("ORDER BY 1 ASC LIMIT 3", Plan(trend).TopCategoriesSql);
+        // 日期粒度的维度指定了「按维度排」：听排序依据的（降序 = 时间上最晚的 N 个）
+        var byTime = Spec(sortField: "dimension");
+        byTime.Dimensions[0].Granularity = "month";
+        Assert.EndsWith("GROUP BY DATE_FORMAT(科室, '%Y-%m') ORDER BY 1 DESC LIMIT 3", Plan(byTime).TopCategoriesSql);
 
         // 图表自己的筛选（这里是行级权限那种外部筛选）三个查询用的是同一份
         var filters = new List<ChartFilterSpec> { new() { Field = "科室", Operator = "=", Value = "内科" } };
@@ -115,6 +115,57 @@ public class TopNByCategoryTests
         Assert.True(plan.TopNByCategory);
         Assert.NotNull(plan.TopCategoriesSql);
         Assert.Null(plan.OtherSql);
+    }
+
+    [Fact]
+    public void Date_Grain_Top_N_Picks_Time_Points_By_Value_And_Shows_Them_In_Time_Order()
+    {
+        // 维度带日期粒度、没指定排序依据：TOP N 按数值挑时间点（以前取的是时间上最早的 N 个），显示仍按时间先后。
+        // 带系列：挑前 N 个时间点按合计从大到小；主查询还是按时间先后排
+        var trend = Spec(count: 3);
+        trend.Dimensions[0].Granularity = "month";
+        var plan = Plan(trend);
+        Assert.Equal($"SELECT DATE_FORMAT(科室, '%Y-%m') AS 科室, SUM(费用) AS 费用 FROM ({Inner}) AS t GROUP BY DATE_FORMAT(科室, '%Y-%m') ORDER BY 2 DESC, 1 DESC LIMIT 3", plan.TopCategoriesSql);
+        Assert.Equal($"SELECT DATE_FORMAT(科室, '%Y-%m') AS 科室, 性别 AS 性别, SUM(费用) AS 费用 FROM ({Inner}) AS t GROUP BY DATE_FORMAT(科室, '%Y-%m'), 性别 ORDER BY 1 ASC, 2 ASC", plan.MainSql);
+        Assert.Equal((1, "ASC"), (plan.SortOrdinal, plan.SortDir));
+
+        // 用户选了「升序」：按合计从小到大取前 N 个
+        var ascending = Spec(count: 3);
+        ascending.Dimensions[0].Granularity = "month";
+        ascending.Sort = new ChartSpecSort { Dir = "asc" };
+        Assert.Contains("ORDER BY 2 ASC, 1 ASC LIMIT 3", Plan(ascending).TopCategoriesSql);
+
+        // 不带系列：主查询按数值挑前 N 个，「其他」用同一个排序取后面的行；显示用的排序还是按时间升序
+        var flat = Spec(count: 5, withSeries: false);
+        flat.Dimensions[0].Granularity = "month";
+        var flatPlan = Plan(flat);
+        var grouped = $"SELECT DATE_FORMAT(科室, '%Y-%m') AS 科室, SUM(费用) AS 费用 FROM ({Inner}) AS t GROUP BY DATE_FORMAT(科室, '%Y-%m')";
+        Assert.Equal($"{grouped} ORDER BY 2 DESC, 1 DESC LIMIT 5", flatPlan.MainSql);
+        Assert.Equal($"SELECT '其他' AS 科室, SUM(费用) AS 费用 FROM ({grouped} ORDER BY 2 DESC, 1 DESC LIMIT 5, 100000) AS t", flatPlan.OtherSql);
+        Assert.Equal((1, "ASC"), (flatPlan.SortOrdinal, flatPlan.SortDir));
+
+        // SQL Server：TOP 取前 N，「其他」接在同一个排序后面
+        var sqlServer = Plan(flat, "sqlserver");
+        Assert.Contains("SELECT TOP 5 * FROM (", sqlServer.MainSql);
+        Assert.EndsWith("__gw ORDER BY 2 DESC, 1 DESC", sqlServer.MainSql);
+        Assert.Contains("__gw ORDER BY 2 DESC, 1 DESC OFFSET 5 ROWS", sqlServer.OtherSql);
+    }
+
+    [Fact]
+    public void Rows_Picked_By_Value_Are_Shown_In_Time_Order()
+    {
+        // 不带系列的月度图，TOP 3：数据库按数值从大到小给回 4、3、5 月；整形时按时间先后排成 3、4、5 月
+        var spec = Spec(count: 3, withSeries: false, showOther: false);
+        spec.Dimensions[0].Granularity = "month";
+        var rows = new List<Dictionary<string, object?>>
+        {
+            Row(("科室", "2025-04"), ("费用", 90m)), Row(("科室", "2025-03"), ("费用", 80m)), Row(("科室", "2025-05"), ("费用", 70m)),
+        };
+
+        var result = ChartQueryEngine.Reshape(spec, "mysql", rows, null, null, null);
+
+        Assert.Equal(new[] { "2025-03", "2025-04", "2025-05" }, result.Categories);
+        Assert.Equal(new List<object?> { 80m, 90m, 70m }, result.Series[0].Data);
     }
 
     // ---------- 「只取这些类别」的条件 ----------
