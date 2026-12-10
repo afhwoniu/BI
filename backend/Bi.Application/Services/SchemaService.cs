@@ -1,5 +1,6 @@
 using System.Text;
 using Bi.Application.Sql;
+using Bi.Domain.Entities;
 using Bi.Infrastructure.Data;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Memory;
@@ -18,6 +19,19 @@ public class SchemaService : ISchemaService
     private readonly IMemoryCache _cache;
     private readonly ILogger<SchemaService> _logger;
 
+    /// <summary>
+    /// 取可以读表结构的数据源。禁用的数据源不能查，规则与 SQL 网关一致：读表结构也是对业务库的查询。
+    /// </summary>
+    private async Task<Datasource> GetUsableDatasourceAsync(long datasourceId)
+    {
+        var datasource = await _db.Datasources.FindAsync(datasourceId);
+        if (datasource == null)
+            throw new ArgumentException($"数据源不存在: {datasourceId}");
+        if (!datasource.IsEnabled)
+            throw new ArgumentException($"数据源「{datasource.Name}」已禁用，不能读取表结构。需要时请在「数据源管理」里重新启用");
+        return datasource;
+    }
+
     // 缓存过期时间（5分钟）
     private static readonly TimeSpan CacheExpiration = TimeSpan.FromMinutes(5);
 
@@ -27,7 +41,7 @@ public class SchemaService : ISchemaService
         _cache = cache;
         _logger = logger;
     }
-    
+
     /// <summary>
     /// 获取数据源下所有表/视图的列表（带缓存）
     /// </summary>
@@ -36,16 +50,15 @@ public class SchemaService : ISchemaService
         // ★ 缓存Key
         var cacheKey = $"schema_tables_{datasourceId}";
 
+        // 先看数据源能不能用，再看缓存：禁用的数据源连缓存里的表结构也不再返回
+        var datasource = await GetUsableDatasourceAsync(datasourceId);
+
         // 尝试从缓存获取
         if (_cache.TryGetValue(cacheKey, out List<TableInfo>? cachedTables) && cachedTables != null)
         {
             _logger.LogDebug("Schema缓存命中: {Key}, 共 {Count} 张表", cacheKey, cachedTables.Count);
             return cachedTables;
         }
-
-        var datasource = await _db.Datasources.FindAsync(datasourceId);
-        if (datasource == null)
-            throw new ArgumentException($"数据源不存在: {datasourceId}");
 
         using var conn = BusinessDbConnectionFactory.Create(datasource.Type, datasource.ConnString);
         await conn.OpenAsync();
@@ -94,16 +107,15 @@ public class SchemaService : ISchemaService
         // ★ 缓存Key
         var cacheKey = $"schema_columns_{datasourceId}_{tableName}";
 
+        // 先看数据源能不能用，再看缓存：禁用的数据源连缓存里的字段也不再返回
+        var datasource = await GetUsableDatasourceAsync(datasourceId);
+
         // 尝试从缓存获取
         if (_cache.TryGetValue(cacheKey, out List<ColumnInfo>? cachedColumns) && cachedColumns != null)
         {
             _logger.LogDebug("Schema缓存命中: {Key}, 共 {Count} 个字段", cacheKey, cachedColumns.Count);
             return cachedColumns;
         }
-
-        var datasource = await _db.Datasources.FindAsync(datasourceId);
-        if (datasource == null)
-            throw new ArgumentException($"数据源不存在: {datasourceId}");
 
         using var conn = BusinessDbConnectionFactory.Create(datasource.Type, datasource.ConnString);
         await conn.OpenAsync();

@@ -24,10 +24,12 @@ namespace Bi.Api.Controllers;
 public class DatasourceController : ControllerBase
 {
     private readonly BiDbContext _db;
+    private readonly ManagementDbOptions _management;
 
-    public DatasourceController(BiDbContext db)
+    public DatasourceController(BiDbContext db, ManagementDbOptions management)
     {
         _db = db;
+        _management = management;
     }
 
     /// <summary>
@@ -85,6 +87,9 @@ public class DatasourceController : ControllerBase
     {
         var error = Validate(dto.Name, dto.Type, dto.ConnString, dto.PermissionFields, out var permissionFields);
         if (error != null) return Ok(ApiResponse<long>.Fail(error));
+        // 业务数据源不能是 BI 管理库自己
+        var rejected = ManagementDbGuard.RejectReason(dto.Type, dto.ConnString, _management.ConnString);
+        if (rejected != null) return Ok(ApiResponse<long>.Fail(rejected));
 
         var entity = new Datasource
         {
@@ -116,6 +121,9 @@ public class DatasourceController : ControllerBase
         var connString = string.IsNullOrEmpty(dto.ConnString) ? entity.ConnString : dto.ConnString;
         var error = Validate(dto.Name, dto.Type, connString, dto.PermissionFields, out var permissionFields);
         if (error != null) return Ok(ApiResponse<bool>.Fail(error));
+        // 业务数据源不能是 BI 管理库自己（按改完之后的连接判断）
+        var rejected = ManagementDbGuard.RejectReason(dto.Type, connString, _management.ConnString);
+        if (rejected != null) return Ok(ApiResponse<bool>.Fail(rejected));
 
         entity.Name = dto.Name!.Trim();
         entity.Type = dto.Type!;
@@ -158,6 +166,10 @@ public class DatasourceController : ControllerBase
     [HttpPost("test")]
     public async Task<ActionResult<ApiResponse<string>>> TestConnection([FromBody] DatasourceTestDto dto)
     {
+        // 测试连接和保存用的是同一个入口：指向管理库的连接在这里就直接说明原因
+        var rejected = ManagementDbGuard.RejectReason(dto.Type, dto.ConnString, _management.ConnString);
+        if (rejected != null) return Ok(ApiResponse<string>.Fail(rejected));
+
         try
         {
             using var conn = CreateConnection(dto.Type, dto.ConnString);

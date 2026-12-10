@@ -150,6 +150,27 @@ public class ReportController : ControllerBase
     }
 
     /// <summary>
+    /// 复制报表：名称、类型、封面、报表设置、备注和全部页面与元素；元素继续引用原来的图表和面板。
+    /// 新报表不是「已发布」状态。列表里的「复制」按钮走这里。
+    /// </summary>
+    [HasPermission(PermissionCodes.ReportDesign)]
+    [HttpPost("{id:long}/copy")]
+    public async Task<IActionResult> Copy(long id, [FromBody] ReportCopyDto? dto)
+    {
+        try
+        {
+            var report = await _reportService.CopyAsync(id, dto?.Name, CurrentUser.Id(HttpContext) ?? 0);
+            if (report == null)
+                return NotFound(new { code = 404, message = "报表不存在" });
+            return Ok(new { code = 0, message = "复制成功", data = new { id = report.Id, name = report.Name, pageCount = report.Pages.Count } });
+        }
+        catch (ReportValidationException ex)
+        {
+            return BadRequest(new { code = -1, message = ex.Message });
+        }
+    }
+
+    /// <summary>
     /// 获取报表渲染数据（不含查询结果；图表数据由前端按当前筛选逐个查询，门户经发布令牌走 PortalController）
     /// </summary>
     [HttpGet("{id:long}/render")]
@@ -205,6 +226,13 @@ public class ReportController : ControllerBase
             return StatusCode(ex.Status, new { code = -1, message = ex.Message });
         }
     }
+}
+
+/// <summary>复制报表请求</summary>
+public class ReportCopyDto
+{
+    /// <summary>新报表的名称；不填时用「原名 副本」，重名自动加序号</summary>
+    public string? Name { get; set; }
 }
 
 /// <summary>报表导出请求</summary>

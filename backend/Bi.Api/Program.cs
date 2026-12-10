@@ -27,6 +27,12 @@ builder.Services.AddDbContext<BiDbContext>(options =>
     options.UseNpgsql(builder.Configuration.GetConnectionString("BiManagement"),
         npgsqlOptions => npgsqlOptions.UseVector()));
 
+// 管理库自己的连接：给「业务数据源不能指向管理库」的校验用（见 ManagementDbGuard）
+builder.Services.AddSingleton(new ManagementDbOptions
+{
+    ConnString = builder.Configuration.GetConnectionString("BiManagement")
+});
+
 // 注册系统配置服务
 builder.Services.AddScoped<IConfigService, ConfigService>();
 

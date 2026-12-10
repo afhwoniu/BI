@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Bi.Application.Sql;
 using Bi.Domain.Entities;
 using Bi.Infrastructure.Data;
 using Microsoft.EntityFrameworkCore;
@@ -149,11 +150,13 @@ public class BackupService : IBackupService
 {
     private readonly BiDbContext _db;
     private readonly ILogger<BackupService> _logger;
+    private readonly ManagementDbOptions _management;
 
-    public BackupService(BiDbContext db, ILogger<BackupService> logger)
+    public BackupService(BiDbContext db, ILogger<BackupService> logger, ManagementDbOptions management)
     {
         _db = db;
         _logger = logger;
+        _management = management;
     }
 
     public async Task<BackupData> ExportAsync()
@@ -267,6 +270,8 @@ public class BackupService : IBackupService
     public async Task<ImportResult> ImportAsync(BackupData data, bool overwrite = false)
     {
         var result = new ImportResult { Success = true };
+        // 指向 BI 管理库自己的数据源不导入，最后在结果里说明
+        var rejectedDatasources = new List<string>();
 
         try
         {
@@ -275,6 +280,13 @@ public class BackupService : IBackupService
             {
                 var existing = await _db.Datasources.FirstOrDefaultAsync(d => d.Name == ds.Name);
                 if (existing != null && !overwrite) continue;
+
+                // 业务数据源不能是 BI 管理库自己：备份里带着也不收（覆盖导入时保留库里原有的那条，不改动）
+                if (ManagementDbGuard.RejectReason(ds.Type, ds.ConnString, _management.ConnString) != null)
+                {
+                    rejectedDatasources.Add(ds.Name);
+                    continue;
+                }
 
                 if (existing != null)
                 {
@@ -359,7 +371,9 @@ public class BackupService : IBackupService
             }
             await _db.SaveChangesAsync();
 
-            result.Message = "导入成功";
+            result.Message = rejectedDatasources.Count == 0
+                ? "导入成功"
+                : $"导入成功；有 {rejectedDatasources.Count} 个数据源指向 BI 管理库自己，没有导入（{string.Join("、", rejectedDatasources)}）——管理库不能当业务数据源用";
         }
         catch (Exception ex)
         {

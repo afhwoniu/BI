@@ -1,6 +1,9 @@
+using System.Collections.Concurrent;
 using System.Data.Common;
 using Bi.Application.Services;
 using Bi.Domain.Entities;
+using Bi.Infrastructure.Data;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 
 namespace Bi.Application.Sql;
@@ -19,15 +22,24 @@ public class BusinessSqlGateway : IBusinessSqlGateway
     private readonly IConfigService _configService;
     private readonly ISlowQueryService _slowQueryService;
     private readonly ILogger<BusinessSqlGateway> _logger;
+    private readonly BiDbContext _db;
+
+    /// <summary>
+    /// 本次请求内已经查过的数据源状态。网关按请求创建：一个图表请求会走好几次网关
+    /// （主查询、“其他”、补充重算），同一个数据源只查一次库，也不会跨请求缓存——禁用后下一个请求就生效。
+    /// </summary>
+    private readonly ConcurrentDictionary<long, DatasourceState> _datasourceStates = new();
 
     public BusinessSqlGateway(
         IConfigService configService,
         ISlowQueryService slowQueryService,
-        ILogger<BusinessSqlGateway> logger)
+        ILogger<BusinessSqlGateway> logger,
+        BiDbContext db)
     {
         _configService = configService;
         _slowQueryService = slowQueryService;
         _logger = logger;
+        _db = db;
     }
 
     /// <inheritdoc />
@@ -37,6 +49,7 @@ public class BusinessSqlGateway : IBusinessSqlGateway
     public async Task<BusinessQueryResult> ExecuteAsync(BusinessQueryRequest request, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(request);
+        await EnsureDatasourceUsableAsync(request);
         SqlSafetyValidator.EnsureSafe(request.Sql);
 
         var executedSql = request.Sql;
@@ -92,6 +105,7 @@ public class BusinessSqlGateway : IBusinessSqlGateway
     public async Task<object?> ExecuteScalarAsync(BusinessQueryRequest request, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(request);
+        await EnsureDatasourceUsableAsync(request);
         SqlSafetyValidator.EnsureSafe(request.Sql);
 
         var timeout = await ResolveTimeoutSecondsAsync(request.TimeoutSeconds);
@@ -131,6 +145,34 @@ public class BusinessSqlGateway : IBusinessSqlGateway
             cmd.Parameters.Add(dp);
         }
     }
+
+    /// <summary>
+    /// 禁用的数据源不能查。所有业务查询都经过网关，在这一处把住关：数据源的「启用」开关以前只影响
+    /// AI 选数据源时的下拉列表，已有的图表、带着编号的请求照样能查。数据源已被删除的同样拒绝——
+    /// 请求里的连接串是早先取出来的，删掉之后不该还能用。请求没带数据源编号时不检查。
+    /// </summary>
+    private async Task EnsureDatasourceUsableAsync(BusinessQueryRequest request)
+    {
+        if (request.DatasourceId <= 0) return;
+
+        if (!_datasourceStates.TryGetValue(request.DatasourceId, out var state))
+        {
+            state = await _db.Datasources.AsNoTracking()
+                       .Where(d => d.Id == request.DatasourceId)
+                       .Select(d => new DatasourceState(d.Name, d.IsEnabled, true))
+                       .FirstOrDefaultAsync()
+                   ?? new DatasourceState(string.Empty, false, false);
+            _datasourceStates[request.DatasourceId] = state;
+        }
+
+        if (!state.Exists)
+            throw new BusinessSqlRejectException($"数据源不存在或已被删除（编号 {request.DatasourceId}），不能查询");
+        if (!state.IsEnabled)
+            throw new BusinessSqlRejectException($"数据源「{state.Name}」已禁用，不能查询。需要时请在「数据源管理」里重新启用");
+    }
+
+    /// <summary>数据源的可查询状态（Exists=false 表示这条数据源已经不存在）</summary>
+    private sealed record DatasourceState(string Name, bool IsEnabled, bool Exists);
 
     private async Task<int> ResolveTimeoutSecondsAsync(int? requestTimeout)
     {

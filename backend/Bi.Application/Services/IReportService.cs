@@ -23,6 +23,13 @@ public interface IReportService
     Task<BiReport> CreateAsync(ReportCreateDto dto, long userId = 0);
 
     /// <summary>
+    /// 复制报表：名称、类型、封面、报表设置、备注和全部页面与元素；元素继续引用原来的图表和面板。
+    /// 「已发布」标记不带过去——发布记录和门户菜单按编号指向旧报表，新报表不会被它们指到。
+    /// 名称不填时用「原名 副本」。报表不存在时返回 null；名称不合法时抛 <see cref="ReportValidationException"/>。
+    /// </summary>
+    Task<ReportDetailDto?> CopyAsync(long id, string? name, long userId);
+
+    /// <summary>
     /// 一次性保存整份报表（报表设置、全部页面与元素）。设计器用：页面的增删改、排序、复制和元素的拖动都在这一个请求里落库。
     /// 文本元素在这里做 HTML 白名单清洗；内容不合法时抛 <see cref="ReportValidationException"/>。
     /// </summary>

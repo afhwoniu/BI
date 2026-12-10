@@ -103,6 +103,10 @@ public class SlowQueryService : ISlowQueryService
         if (log?.Datasource == null)
             return "日志或数据源不存在";
 
+        // 禁用的数据源不能查：EXPLAIN 也是对业务库执行语句
+        if (!log.Datasource.IsEnabled)
+            return $"数据源「{log.Datasource.Name}」已禁用，不能做 EXPLAIN 分析";
+
         try
         {
             var explainSql = GetExplainSql(log.Datasource.Type, log.SqlText);

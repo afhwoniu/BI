@@ -61,6 +61,30 @@ public class PanelCreateDto
 }
 
 /// <summary>
+/// 复制面板请求
+/// </summary>
+public class PanelCopyDto
+{
+    /// <summary>新面板的名称；不填时用「原名 副本」，重名自动加序号</summary>
+    public string? Name { get; set; }
+}
+
+/// <summary>
+/// 复制面板结果
+/// </summary>
+public class PanelCopyResultDto
+{
+    public long Id { get; set; }
+    public string Name { get; set; } = string.Empty;
+
+    /// <summary>带过来的卡片数</summary>
+    public int ItemCount { get; set; }
+
+    /// <summary>没有带过来的卡片数：原图已经被删除的卡片不复制</summary>
+    public int SkippedItems { get; set; }
+}
+
+/// <summary>
 /// 更新面板请求
 /// </summary>
 public class PanelUpdateDto

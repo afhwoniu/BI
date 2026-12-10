@@ -124,6 +124,101 @@ public partial class ReportService : IReportService
         return report;
     }
 
+    /// <summary>报表名称的最大长度（见 SaveDocumentAsync 的校验）</summary>
+    private const int MaxNameLength = 200;
+
+    /// <summary>给「 副本」和序号留出的位置：「 副本 999」一共 8 个字符</summary>
+    private const int CopySuffixReserve = 8;
+
+    public async Task<ReportDetailDto?> CopyAsync(long id, string? name, long userId)
+    {
+        var source = await _db.Reports
+            .Include(r => r.Pages).ThenInclude(p => p.Items)
+            .FirstOrDefaultAsync(r => r.Id == id);
+        if (source == null) return null;
+
+        var newName = string.IsNullOrWhiteSpace(name) ? await NextCopyNameAsync(source.Name) : name!.Trim();
+        if (newName.Length == 0) throw new ReportValidationException("请填写报表名称");
+        if (newName.Length > MaxNameLength) throw new ReportValidationException($"报表名称不能超过 {MaxNameLength} 个字符");
+
+        // 页面和元素按原样复制（位置、样式、绑定、引用的图表和面板都不变）；文本顺手再清洗一次
+        var now = DateTime.UtcNow;
+        var copy = new BiReport
+        {
+            Name = newName,
+            ReportType = source.ReportType,
+            CoverImage = source.CoverImage,
+            ConfigJson = source.ConfigJson,
+            Remark = source.Remark,
+            IsPublished = false,
+            PublishedAt = null,
+            CreatedBy = userId,
+            CreatedAt = now
+        };
+        foreach (var page in source.Pages.OrderBy(p => p.SortOrder))
+        {
+            var pageCopy = new BiReportPage
+            {
+                Title = page.Title,
+                SortOrder = page.SortOrder,
+                ConfigJson = page.ConfigJson,
+                CreatedAt = now,
+                UpdatedAt = now
+            };
+            foreach (var item in page.Items.OrderBy(i => i.SortOrder))
+            {
+                pageCopy.Items.Add(new BiReportItem
+                {
+                    ItemType = item.ItemType,
+                    ChartId = item.ChartId,
+                    PanelId = item.PanelId,
+                    TextContent = RichTextSanitizer.Sanitize(item.TextContent),
+                    ImageUrl = item.ImageUrl,
+                    LayoutJson = item.LayoutJson,
+                    StyleJson = item.StyleJson,
+                    ConfigJson = item.ConfigJson,
+                    SortOrder = item.SortOrder,
+                    CreatedAt = now,
+                    UpdatedAt = now
+                });
+            }
+            copy.Pages.Add(pageCopy);
+        }
+
+        _db.Reports.Add(copy);
+        await _db.SaveChangesAsync();
+
+        _logger.LogInformation("复制报表: {SourceId} → {Id}，{Pages} 页", id, copy.Id, copy.Pages.Count);
+        return await GetByIdAsync(copy.Id);
+    }
+
+    /// <summary>
+    /// 副本的默认名称：「原名 副本」；已经有同名的就依次用「原名 副本 2」「原名 副本 3」……
+    /// 原名太长时先截短原名（给后缀留位置），保证不超过列宽、序号也不会被截掉。
+    /// </summary>
+    private async Task<string> NextCopyNameAsync(string sourceName)
+    {
+        var stem = sourceName.Trim();
+        if (stem.Length > MaxNameLength - CopySuffixReserve)
+            stem = stem[..(MaxNameLength - CopySuffixReserve)];
+        var baseName = $"{stem} 副本";
+
+        var taken = (await _db.Reports.AsNoTracking()
+            .Where(r => r.Name.StartsWith(baseName))
+            .Select(r => r.Name)
+            .ToListAsync())
+            .ToHashSet(StringComparer.Ordinal);
+
+        if (!taken.Contains(baseName)) return baseName;
+        for (var n = 2; n < 1000; n++)
+        {
+            var candidate = $"{baseName} {n}";
+            if (!taken.Contains(candidate)) return candidate;
+        }
+        // 同一份报表复制了近千次：用一段随机串保证不重名（实际走不到这里）
+        return $"{baseName} {Guid.NewGuid():N}"[..MaxNameLength];
+    }
+
     /// <summary>
     /// 一次性保存整份报表。先把交上来的内容全部校验、归一化，再动实体：任何一处不合法都不会落一半。
     /// 页面的增删改、排序、复制和元素的拖动都走这里，不再逐页逐元素发请求。

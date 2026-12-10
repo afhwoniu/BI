@@ -151,6 +151,115 @@ public class PanelController : ControllerBase
     }
 
     /// <summary>
+    /// 复制面板：名称、类型、配置、备注和全部卡片（三端布局、筛选绑定、排序）都带过去。
+    /// 原图已经被删除的卡片不带过去（保存接口不校验图表是否存在，但外键会拒绝）。
+    /// 发布记录、门户菜单按编号指向旧面板，新面板是新编号，不会被它们指到。
+    /// </summary>
+    [HasPermission(PermissionCodes.PanelDesign)]
+    [HttpPost("{id}/copy")]
+    public async Task<ActionResult<ApiResponse<PanelCopyResultDto>>> Copy(long id, [FromBody] PanelCopyDto? dto)
+    {
+        var source = await _db.Panels.Include(p => p.Items).FirstOrDefaultAsync(p => p.Id == id);
+        if (source == null)
+            return Ok(ApiResponse<PanelCopyResultDto>.Fail("面板不存在", 404));
+
+        string name;
+        if (string.IsNullOrWhiteSpace(dto?.Name))
+        {
+            name = await NextCopyNameAsync(source.Name);
+        }
+        else
+        {
+            name = dto.Name!.Trim();
+            if (name.Length > MaxNameLength)
+                return Ok(ApiResponse<PanelCopyResultDto>.Fail($"面板名称不能超过 {MaxNameLength} 个字符"));
+        }
+
+        // 只带走图还在的卡片
+        var chartIds = source.Items.Where(i => i.ChartId.HasValue).Select(i => i.ChartId!.Value).Distinct().ToList();
+        var existingChartIds = (await _db.Charts.AsNoTracking()
+            .Where(c => chartIds.Contains(c.Id))
+            .Select(c => c.Id)
+            .ToListAsync())
+            .ToHashSet();
+
+        var now = DateTime.UtcNow;
+        var copy = new Panel
+        {
+            Name = name,
+            PanelType = source.PanelType,
+            ConfigJson = source.ConfigJson,
+            Remark = source.Remark,
+            CreatedAt = now,
+            UpdatedAt = now
+        };
+        var skipped = 0;
+        foreach (var item in source.Items.OrderBy(i => i.SortOrder))
+        {
+            if (item.ChartId is null || !existingChartIds.Contains(item.ChartId.Value))
+            {
+                skipped++;
+                continue;
+            }
+            copy.Items.Add(new PanelItem
+            {
+                ChartId = item.ChartId,
+                LayoutJson = item.LayoutJson,
+                ScreenLayoutJson = item.ScreenLayoutJson,
+                MobileLayoutJson = item.MobileLayoutJson,
+                ConfigJson = item.ConfigJson,
+                SortOrder = item.SortOrder,
+                CreatedAt = now,
+                UpdatedAt = now
+            });
+        }
+
+        _db.Panels.Add(copy);
+        await _db.SaveChangesAsync();
+
+        return Ok(ApiResponse<PanelCopyResultDto>.Success(new PanelCopyResultDto
+        {
+            Id = copy.Id,
+            Name = copy.Name,
+            ItemCount = copy.Items.Count,
+            SkippedItems = skipped
+        }));
+    }
+
+    /// <summary>面板名称列的最大长度（见 BiDbContext 里 bi_panel.name 的定义）</summary>
+    private const int MaxNameLength = 100;
+
+    /// <summary>给「 副本」和序号留出的位置：「 副本 999」一共 8 个字符</summary>
+    private const int CopySuffixReserve = 8;
+
+    /// <summary>
+    /// 副本的默认名称：「原名 副本」；已经有同名的就依次用「原名 副本 2」「原名 副本 3」……
+    /// 原名太长时先截短原名（给后缀留位置），保证不超过列宽、序号也不会被截掉。
+    /// </summary>
+    private async Task<string> NextCopyNameAsync(string sourceName)
+    {
+        var stem = sourceName.Trim();
+        if (stem.Length > MaxNameLength - CopySuffixReserve)
+            stem = stem[..(MaxNameLength - CopySuffixReserve)];
+        var baseName = $"{stem} 副本";
+
+        var taken = (await _db.Panels.AsNoTracking()
+            .Where(p => p.Name.StartsWith(baseName))
+            .Select(p => p.Name)
+            .ToListAsync())
+            .ToHashSet(StringComparer.Ordinal);
+
+        if (!taken.Contains(baseName)) return baseName;
+        for (var n = 2; n < 1000; n++)
+        {
+            var candidate = $"{baseName} {n}";
+            if (!taken.Contains(candidate)) return candidate;
+        }
+        // 同一个面板复制了近千次：用一段随机串保证不重名（实际走不到这里）
+        return $"{baseName} {Guid.NewGuid():N}"[..MaxNameLength];
+    }
+
+    /// <summary>
     /// 删除面板
     /// </summary>
     [HasPermission(PermissionCodes.PanelDesign)]

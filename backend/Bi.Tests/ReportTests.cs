@@ -655,4 +655,131 @@ public class ReportTests
         Assert.Equal(seed.PanelId, items[1].GetProperty("Panel").GetProperty("Id").GetInt64());
         Assert.Equal(0, content.GetProperty("Pages")[0].GetProperty("SortOrder").GetInt32());
     }
+
+    // ---------- 复制 ----------
+
+    /// <summary>一份两页的报表：第一页有文字和表格图，第二页引用面板；带报表设置和备注</summary>
+    private static async Task<ReportDetailDto> SeedReportAsync(Seed seed, string name = "门诊月报")
+    {
+        var service = Service(seed.Db);
+        var report = await service.CreateAsync(new ReportCreateDto { Name = name, Remark = "每月出" }, 5);
+        return await service.SaveDocumentAsync(report.Id, new ReportDocumentDto
+        {
+            Name = name,
+            ConfigJson = """{"version":2,"filterRoles":[],"layout":{"unit":"mm","paper":"A4"}}""",
+            Remark = "每月出",
+            Pages =
+            [
+                new ReportPageDocumentDto
+                {
+                    Id = report.Pages[0].Id, Title = "概况",
+                    Items = [Text("<p>说明</p>"), ChartItem(seed.TableChartId)]
+                },
+                new ReportPageDocumentDto { Title = "明细", Items = [PanelItem(seed.PanelId)] }
+            ]
+        });
+    }
+
+    [Fact]
+    public async Task Copy_Brings_Pages_Items_And_Settings_Over_Without_The_Published_Flag()
+    {
+        var seed = await SeedAsync();
+        var source = await SeedReportAsync(seed);
+        // 原件已经发布：副本不能带着「已发布」标记
+        var published = (await seed.Db.Reports.FindAsync(source.Id))!;
+        published.IsPublished = true;
+        published.PublishedAt = DateTime.UtcNow;
+        await seed.Db.SaveChangesAsync();
+
+        var copy = await Service(seed.Db).CopyAsync(source.Id, null, 9);
+
+        Assert.NotNull(copy);
+        Assert.NotEqual(source.Id, copy.Id);
+        Assert.Equal("门诊月报 副本", copy.Name);
+        Assert.Equal(source.ConfigJson, copy.ConfigJson);
+        Assert.Equal("每月出", copy.Remark);
+        Assert.False(copy.IsPublished);
+        Assert.Null(copy.PublishedAt);
+        Assert.Equal(2, copy.Pages.Count);
+        var page1 = copy.Pages[0];
+        Assert.Equal("概况", page1.Title);
+        Assert.Equal(2, page1.Items.Count);
+        Assert.Equal("<p>说明</p>", page1.Items[0].TextContent);
+        Assert.Equal(seed.TableChartId, page1.Items[1].ChartId);
+        Assert.Equal(source.Pages[0].Items[1].LayoutJson, page1.Items[1].LayoutJson);
+        // 元素是新的记录，不是原件上的那些
+        Assert.NotEqual(source.Pages[0].Items[0].Id, page1.Items[0].Id);
+        Assert.Equal("panel", copy.Pages[1].Items[0].ItemType);
+        Assert.Equal(seed.PanelId, copy.Pages[1].Items[0].PanelId);
+
+        // 原件一个字都没变
+        seed.Db.ChangeTracker.Clear();
+        var original = await seed.Db.Reports.Include(r => r.Pages).ThenInclude(p => p.Items).FirstAsync(r => r.Id == source.Id);
+        Assert.Equal("门诊月报", original.Name);
+        Assert.True(original.IsPublished);
+        Assert.Equal(3, original.Pages.SelectMany(p => p.Items).Count());
+        Assert.Equal(9, (await seed.Db.Reports.FindAsync(copy.Id))!.CreatedBy);
+    }
+
+    [Fact]
+    public async Task Copy_Uses_A_Numbered_Name_When_The_Default_Is_Taken()
+    {
+        var seed = await SeedAsync();
+        var source = await SeedReportAsync(seed);
+        var service = Service(seed.Db);
+
+        var first = await service.CopyAsync(source.Id, null, 9);
+        var second = await service.CopyAsync(source.Id, null, 9);
+
+        Assert.Equal("门诊月报 副本", first!.Name);
+        Assert.Equal("门诊月报 副本 2", second!.Name);
+    }
+
+    [Fact]
+    public async Task Copy_Accepts_A_Custom_Name_And_Rejects_Too_Long_Ones()
+    {
+        var seed = await SeedAsync();
+        var source = await SeedReportAsync(seed);
+        var service = Service(seed.Db);
+
+        var custom = await service.CopyAsync(source.Id, "  归档版  ", 9);
+        Assert.Equal("归档版", custom!.Name);
+
+        var tooLong = await Assert.ThrowsAsync<ReportValidationException>(
+            () => service.CopyAsync(source.Id, new string('长', 201), 9));
+        Assert.Contains("200", tooLong.Message);
+    }
+
+    [Fact]
+    public async Task Default_Copy_Name_Of_A_Long_Report_Name_Still_Fits_The_Column()
+    {
+        var seed = await SeedAsync();
+        var longName = new string('长', 200);
+        var source = await SeedReportAsync(seed, longName);
+
+        var copy = await Service(seed.Db).CopyAsync(source.Id, null, 9);
+
+        Assert.True(copy!.Name.Length <= 200);
+        Assert.EndsWith(" 副本", copy.Name);
+    }
+
+    [Fact]
+    public async Task Copy_Through_The_Controller_Returns_The_New_Id_Or_Not_Found()
+    {
+        var seed = await SeedAsync();
+        var source = await SeedReportAsync(seed);
+        var controller = Controller(seed, new RecordingGateway(Answer));
+
+        var ok = ToJson(await controller.Copy(source.Id, null));
+        Assert.Equal(0, ok.GetProperty("code").GetInt32());
+        var data = ok.GetProperty("data");
+        Assert.NotEqual(source.Id, data.GetProperty("id").GetInt64());
+        Assert.Equal("门诊月报 副本", data.GetProperty("name").GetString());
+        Assert.Equal(2, data.GetProperty("pageCount").GetInt32());
+
+        Assert.IsType<NotFoundObjectResult>(await controller.Copy(999, null));
+        var tooLong = Assert.IsType<BadRequestObjectResult>(
+            await controller.Copy(source.Id, new ReportCopyDto { Name = new string('长', 201) }));
+        Assert.Contains("200", tooLong.Value!.ToString());
+    }
 }
