@@ -2034,6 +2034,9 @@ const enableCompare = computed({
               <el-form-item v-if="spec.topN.enabled" label="保留前">
                 <el-input-number v-model="spec.topN.count" :min="1" :max="100" />
                 <el-checkbox v-model="spec.topN.showOther" style="margin-left:12px">其余合并为"其他"</el-checkbox>
+                <div v-if="spec.seriesDimension" class="hint" style="width:100%;line-height:1.7">
+                  带系列维度时按类别的合计（各系列相加）排名，每个类别的全部系列都保留{{ spec.dimensions.length > 1 ? '；表格有多个行维度时，类别指行维度的组合' : '' }}。
+                </div>
               </el-form-item>
             </div>
 

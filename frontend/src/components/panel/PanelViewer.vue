@@ -216,6 +216,8 @@ function handleChartClick(itemKey: string, payload: { category: string }) {
     openDetail(itemKey, source, spec)
     return
   }
+  // TOP N 合并出来的「其他」、维度值为空的「(空)」不是一个真实的取值：拿它当筛选值去联动、下钻，查出来的是空的
+  if (payload.category === '其他' || payload.category === '(空)') return
   if (action === 'navigate') {
     handleNavigate(spec, payload.category)
     return

@@ -3,6 +3,7 @@ import { ref, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 import * as echarts from 'echarts'
 import type { ChartQueryResult, SeriesData } from '@/api/chart'
 import TableChart from './TableChart.vue'
+import { orderChartResult } from './chartOrder'
 
 /** 图表类型（v2） */
 export type ChartTypeV2 =
@@ -20,12 +21,21 @@ const props = withDefaults(defineProps<{
   /** ECharts 绘制清晰度倍率（大屏放大到 4K 屏时传入防止发虚） */
   pixelRatio?: number
   height?: number | string
+  /** Report long-table pagination: fixed row height in mm. Every row (header included) is exactly this tall */
+  rowHeightMm?: number | null
+  /** Report long-table pagination: show only body rows [start, end) of the table */
+  rowRange?: [number, number] | null
+  /** Font size in pt set on the report element; shrunk automatically when the row height cannot hold it */
+  fontSizePt?: number | null
 }>(), {
   spec: null,
   dark: false,
   palette: null,
   pixelRatio: 0,
-  height: 300
+  height: 300,
+  rowHeightMm: null,
+  rowRange: null,
+  fontSizePt: null
 })
 
 const emit = defineEmits<{
@@ -93,62 +103,12 @@ function autoRotate(categories: string[]): number {
 }
 
 /**
- * 类别顺序兜底，规则与后端 SortRows 一致：未指定排序时，日期粒度维度按时间升序（趋势图）、其余按第一个度量降序
- * （有系列维度时按各系列合计）；指定了排序则按维度或按对应度量，"其他"固定在最后，空值排最后。
- * 度量相同的类别按类别名排（方向同主排序），否则并列项每次查询的先后都可能不同（Doris 不保证并列顺序）。
- * 后端已排序时结果相同；旧后端或外部数据源返回乱序时，图上顺序仍然正确、稳定。
+ * 类别顺序兜底（规则和实现见 chartOrder.ts）：后端已排序时结果相同；旧后端或外部数据源返回乱序时，图上顺序仍然正确、稳定。
+ * KPI、仪表盘只有一个数，不用排。
  */
 function orderedResult(r: ChartQueryResult, type: string): Pick<ChartQueryResult, 'categories' | 'series' | 'yoySeries' | 'momSeries'> {
-  const categories = r.categories || []
-  const series = r.series || []
-  const keep = () => ({ categories, series, yoySeries: r.yoySeries, momSeries: r.momSeries })
-  if (categories.length < 2 || type === 'kpi' || type === 'gauge') return keep()
-
-  const dim = props.spec?.dimensions?.[0]
-  const grain = dim?.granularity
-  const sortField: string = props.spec?.sort?.field || ''
-  const desc: boolean = (props.spec?.sort?.dir || 'desc').toLowerCase() !== 'asc'
-  const byMeasure = !sortField || sortField === 'measure'
-  const cmp = (a: any, b: any) => String(a).localeCompare(String(b))
-  // 并列时的次序键按字符编码比较（与后端一致），不用 localeCompare：它随浏览器语言变，和后端、导出的顺序会对不上
-  const cmpOrdinal = (a: any, b: any) => {
-    const x = String(a)
-    const y = String(b)
-    return x < y ? -1 : x > y ? 1 : 0
-  }
-  const positions = categories.map((_, i) => i)
-
-  let order: number[]
-  if (grain && byMeasure) {
-    // 粒度格式 YYYY / YYYY-Qn / YYYY-MM / YYYY-Wnn / YYYY-MM-DD 可直接按字符串比较
-    order = positions.sort((a, b) => cmp(categories[a], categories[b]))
-  } else if (sortField === 'dimension' || (dim?.field && sortField === dim.field)) {
-    order = positions.sort((a, b) => (desc ? cmp(categories[b], categories[a]) : cmp(categories[a], categories[b])))
-  } else if (byMeasure || series.some(s => s.name === sortField)) {
-    const target = byMeasure ? null : series.find(s => s.name === sortField)
-    const source = target ? [target] : series
-    const value = (i: number) => {
-      if (target) return Number(target.data[i]) || 0
-      if (props.spec?.seriesDimension) return series.reduce((acc, s) => acc + (Number(s.data[i]) || 0), 0)
-      return Number(series[0]?.data[i]) || 0
-    }
-    const empty = (i: number) => source.length > 0 && source.every(s => s.data[i] === null || s.data[i] === undefined)
-    const isOther = (i: number) => categories[i] === '其他'
-    const byCat = (a: number, b: number) => (desc ? cmpOrdinal(categories[b], categories[a]) : cmpOrdinal(categories[a], categories[b]))
-    order = positions.filter(i => !isOther(i))
-      .sort((a, b) => (Number(empty(a)) - Number(empty(b))) || (desc ? value(b) - value(a) : value(a) - value(b)) || byCat(a, b))
-    order.push(...positions.filter(isOther))
-  } else {
-    return keep()
-  }
-
-  const reorder = (arr: any[]) => order.map(i => arr[i])
-  return {
-    categories: reorder(categories),
-    series: series.map(s => ({ ...s, data: reorder(s.data) })),
-    yoySeries: (r.yoySeries || []).map(s => ({ ...s, data: reorder(s.data) })),
-    momSeries: (r.momSeries || []).map(s => ({ ...s, data: reorder(s.data) }))
-  }
+  if (type === 'kpi' || type === 'gauge') return { categories: r.categories || [], series: r.series || [], yoySeries: r.yoySeries, momSeries: r.momSeries }
+  return orderChartResult(r, props.spec)
 }
 
 // ---------- ECharts option ----------
@@ -522,7 +482,16 @@ defineExpose({
 
 <template>
   <div class="chart-renderer" :class="{ 'is-dark': dark }" :style="{ height: typeof height === 'number' ? height + 'px' : height }">
-    <TableChart v-if="isTable" :result="result" :spec="spec" :dark="dark" @chart-click="onTableClick" />
+    <TableChart
+      v-if="isTable"
+      :result="result"
+      :spec="spec"
+      :dark="dark"
+      :row-height-mm="rowHeightMm"
+      :row-range="rowRange"
+      :font-size-pt="fontSizePt"
+      @chart-click="onTableClick"
+    />
     <div v-else ref="containerRef" class="cr-container"></div>
   </div>
 </template>
