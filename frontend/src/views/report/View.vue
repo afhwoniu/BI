@@ -27,8 +27,8 @@
         </ParamFilterBar>
       </div>
 
-      <div v-if="pages.length > 1" class="rv-pages">
-        <span class="rv-pages-label">共 {{ pages.length }} 页</span>
+      <div v-if="pageCount > 1" class="rv-pages">
+        <span class="rv-pages-label">共 {{ pageCount }} 页{{ pageCount > pages.length ? `（${pages.length} 页 + 长表格的续页 ${pageCount - pages.length} 页）` : '' }}</span>
         <el-button
           v-for="(page, index) in pages"
           :key="page.id"
@@ -96,6 +96,8 @@ useReportPrint(layout)
 
 const pages = computed(() => [...(report.value?.pages || [])].sort((a, b) => a.sortOrder - b.sortOrder))
 const tableCount = computed(() => documentRef.value?.tableCount ?? 0)
+/** 页数把长表格的续页算在内（各表取到数以后才定得下来）；取到之前先按报表的页面数显示 */
+const pageCount = computed(() => documentRef.value?.pageCount || pages.value.length)
 
 async function loadReport() {
   loading.value = true
@@ -139,14 +141,15 @@ const currentPage = ref(0)
 async function jumpTo(index: number) {
   currentPage.value = index
   await nextTick()
-  pageElements()[index]?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  // 每个页面盒子（长表格的续页也算）都记着自己属于报表的第几页：第一个对得上的就是这一页本身
+  pageElements().find(el => el.dataset.page === String(index))?.scrollIntoView({ behavior: 'smooth', block: 'start' })
 }
 
 function pageElements(): HTMLElement[] {
   return Array.from(document.querySelectorAll<HTMLElement>('.report-print-area .report-document-page'))
 }
 
-// 滚动时记下正在看第几页（每 150 毫秒最多算一次）
+// 滚动时记下正在看第几页（每 150 毫秒最多算一次）。续页记的是它所属的那一页
 let lastCalc = 0
 function onScroll() {
   const nowTs = Date.now()
@@ -156,12 +159,12 @@ function onScroll() {
   if (!els.length) return
   // 第一个底边还在工具栏下面的页面就是当前页
   const line = 140
-  let index = 0
+  let page = Number(els[0]!.dataset.page || 0)
   for (let i = 0; i < els.length; i++) {
-    if (els[i]!.getBoundingClientRect().bottom > line) { index = i; break }
-    index = i
+    if (els[i]!.getBoundingClientRect().bottom > line) { page = Number(els[i]!.dataset.page || 0); break }
+    page = Number(els[i]!.dataset.page || 0)
   }
-  currentPage.value = index
+  currentPage.value = page
 }
 onMounted(() => window.addEventListener('scroll', onScroll, { passive: true }))
 onBeforeUnmount(() => window.removeEventListener('scroll', onScroll))

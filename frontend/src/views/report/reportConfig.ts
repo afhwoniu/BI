@@ -10,6 +10,7 @@ import type {
   ReportItemRender, ReportPage, ReportRenderData
 } from '@/api/report'
 import { hasValue } from '@/utils/chartParams'
+import type { TableShape } from '@/components/chart/tableModel'
 
 /** 报表级筛选角色（存报表 ConfigJson，形状与面板一致） */
 export type ReportFilterRole = FilterRole
@@ -469,16 +470,264 @@ export function isInlineImage(src: string): boolean {
 export const MAX_INLINE_IMAGE_CHARS = 1_500_000
 
 /** 渲染端读一个元素：位置换算成毫米并收进版心，带上样式、绑定和图片地址 */
-export function describeItem(item: ReportItemRender, layout: ReportLayout): {
-  rect: RectMm; style: ReportItemStyle; bindings: Record<string, string>; imageSrc: string
-} {
+export interface DescribedItem {
+  rect: RectMm
+  style: ReportItemStyle
+  bindings: Record<string, string>
+  imageSrc: string
+  /** 是不是表格类型的图表元素（只有这种元素能自动跨页） */
+  isTable: boolean
+  /** 长表格自动跨页的设置 */
+  pagination: TablePagination
+  /** 元素框里放内容的高度（毫米）：去掉内边距和边框 */
+  innerHeight: number
+  /** 元素框自己占掉的高度（毫米）：上下内边距和边框线。续页上的框同样占这么多 */
+  frameExtra: number
+}
+
+export function describeItem(item: ReportItemRender, layout: ReportLayout): DescribedItem {
   const box = contentSizeMm(layout)
+  const rect = clampRect(parseItemRect(item.layoutJson).rect, box)
+  const style = parseItemStyle(item.styleJson)
   return {
-    rect: clampRect(parseItemRect(item.layoutJson).rect, box),
-    style: parseItemStyle(item.styleJson),
+    rect,
+    style,
     bindings: parseReportItemBindings(item.configJson),
-    imageSrc: imageSourceOf(item)
+    imageSrc: imageSourceOf(item),
+    isTable: item.itemType === 'chart' && String(item.chartType) === 'table',
+    pagination: parseTablePagination(item.configJson),
+    innerHeight: itemInnerHeightMm(rect.height, style),
+    frameExtra: itemFrameExtraMm(style)
   }
+}
+
+/** 设计器工作副本里的元素 → 同一份描述（画布上的元素位置已经在版心里） */
+export function describeDesignItem(item: DesignItem, layout: ReportLayout): DescribedItem {
+  const style = item.style
+  return {
+    rect: clampRect(item.rect, contentSizeMm(layout)),
+    style,
+    bindings: item.config?.bindings || {},
+    imageSrc: item.itemType === 'image' ? (item.config?.src || item.imageUrl || '') : '',
+    isTable: item.itemType === 'chart' && String(item.chartType) === 'table',
+    pagination: tablePaginationOf(item.config),
+    innerHeight: itemInnerHeightMm(item.rect.height, style),
+    frameExtra: itemFrameExtraMm(style)
+  }
+}
+
+// ---------- 长表格自动跨页 ----------
+
+/**
+ * 表格元素的「自动跨页」设置（存元素 ConfigJson 的 autoPaginate）。默认关：不打开的报表一个字都不用改。
+ * 打开以后预览、打印时：这张表在它原来的框里只显示放得下的前几行（框内不再滚动），
+ * 剩下的行接到原页后面的续页上，每页顶部重复表头。
+ */
+export interface TablePagination {
+  enabled: boolean
+  /** 行高（毫米）。打开后每一行都固定是这个高度：算出来的分页位置和画出来的才一致 */
+  rowHeight: number
+}
+
+/** 默认行高 8 毫米，和表格现在的行高（约 30 像素）相当 */
+export const DEFAULT_TABLE_ROW_HEIGHT = 8
+export const MIN_TABLE_ROW_HEIGHT = 5
+export const MAX_TABLE_ROW_HEIGHT = 20
+
+export function parseTablePagination(configJson: string | null | undefined): TablePagination {
+  const raw = obj(obj(safeParse(configJson)).autoPaginate)
+  return {
+    enabled: flag(raw.enabled, false),
+    rowHeight: num(raw.rowHeight, DEFAULT_TABLE_ROW_HEIGHT, MIN_TABLE_ROW_HEIGHT, MAX_TABLE_ROW_HEIGHT)
+  }
+}
+
+/** 设计器工作副本里的元素配置 → 这份设置 */
+export function tablePaginationOf(config: Record<string, any> | null | undefined): TablePagination {
+  return parseTablePagination(JSON.stringify(config || {}))
+}
+
+/** 改了设置以后的新元素配置：关着时不留这个键 */
+export function withTablePagination(config: Record<string, any>, pagination: TablePagination): Record<string, any> {
+  const next = { ...config }
+  if (pagination.enabled) next.autoPaginate = { enabled: true, rowHeight: round1(pagination.rowHeight) }
+  else delete next.autoPaginate
+  return next
+}
+
+/** 1 磅 = 25.4 / 72 毫米 */
+const MM_PER_PT = 25.4 / 72
+
+/** 元素框自己占掉的高度：上下内边距和边框线 */
+export function itemFrameExtraMm(style: ReportItemStyle): number {
+  return style.padding * 2 + style.borderWidth * MM_PER_PT * 2
+}
+
+/** 元素框里放内容的高度：去掉上下内边距和边框线 */
+export function itemInnerHeightMm(height: number, style: ReportItemStyle): number {
+  return Math.max(0, height - itemFrameExtraMm(style))
+}
+
+export interface TablePaginationInput {
+  /** 版心的高度（毫米）：续页整页放这张表 */
+  contentHeight: number
+  /** 元素框里放内容的高度（毫米）：原页上这张表在自己的框里放得下几行 */
+  frameHeight: number
+  /** 元素框自己占掉的高度（毫米）：上下内边距和边框线。续页上还是同一个框，能放行的高度要扣掉它 */
+  frameExtra?: number
+  rowHeight: number
+  /** 表头有几行（两层表头是 2）：每一段顶上都要重复 */
+  headerRows: number
+  /** 表体一共多少行（含小计、合计） */
+  totalRows: number
+  /** 表体最后几行是合计行：只出现在最后一段的末尾，不单独占一页 */
+  footerRows?: number
+}
+
+export interface TableSegment {
+  /** 表体的第几行到第几行（不含末尾） */
+  start: number
+  end: number
+  /** 放在第几页：0 = 原来那一页（元素自己的框里），1 起 = 原页后面的第几个续页 */
+  page: number
+}
+
+export interface TablePaginationPlan {
+  /** 分成的几段；空 = 分不了段（见表体说明），按原来的方式整张表显示 */
+  segments: TableSegment[]
+  /** 每个续页放几行；0 = 放不下（表头比版心还高） */
+  rowsPerPage: number
+}
+
+/** 算续页时给版心底部留的余量（毫米）：浏览器把毫米换算成像素有舍入，顶格算的话最后一行的底线可能被裁掉 */
+export const PAGE_SAFETY_MM = 1
+
+/** 高度里放得下几整行（留 0.01 毫米容忍浮点误差） */
+function rowsFit(height: number, rowHeight: number): number {
+  return Math.max(0, Math.floor((height + 0.01) / rowHeight))
+}
+
+/**
+ * 一张表怎么分段：原页的框里放得下的前几行，其余的按整页版心切成若干续页。
+ * 小计行跟着它原来的位置；合计行只出现在最后一段的末尾——最后一段只剩合计一行时，从前一段挪一行过来，
+ * 不让它孤零零占一页（前一段挪完就空了的不挪）。
+ * 分不了段（表头比版心还高、或者一行数据都没有）时 segments 是空的：调用方按原来的方式整张表显示。
+ */
+export function paginateTable(input: TablePaginationInput): TablePaginationPlan {
+  const { rowHeight, headerRows, totalRows } = input
+  const headerHeight = headerRows * rowHeight
+  // 续页上这张表还带着自己的框（内边距、边框）：框占的高度要扣掉，否则最后一行被框边裁掉
+  const frameExtra = Math.max(input.frameExtra ?? 0, 0)
+  const rowsPerPage = rowsFit(input.contentHeight - PAGE_SAFETY_MM - headerHeight - frameExtra, rowHeight)
+  if (!(rowHeight > 0) || totalRows <= 0 || rowsPerPage <= 0) return { segments: [], rowsPerPage }
+
+  const first = Math.min(totalRows, rowsFit(input.frameHeight - headerHeight, rowHeight))
+  const segments: TableSegment[] = [{ start: 0, end: first, page: 0 }]
+  let start = first
+  let page = 1
+  while (start < totalRows) {
+    const end = Math.min(totalRows, start + rowsPerPage)
+    segments.push({ start, end, page })
+    page++
+    start = end
+  }
+
+  const footerRows = Math.min(Math.max(input.footerRows ?? 0, 0), totalRows)
+  const last = segments[segments.length - 1]!
+  if (footerRows > 0 && segments.length > 1 && last.end - last.start <= footerRows) {
+    const prev = segments[segments.length - 2]!
+    if (prev.end - prev.start > 1) {
+      prev.end -= 1
+      last.start -= 1
+    }
+  }
+  return { segments, rowsPerPage }
+}
+
+/** 一张表取到数以后报上来的行数（见 reportQuery.ts 的 reportTableRows），就是 tableShape 的形状 */
+export type TableRowsInfo = TableShape
+
+export interface ContinuationPlan {
+  /** 元素在它那一页里的序号 */
+  itemIndex: number
+  /** 续页上这张表的位置：左右和宽度沿用原元素，从版心顶部开始，高度 = 表头 + 这一段的行 + 框自己的内边距和边框。坐标相对版心左上角 */
+  rect: RectMm
+  /** 显示表体的第几行到第几行 */
+  range: [number, number]
+  /** 在整份报表里是第几页（从 1 起，续页算页） */
+  pageNumber: number
+}
+
+export interface PagePlan {
+  index: number
+  /** 这一页里每个元素显示表体的第几行到第几行（没有的元素 = 整张表） */
+  ranges: Record<number, [number, number]>
+  /** 紧接在这一页后面的续页 */
+  continuations: ContinuationPlan[]
+  /** 这一页（不含续页）在整份报表里是第几页 */
+  pageNumber: number
+  /** 开了自动跨页却分不了段的表格元素（表头比版心还高、行高太大）：设计器里要给出提示 */
+  blocked: number[]
+}
+
+export interface ReportPlan {
+  pages: PagePlan[]
+  /** 每一页后面有几个续页（下标与页对齐） */
+  extraPages: number[]
+  /** 整份报表的页数（续页算在内） */
+  pageCount: number
+}
+
+/**
+ * 整份报表的页面计划：普通页原样；开了「自动跨页」的表格按行数算出续页，紧接在它原来那一页后面。
+ * rowsInfo 里没有的表（还没取到数、或者不是表格）不跨页，原样显示。
+ */
+export function planReportPages(
+  described: DescribedItem[][], layout: ReportLayout, rowsInfo: Record<string, TableRowsInfo>
+): ReportPlan {
+  const content = contentSizeMm(layout)
+  const plans: PagePlan[] = []
+  const extraPages: number[] = []
+  let pageNumber = 0
+  described.forEach((items, index) => {
+    const own = ++pageNumber
+    const ranges: Record<number, [number, number]> = {}
+    const continuations: ContinuationPlan[] = []
+    const blocked: number[] = []
+    items.forEach((item, j) => {
+      if (!item.isTable || !item.pagination.enabled) return
+      const info = rowsInfo[`${index}.${j}`]
+      if (!info) return
+      const rowHeight = item.pagination.rowHeight
+      const plan = paginateTable({
+        contentHeight: content.height,
+        frameHeight: item.innerHeight,
+        frameExtra: item.frameExtra,
+        rowHeight,
+        headerRows: info.head,
+        totalRows: info.rows,
+        footerRows: info.footer
+      })
+      // 有数据却一段都分不出来：续页连表头都放不下
+      if (plan.segments.length === 0) blocked.push(j)
+      for (const s of plan.segments) {
+        if (s.page === 0) {
+          ranges[j] = [s.start, s.end]
+          continue
+        }
+        continuations.push({
+          itemIndex: j,
+          // 高度 = 表头 + 这一段的行 + 框自己的内边距和边框（与原元素同一个框）
+          rect: { x: item.rect.x, y: 0, width: item.rect.width, height: (info.head + s.end - s.start) * rowHeight + item.frameExtra },
+          range: [s.start, s.end],
+          pageNumber: ++pageNumber
+        })
+      }
+    })
+    plans.push({ index, ranges, continuations, pageNumber: own, blocked })
+    extraPages.push(continuations.length)
+  })
+  return { pages: plans, extraPages, pageCount: pageNumber }
 }
 
 // ---------- 设计器的工作副本 ----------
@@ -552,6 +801,8 @@ function toDesignItem(item: ReportItem, box: { width: number; height: number }):
     itemType: type,
     chartId: item.chartId || undefined,
     chartName: item.chartName,
+    // 图表类型要带过来：不带的话画布按柱图画，表格类型的元素就成了柱状图
+    chartType: item.chartType || undefined,
     panelId: item.panelId || undefined,
     panelName: item.panelName,
     textContent: item.textContent || '',

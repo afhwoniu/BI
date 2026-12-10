@@ -3,12 +3,13 @@
  * 报表自己的图表元素自己取数；面板引用交给 PanelViewer，由报表把筛选器的取值作为外部参数传给它。
  * 取数方式只有两种：登录态走图表查询接口，门户走发布令牌接口。页面通过 provide 把它和筛选器取值交给每个元素。
  */
-import { reactive, type ComputedRef, type InjectionKey } from 'vue'
+import { reactive, shallowReactive, type ComputedRef, type InjectionKey } from 'vue'
 import { ElMessage } from 'element-plus'
 import { queryChart, type ChartParam, type ChartQueryResult, type FilterCondition } from '@/api/chart'
 import type { ReportTableQuery } from '@/api/report'
 import type { FilterRole } from '@/api/panel'
 import { buildChartParams } from '@/utils/chartParams'
+import type { TableShape } from '@/components/chart/tableModel'
 
 export interface ChartQueryPayload {
   params: ChartParam[]
@@ -40,6 +41,20 @@ export interface ReportQueryContext {
   registerTable(record: TableQueryRecord): void
   /** 元素卸载：撤掉以这个路径开头的表 */
   unregisterTable(path: number[]): void
+
+  /** 表格元素取到数以后报上来的行数形状（键是元素路径，如 "0.2"）：页面层按它算长表格的续页 */
+  tableRows: Record<string, TableShape>
+  reportTableRows(path: number[], shape: TableShape | null): void
+  /** 图表元素取数的结果（键是元素路径）：同一张表的续页共用这一份，不重复查 */
+  results: Record<string, ElementResult>
+  reportElementResult(path: number[], state: ElementResult): void
+}
+
+/** 一个图表元素这次取数的结果：成功是 result，必填参数没给是 pending，失败是 failed */
+export interface ElementResult {
+  result: ChartQueryResult | null
+  pending: string[]
+  failed: boolean
 }
 
 export const REPORT_QUERY_KEY: InjectionKey<ReportQueryContext> = Symbol('report-query')
@@ -75,19 +90,38 @@ export function useReportQueries(
 ) {
   const tables = new Map<string, TableQueryRecord>()
   const keyOf = (path: number[]) => path.join('.')
+  /** 以这个路径开头的条目（自己，或面板引用里的子项）是不是该清了 */
+  const under = (key: string, prefix: string) => key === prefix || key.startsWith(`${prefix}.`)
+  // 只跟踪「哪个路径有值」：查询结果本身不做深层响应（一张表几千行，包成响应式对象只会变慢）
+  const tableRows = shallowReactive<Record<string, TableShape>>({})
+  const results = shallowReactive<Record<string, ElementResult>>({})
   const ctx: ReportQueryContext = reactive({
     query,
     roles,
     values,
     legacyFilters,
     version: 0,
+    tableRows,
+    results,
     registerTable: (record: TableQueryRecord) => { tables.set(keyOf(record.path), record) },
     unregisterTable: (path: number[]) => {
       const prefix = keyOf(path)
       for (const key of [...tables.keys()]) {
-        if (key === prefix || key.startsWith(`${prefix}.`)) tables.delete(key)
+        if (under(key, prefix)) tables.delete(key)
       }
-    }
+      for (const key of Object.keys(tableRows)) {
+        if (under(key, prefix)) delete tableRows[key]
+      }
+      for (const key of Object.keys(results)) {
+        if (under(key, prefix)) delete results[key]
+      }
+    },
+    reportTableRows: (path: number[], shape: TableShape | null) => {
+      const key = keyOf(path)
+      if (shape) tableRows[key] = shape
+      else delete tableRows[key]
+    },
+    reportElementResult: (path: number[], state: ElementResult) => { results[keyOf(path)] = state }
   }) as unknown as ReportQueryContext
 
   function bump() {

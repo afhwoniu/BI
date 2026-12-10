@@ -57,6 +57,8 @@
               <span class="rd-page-no">{{ i + 1 }}</span>
               <span class="rd-page-title">{{ p.title || '未命名页' }}</span>
               <span class="rd-page-count">{{ p.items.length }}</span>
+              <!-- 这一页有开了自动跨页的长表格：预览、打印时后面会多出续页 -->
+              <span v-if="plan.extraPages[i] > 0" class="rd-page-extra" :title="`长表格的续页：预览、打印时紧接在这一页后面`">续 {{ plan.extraPages[i] }} 页</span>
             </div>
           </div>
           <el-button class="rd-add-page" :icon="Plus" @click="addPage">新增页面</el-button>
@@ -107,13 +109,28 @@
                   @pointerdown="onPointerDown($event, item, 'move')"
                 >
                   <div class="design-element-body">
-                    <ReportElementBody :item="bodyOf(item)" :path="[pageIndex, j]" />
+                    <ReportElementBody
+                      :item="bodyOf(item)"
+                      :path="[pageIndex, j]"
+                      :row-height-mm="frameRows(j).rowHeightMm"
+                      :row-range="frameRows(j).rowRange"
+                    />
                   </div>
                 </div>
               </template>
 
+              <!-- 开了自动跨页的长表格：画布上只显示第一段，这里标出预览、打印时会续几页 -->
+              <div
+                v-for="note in continuationNotes"
+                :key="note.key"
+                class="design-continuation"
+                :class="{ 'is-warning': note.warning }"
+                :style="note.style"
+                :title="note.title"
+              >{{ note.text }}</div>
+
               <!-- 选中元素的手柄：盖在元素上面一层，不被元素自己的裁剪切掉 -->
-              <div v-if="selected" class="design-handles" :style="elementStyle(selected)">
+              <div v-if="selected" class="design-handles" :style="rectStyle(rectOf(selected))">
                 <span
                   v-for="h in RESIZE_HANDLES"
                   :key="h"
@@ -145,6 +162,8 @@
           :item="selected"
           :layout="layout"
           :filter-roles="filterRoles"
+          :continuation-pages="itemContinuations(selected)"
+          :blocked="isBlocked(selected)"
           @will-change="willChange($event, true)"
           @pick-chart="openPicker('replace', 'chart')"
           @pick-panel="openPicker('replace', 'panel')"
@@ -169,7 +188,7 @@
           <el-empty v-if="page.items.length === 0" description="这一页还是空的" :image-size="60" />
           <h4 class="rd-gap">报表</h4>
           <p class="rd-hint">
-            {{ PAPER_SIZES[layout.paper].label }} · {{ layout.orientation === 'landscape' ? '横向' : '纵向' }} · 共 {{ doc.pages.length }} 页<br />
+            {{ PAPER_SIZES[layout.paper].label }} · {{ layout.orientation === 'landscape' ? '横向' : '纵向' }} · 共 {{ plan.pageCount }} 页{{ plan.pageCount > doc.pages.length ? `（${doc.pages.length} 页 + 长表格的续页 ${plan.pageCount - doc.pages.length} 页）` : '' }}<br />
             版心 {{ content.width }} × {{ content.height }} 毫米
           </p>
           <el-button size="small" :icon="Setting" @click="settingsDialog = true">报表设置</el-button>
@@ -192,7 +211,7 @@
  * 左边管理页面、添加元素，右边改选中元素的属性。保存时整份报表一次落库（PUT /reports/{id}/document），
  * 页面的增删改排序、元素的挪动都在这一个请求里。
  */
-import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, provide, reactive, ref, watch } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
@@ -215,11 +234,13 @@ import PickListDialog, { type PickRow } from './components/PickListDialog.vue'
 import { REPORT_QUERY_KEY, queryChartInReport, useReportQueries } from './components/reportQuery'
 import { cloneJson, createHistory } from './history'
 import {
-  DEFAULT_LAYOUT, DEFAULT_ITEM_STYLE, PAPER_SIZES, RESIZE_HANDLES, applyResize, clampRect, contentSizeMm, defaultRect, fromDesignDocument, itemFrameStyle,
-  mm, newKey, pageSizeMm, pageVars, periodText, snapMove, snapResize, toDesignDocument,
+  DEFAULT_LAYOUT, DEFAULT_ITEM_STYLE, PAPER_SIZES, RESIZE_HANDLES, applyResize, clampRect, contentSizeMm, defaultRect,
+  describeDesignItem, fromDesignDocument, itemFrameStyle, mm, newKey, pageSizeMm, pageVars, periodText, planReportPages,
+  snapMove, snapResize, toDesignDocument,
   type DesignDocument, type DesignItem, type DesignItemType, type DesignPage, type Guide, type RectMm,
-  type ReportLayout, type ResizeHandle, type ReportItemStyle
+  type ReportLayout, type ResizeHandle, type ReportItemStyle, type TableRowsInfo
 } from './reportConfig'
+import type { TableShape } from '@/components/chart/tableModel'
 
 const route = useRoute()
 const router = useRouter()
@@ -374,11 +395,91 @@ watch(filterDialog, (open) => {
   }
 })
 
+// ---------- 长表格自动跨页：画布上的表格只显示第一段，元素上标出预览、打印时会续几页 ----------
+
+/**
+ * 各张表最近一次报上来的行数形状。画布上只有当前页的元素在取数，切页以后它们的行数就撤掉了，
+ * 所以另记一份（键带页面、元素、图表：换了图表的旧记录自然作废），别的页的续页数、总页数才算得出来。
+ * 没打开过的页、或者刚换了筛选还没重查的表，按上次记的算。
+ */
+const knownShapes = reactive<Record<string, TableShape>>({})
+watch(() => ({ ...ctx.tableRows }), (rows) => {
+  for (const [key, shape] of Object.entries(rows)) {
+    if (!shape) continue
+    const [p, j] = key.split('.')
+    const owner = doc.value?.pages[Number(p)]
+    const item = owner?.items[Number(j)]
+    if (owner && item) knownShapes[`${owner.key}/${item.key}:${item.chartId}`] = shape
+  }
+})
+
+const shapeKey = (page: DesignPage, item: DesignItem) => `${page.key}/${item.key}:${item.chartId}`
+
+/** 页面计划要的行数形状（按「页下标.元素下标」） */
+const shapesByPath = computed<Record<string, TableRowsInfo>>(() => {
+  const out: Record<string, TableRowsInfo> = {}
+  doc.value?.pages.forEach((p, i) => p.items.forEach((item, j) => {
+    const shape = knownShapes[shapeKey(p, item)]
+    if (shape) out[`${i}.${j}`] = shape
+  }))
+  return out
+})
+
+/** 整份报表的页面计划：每一页的表格显示第几行到第几行、后面有几个续页（与查看页同一个函数） */
+const plan = computed(() => (doc.value
+  ? planReportPages(doc.value.pages.map(p => p.items.map(item => describeDesignItem(item, layout.value))), layout.value, shapesByPath.value)
+  : { pages: [], extraPages: [] as number[], pageCount: 0 }))
+
+/** 画布上第 j 个元素进不进固定行高模式：开了自动跨页、并且算出了分段才进 */
+function frameRows(j: number): { rowHeightMm: number | null; rowRange: [number, number] | null } {
+  const current = page.value
+  const range = plan.value.pages[pageIndex.value]?.ranges[j]
+  const described = current ? describeDesignItem(current.items[j]!, layout.value) : null
+  return described && range ? { rowHeightMm: described.pagination.rowHeight, rowRange: range } : { rowHeightMm: null, rowRange: null }
+}
+
+/** 这个元素在预览、打印时会续几页 */
+function itemContinuations(item: DesignItem): number {
+  const j = page.value?.items.indexOf(item) ?? -1
+  return j < 0 ? 0 : (plan.value.pages[pageIndex.value]?.continuations.filter(c => c.itemIndex === j).length ?? 0)
+}
+
+/** 开了自动跨页却分不了段（续页放不下表头加一行） */
+function isBlocked(item: DesignItem): boolean {
+  const j = page.value?.items.indexOf(item) ?? -1
+  return j >= 0 && (plan.value.pages[pageIndex.value]?.blocked.includes(j) ?? false)
+}
+
+/** 画布上贴在长表格上的标注：续几页；或者提示分不了段 */
+const continuationNotes = computed(() => {
+  const current = page.value
+  const currentPlan = plan.value.pages[pageIndex.value]
+  if (!current || !currentPlan) return []
+  const notes: { key: string; text: string; title: string; warning: boolean; style: Record<string, string> }[] = []
+  current.items.forEach((item, j) => {
+    const count = currentPlan.continuations.filter(c => c.itemIndex === j).length
+    const blocked = currentPlan.blocked.includes(j)
+    if (count === 0 && !blocked) return
+    const r = rectOf(item)
+    // 标在元素上方；元素贴着版心顶边时改到框里，免得被纸边裁掉
+    const above = r.y >= 6
+    notes.push({
+      key: item.key,
+      text: blocked ? '表头放不下一页，没法自动跨页' : `预览/打印时自动续 ${count} 页`,
+      title: blocked ? '行高太大或者表头行数太多，一页的版心放不下表头加一行数据：把行高调小一点' : '画布上只显示放得下的前几行；预览、打印时其余的行接着排到后面的续页上，每页重复表头',
+      warning: blocked,
+      style: { left: mm(r.x), top: mm(above ? r.y : r.y + 1), ...(above ? { transform: 'translateY(-100%)', marginTop: '-1mm' } : {}) }
+    })
+  })
+  return notes
+})
+
 const canvasVars = computed(() => pageVars({
   reportName: doc.value?.name || '',
   layout: layout.value,
   pageNumber: pageIndex.value + 1,
-  pageCount: doc.value?.pages.length || 1,
+  // 总页数把长表格的续页算在内，和查看页、打印出来的一致
+  pageCount: plan.value.pageCount || 1,
   period: periodText(filterRoles.value, previewValues.value)
 }))
 
@@ -399,6 +500,8 @@ async function loadReport() {
       // 载入不算修改
       const loaded = toDesignDocument(res.data)
       withHold(() => { doc.value = loaded })
+      // 换了一份报表：上一份各张表的行数不能带过来
+      for (const key of Object.keys(knownShapes)) delete knownShapes[key]
       // 载入的内容就是撤销历史的起点，也是「上次保存」的内容
       history.reset({ doc: cloneJson(loaded), page: 0 })
       savedJson = JSON.stringify(loaded)
@@ -901,9 +1004,13 @@ function rectOf(item: DesignItem): RectMm {
   return drag.value?.key === item.key ? drag.value.preview : item.rect
 }
 
+/** 只有位置和尺寸：给盖在元素上面的手柄层用（带上元素自己的背景色会把内容盖住，一选中元素就变空白） */
+function rectStyle(r: RectMm): Record<string, string> {
+  return { left: mm(r.x), top: mm(r.y), width: mm(r.width), height: mm(r.height) }
+}
+
 function elementStyle(item: DesignItem): Record<string, string> {
-  const r = rectOf(item)
-  return { left: mm(r.x), top: mm(r.y), width: mm(r.width), height: mm(r.height), ...itemFrameStyle(item.style) }
+  return { ...rectStyle(rectOf(item)), ...itemFrameStyle(item.style) }
 }
 
 const sizeLabel = computed(() => {
@@ -1086,6 +1193,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
 .rd-page-no { width: 18px; text-align: center; font-weight: 600; flex-shrink: 0; }
 .rd-page-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rd-page-count { font-size: 12px; color: #c0c4cc; }
+.rd-page-extra { margin-left: auto; padding: 0 5px; border-radius: 3px; background: #fdf6ec; color: #e6a23c; font-size: 11px; line-height: 17px; }
 .rd-add-page { width: 100%; }
 .rd-page-tools { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
 .rd-library { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
@@ -1160,6 +1268,19 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
   white-space: nowrap;
   pointer-events: none;
 }
+/* 长表格自动跨页的标注：贴在表格上方，不挡拖动 */
+.design-continuation {
+  position: absolute;
+  z-index: 3;
+  padding: 0 1.2mm;
+  background: #e6a23c;
+  color: #fff;
+  font-size: 8pt;
+  line-height: 4.4mm;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.design-continuation.is-warning { background: #f56c6c; }
 .design-empty {
   position: absolute;
   left: 50%; top: 50%;

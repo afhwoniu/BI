@@ -10,8 +10,9 @@ import type { ReportItemRender } from '@/api/report'
 import ChartRenderer from '@/components/chart/ChartRenderer.vue'
 import PanelViewer from '@/components/panel/PanelViewer.vue'
 import { safeHtml } from '@/utils/safeHtml'
+import { tableShape } from '@/components/chart/tableModel'
 import { parseItemStyle, parseReportItemBindings, imageSourceOf } from '@/views/report/reportConfig'
-import { REPORT_QUERY_KEY, roleParamsOf } from './reportQuery'
+import { REPORT_QUERY_KEY, roleParamsOf, type ElementResult } from './reportQuery'
 
 /** 元素里与显示、取数有关的字段 */
 export type ReportItemBodyItem = Pick<ReportItemRender,
@@ -24,9 +25,20 @@ const props = withDefaults(defineProps<{
   /** 发布令牌（门户报表页用）：面板引用走令牌接口取数 */
   token?: string
   accessPassword?: string
+  /**
+   * 长表格自动跨页：固定行高（毫米），只显示表体的第几行到第几行。
+   * 两个都给了，表格才进固定行高模式（框内不滚动）
+   */
+  rowHeightMm?: number | null
+  rowRange?: [number, number] | null
+  /** 续页上的那一份：不取数，直接用同一个路径的元素取回来的结果（数据只查一次） */
+  shareResult?: boolean
 }>(), {
   token: '',
-  accessPassword: ''
+  accessPassword: '',
+  rowHeightMm: null,
+  rowRange: null,
+  shareResult: false
 })
 
 const ctx = inject(REPORT_QUERY_KEY, null)
@@ -39,11 +51,16 @@ const isTable = computed(() => String(props.item.chartType) === 'table')
 
 // ---------- 图表元素 ----------
 
-const result = ref<ChartQueryResult | null>(null)
+const EMPTY: ElementResult = { result: null, pending: [], failed: false }
+/** 自己取数的结果 */
+const own = ref<ElementResult>({ ...EMPTY })
+/** 续页上的那一份读同一个路径的结果 */
+const state = computed<ElementResult>(() => (props.shareResult ? (ctx?.results[props.path.join('.')] ?? EMPTY) : own.value))
+const result = computed<ChartQueryResult | null>(() => state.value.result)
 /** 必填参数没给：服务端没有查询 */
-const pending = ref<string[]>([])
+const pending = computed<string[]>(() => state.value.pending)
 /** 请求失败（没有权限、数据集坏了等） */
-const failed = ref(false)
+const failed = computed(() => state.value.failed)
 let fetchSeq = 0
 
 /** 优先用查询返回的定义（服务端归一化过），没取到数之前用元素自带的 */
@@ -54,35 +71,41 @@ const spec = computed<any | null>(() => {
 })
 
 async function fetchChart() {
-  if (!isChart.value || !ctx) return
+  if (!isChart.value || !ctx || props.shareResult) return
   const chartId = props.item.chartId!
   const seq = ++fetchSeq
   const payload = { params: roleParamsOf(ctx, bindings.value), filters: [...ctx.legacyFilters] }
   // 表格先登记：即使这次取数失败，导出时也要用同一套参数；不再是表格的（换了图）就撤掉
   if (isTable.value) ctx.registerTable({ path: props.path, chartId, ...payload })
   else ctx.unregisterTable(props.path)
+  const settle = (next: ElementResult) => {
+    if (seq !== fetchSeq) return
+    own.value = next
+    ctx.reportElementResult(props.path, next)
+  }
   try {
     const data = await ctx.query(chartId, payload)
-    if (seq !== fetchSeq) return
-    failed.value = false
-    if (data?.pendingParams?.length) {
-      pending.value = data.pendingParams
-      result.value = null
-    } else {
-      result.value = data
-      pending.value = []
-    }
+    if (data?.pendingParams?.length) settle({ result: null, pending: data.pendingParams, failed: false })
+    else settle({ result: data ?? null, pending: [], failed: false })
   } catch {
-    if (seq !== fetchSeq) return
-    failed.value = true
-    result.value = null
+    settle({ result: null, pending: [], failed: true })
   }
 }
 
 // 筛选器取值应用了、换了一张图、绑定改了：重查
 watch(() => [ctx?.version, props.item.chartId, props.item.configJson], fetchChart, { immediate: true })
 
-onBeforeUnmount(() => ctx?.unregisterTable(props.path))
+/** 这张表画出来有多少行、表头几行：报给页面层，长表格按它算续页（不是表格、或者还没取到数，就报空）。
+ *  续页上的那几份不报：路径是同一个，主人（原页上的那个元素）报过了 */
+const shape = computed(() => (isChart.value && isTable.value ? tableShape(result.value, spec.value) : null))
+watch(shape, (value) => {
+  if (!props.shareResult) ctx?.reportTableRows(props.path, value)
+}, { immediate: true })
+
+onBeforeUnmount(() => {
+  // 续页上的那一份不是这个路径的主人：元素还在，登记的导出参数和行数要留着
+  if (!props.shareResult) ctx?.unregisterTable(props.path)
+})
 
 // ---------- 面板引用 ----------
 
@@ -115,7 +138,16 @@ const textStyle = computed(() => ({
     <template v-if="isChart">
       <div v-if="pending.length" class="re-state">请选择{{ pending.join('、') }}后再查看</div>
       <div v-else-if="failed" class="re-state">图表取数失败</div>
-      <ChartRenderer v-else :type="item.chartType || 'bar'" :result="result" :spec="spec" height="100%" />
+      <ChartRenderer
+        v-else
+        :type="item.chartType || 'bar'"
+        :result="result"
+        :spec="spec"
+        :row-height-mm="rowHeightMm"
+        :row-range="rowRange"
+        :font-size-pt="style.fontSize"
+        height="100%"
+      />
     </template>
 
     <PanelViewer

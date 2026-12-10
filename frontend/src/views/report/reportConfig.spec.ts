@@ -216,7 +216,7 @@ describe('设计器的工作副本', () => {
       {
         id: 11, title: '概况', sortOrder: 0, configJson: '{}',
         items: [
-          { id: 21, itemType: 'chart', chartId: 5, chartName: '门诊人次', layoutJson: '{"unit":"mm","x":10,"y":20,"width":120,"height":70}', styleJson: '{"borderWidth":1}', sortOrder: 0, configJson: '{"bindings":{"fr_1":"visit_time"}}' },
+          { id: 21, itemType: 'chart', chartId: 5, chartName: '门诊人次', chartType: 'table', layoutJson: '{"unit":"mm","x":10,"y":20,"width":120,"height":70}', styleJson: '{"borderWidth":1}', sortOrder: 0, configJson: '{"bindings":{"fr_1":"visit_time"}}' },
           { id: 22, itemType: 'image', imageUrl: '/old.png', layoutJson: '{"x":960,"y":100,"width":300,"height":200}', styleJson: '{}', sortOrder: 1 },
           { id: 23, itemType: 'shape', layoutJson: '{"x":0,"y":0,"width":10,"height":10}', styleJson: '{}', sortOrder: 2 }
         ]
@@ -235,6 +235,8 @@ describe('设计器的工作副本', () => {
     expect(chart).toMatchObject({ id: 21, key: 'item-21', itemType: 'chart', chartId: 5, rect: { x: 10, y: 20, width: 120, height: 70 } })
     expect(chart!.config).toEqual({ bindings: { fr_1: 'visit_time' } })
     expect(chart!.style.borderWidth).toBe(1)
+    // 图表类型也带过来：服务端给的是表格就是表格（不带的话画布上会按柱图画）
+    expect(chart!.chartType).toBe('table')
     // 旧像素：x 960 像素换算成 192 毫米，宽度 300 像素换算成 60 毫米；越界的部分收进版心
     expect(image!.rect).toEqual({ x: 192, y: 20, width: 60, height: 40 })
     expect(toDesignDocument({ ...detail, configJson: '{}' }).pages[0].items[1]!.rect.x).toBe(120)

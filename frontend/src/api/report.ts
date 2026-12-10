@@ -44,6 +44,8 @@ export interface ReportItem {
   itemType: 'chart' | 'panel' | 'text' | 'image' | 'shape'
   chartId?: number
   chartName?: string
+  /** 图表元素：图表当前的类型（服务端按图表自己的类型带出来；表格、柱图……决定这个元素怎么画） */
+  chartType?: string
   panelId?: number
   panelName?: string
   textContent?: string

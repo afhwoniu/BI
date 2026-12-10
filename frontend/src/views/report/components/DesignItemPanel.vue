@@ -10,14 +10,19 @@ import { getChartDetail } from '@/api/chart'
 import { getDatasetDetail, type DatasetField } from '@/api/dataset'
 import RichTextEditor from './RichTextEditor.vue'
 import {
-  MIN_ITEM_WIDTH, MIN_ITEM_HEIGHT, clampRect, contentSizeMm, isInlineImage,
-  type DesignItem, type ReportFilterRole, type ReportLayout
+  MIN_ITEM_WIDTH, MIN_ITEM_HEIGHT, MIN_TABLE_ROW_HEIGHT, MAX_TABLE_ROW_HEIGHT, clampRect, contentSizeMm, isInlineImage,
+  tablePaginationOf, withTablePagination,
+  type DesignItem, type ReportFilterRole, type ReportLayout, type TablePagination
 } from '@/views/report/reportConfig'
 
 const props = defineProps<{
   item: DesignItem
   layout: ReportLayout
   filterRoles: ReportFilterRole[]
+  /** 这张长表格预览、打印时会续几页（按当前取到的数据算） */
+  continuationPages?: number
+  /** 开了自动跨页却分不了段（续页放不下表头加一行） */
+  blocked?: boolean
 }>()
 const emit = defineEmits<{
   /** 改元素之前先说一声这一步叫什么：设计器用它给撤销记录起名 */
@@ -157,6 +162,22 @@ function setImageUrl(url: string) {
 }
 
 const usesInlineImage = computed(() => String(props.item.config?.src || '').startsWith(INLINE_SRC))
+
+// ---------- 长表格自动跨页（表格类型的图表元素，存 configJson.autoPaginate） ----------
+
+const isTable = computed(() => props.item.itemType === 'chart' && String(props.item.chartType) === 'table')
+const pagination = computed<TablePagination>(() => tablePaginationOf(props.item.config))
+
+function setPagination(next: TablePagination) {
+  if (next.enabled === pagination.value.enabled && next.rowHeight === pagination.value.rowHeight) return
+  emit('will-change', '修改自动跨页')
+  props.item.config = withTablePagination(props.item.config, next)
+}
+
+function setRowHeight(value: number | undefined) {
+  if (value === undefined || value === null || Number.isNaN(value)) return
+  setPagination({ ...pagination.value, rowHeight: value })
+}
 </script>
 
 <template>
@@ -224,6 +245,36 @@ const usesInlineImage = computed(() => String(props.item.config?.src || '').star
         </el-form-item>
         <p v-if="item.itemType === 'panel' && filterRoles.length" class="ip-hint">面板里各张图的数据集可能不同：填了字段名就对面板里所有图生效，不填则各图按自己的数据集匹配。</p>
         <p v-else-if="filterRoles.length" class="ip-hint">时间、机构、科室这类标准角色不绑定也能按数据集的参数字段映射自动匹配；绑定后以绑定为准。</p>
+      </template>
+
+      <template v-if="isTable">
+        <el-divider content-position="left">长表格跨页</el-divider>
+        <el-form-item label="自动跨页">
+          <el-switch :model-value="pagination.enabled" @update:model-value="(v: string | number | boolean) => setPagination({ ...pagination, enabled: !!v })" />
+        </el-form-item>
+        <el-form-item v-if="pagination.enabled" label="行高">
+          <el-input-number
+            :model-value="pagination.rowHeight"
+            :min="MIN_TABLE_ROW_HEIGHT"
+            :max="MAX_TABLE_ROW_HEIGHT"
+            :step="0.5"
+            :precision="1"
+            controls-position="right"
+            style="width: 90px"
+            @update:model-value="setRowHeight"
+          />
+          <span class="ip-unit">毫米</span>
+        </el-form-item>
+        <p v-if="!pagination.enabled" class="ip-hint">
+          行数多的表可以打开：这张表在框里只显示放得下的前几行，其余的行接到后面的续页上，每页重复表头。预览和打印时生效。
+        </p>
+        <p v-else-if="blocked" class="ip-hint">
+          行高太大或者表头行数太多，一页放不下表头加一行数据，没法自动跨页。把行高调小一点。
+        </p>
+        <p v-else-if="continuationPages" class="ip-hint">
+          按当前的数据，预览、打印时这张表后面会续 {{ continuationPages }} 页。行高越小，每页放的行越多。
+        </p>
+        <p v-else class="ip-hint">当前的数据在框里放得下，不会续页。</p>
       </template>
 
       <template v-if="item.itemType === 'text'">

@@ -7,7 +7,7 @@
 import { computed, getCurrentInstance } from 'vue'
 import type { ChartQueryResult, ChartTableColumn, ChartTableResult } from '@/api/chart'
 import { cellText, formatMeasure, numOf } from './chartFormat'
-import { alignOf, applyColumnSettings, bodyRows, headerRows, type BodyCell, type BodyRow } from './tableModel'
+import { alignOf, applyColumnSettings, bodyRows, headerRows, sliceBodyRows, tableFontSizePt, type BodyCell, type BodyRow } from './tableModel'
 import { decorateCells, type CellDecoration } from './tableRules'
 
 const props = withDefaults(defineProps<{
@@ -15,9 +15,21 @@ const props = withDefaults(defineProps<{
   /** 图表定义 v2（读取 spec.table 的列设置、条件格式、斑马纹） */
   spec?: any | null
   dark?: boolean
+  /**
+   * 固定行高（毫米）和行区间，报表里长表格自动跨页用。两个都给了才是固定行高模式：
+   * 每一行（含表头）都是这个高度、框内不滚动，只画表体的第 start 行到第 end 行（不含末尾）。
+   * 固定行高是关键——算出来的分页位置和画出来的必须一致。
+   */
+  rowHeightMm?: number | null
+  rowRange?: [number, number] | null
+  /** 字号（磅）：报表元素上设的字号，行高放不下时自动压小 */
+  fontSizePt?: number | null
 }>(), {
   spec: null,
-  dark: false
+  dark: false,
+  rowHeightMm: null,
+  rowRange: null,
+  fontSizePt: null
 })
 
 const emit = defineEmits<{
@@ -35,6 +47,16 @@ const head = computed(() => headerRows(visible.value))
 const zebra = computed(() => tableSpec.value?.zebra ?? table.value?.zebra ?? false)
 const rows = computed<BodyRow[]>(() => (table.value ? bodyRows(table.value, columns.value, zebra.value) : []))
 const decorations = computed(() => decorateCells(table.value, columns.value, tableSpec.value?.rules, props.dark))
+
+// ---------- 固定行高（报表长表格跨页）----------
+
+const fixedRows = computed(() => !!props.rowRange && (props.rowHeightMm ?? 0) > 0)
+const shownRows = computed<BodyRow[]>(() => (fixedRows.value ? sliceBodyRows(rows.value, props.rowRange![0], props.rowRange![1]) : rows.value))
+/** 行高放得下的字号（磅）：元素上设的字号太大时压到放得下为止，行高才守得住 */
+const fixedFontSize = computed(() => (fixedRows.value && props.fontSizePt ? tableFontSizePt(props.fontSizePt, props.rowHeightMm!) : null))
+const fixedStyle = computed(() => (fixedRows.value
+  ? { '--tc-row-h': `${Math.round(props.rowHeightMm! * 10) / 10}mm`, fontSize: fixedFontSize.value ? `${fixedFontSize.value}pt` : undefined }
+  : undefined))
 
 const mode = computed(() => table.value?.mode || 'matrix')
 // 指定了列宽时按固定布局排，列宽才生效
@@ -54,6 +76,15 @@ const legacy = computed(() => {
       ? { cells: ['合计', ...series.map(s => s.data.reduce((acc: number, b: any) => acc + (Number(b) || 0), 0))], isTotal: true }
       : null
   }
+})
+
+/** 简单表在固定行高模式下同样只画自己那一段（合计行在这一段的末尾） */
+const legacyShown = computed(() => {
+  const l = legacy.value
+  if (!l) return null
+  if (!fixedRows.value) return { rows: l.rows, total: l.total }
+  const all = [...l.rows, ...(l.total ? [l.total] : [])].slice(props.rowRange![0], props.rowRange![1])
+  return { rows: all.filter(r => !r.isTotal), total: all.find(r => r.isTotal) ?? null }
 })
 
 function legacyText(v: any, i: number): string {
@@ -99,7 +130,7 @@ function onRowClick(row: BodyRow) {
 </script>
 
 <template>
-  <div class="table-chart" :class="[`mode-${mode}`, { 'is-dark': dark, 'is-fixed': fixedLayout, 'is-clickable': clickable }]">
+  <div class="table-chart" :class="[`mode-${mode}`, { 'is-dark': dark, 'is-fixed': fixedLayout, 'is-clickable': clickable, 'is-fixed-rows': fixedRows }]" :style="fixedStyle">
     <table v-if="table" class="tc">
       <colgroup>
         <col v-for="(c, i) in visible" :key="`${i}:${c.key}`" :style="c.width && c.width > 0 ? { width: c.width + 'px' } : undefined">
@@ -115,7 +146,7 @@ function onRowClick(row: BodyRow) {
         </tr>
       </thead>
       <tbody>
-        <tr v-for="r in rows" :key="r.index" :class="[`kind-${r.kind}`, { 'is-zebra': r.zebra }]" @click="onRowClick(r)">
+        <tr v-for="r in shownRows" :key="r.index" :class="[`kind-${r.kind}`, { 'is-zebra': r.zebra }]" @click="onRowClick(r)">
           <td v-for="c in r.cells" :key="c.cell.col"
               class="tc-cell" :class="cellClass(c)" :style="cellStyle(c)"
               :colspan="c.colSpan > 1 ? c.colSpan : undefined" :rowspan="c.rowSpan > 1 ? c.rowSpan : undefined"
@@ -126,23 +157,24 @@ function onRowClick(row: BodyRow) {
       </tbody>
     </table>
 
-    <table v-else-if="legacy" class="tc">
+    <table v-else-if="legacyShown" class="tc">
       <thead>
-        <tr><th v-for="(h, i) in legacy.head" :key="i" class="tc-cell" :class="i === 0 ? 'ta-left' : 'ta-right'">{{ h }}</th></tr>
+        <tr><th v-for="(h, i) in legacy!.head" :key="i" class="tc-cell" :class="i === 0 ? 'ta-left' : 'ta-right'">{{ h }}</th></tr>
       </thead>
       <tbody>
-        <tr v-for="(row, i) in legacy.rows" :key="i">
+        <tr v-for="(row, i) in legacyShown.rows" :key="i">
           <td v-for="(v, j) in row.cells" :key="j" class="tc-cell" :class="j === 0 ? 'ta-left is-dim' : 'ta-right is-num'">{{ legacyText(v, j) }}</td>
         </tr>
-        <tr v-if="legacy.total" class="kind-total">
-          <td v-for="(v, j) in legacy.total.cells" :key="j" class="tc-cell" :class="j === 0 ? 'ta-left' : 'ta-right is-num'">{{ legacyText(v, j) }}</td>
+        <tr v-if="legacyShown.total" class="kind-total">
+          <td v-for="(v, j) in legacyShown.total.cells" :key="j" class="tc-cell" :class="j === 0 ? 'ta-left' : 'ta-right is-num'">{{ legacyText(v, j) }}</td>
         </tr>
       </tbody>
     </table>
 
     <div v-else class="tc-empty">暂无数据</div>
 
-    <div v-if="table?.notice" class="tc-notice">{{ table.notice }}</div>
+    <!-- 固定行高时框里只放得下行，说明文字会被裁掉，不在这里显示 -->
+    <div v-if="table?.notice && !fixedRows" class="tc-notice">{{ table.notice }}</div>
   </div>
 </template>
 
@@ -255,6 +287,23 @@ function onRowClick(row: BodyRow) {
   tbody tr:last-child > .tc-cell { border-bottom: 1px solid var(--tc-line); }
 }
 
+// 固定行高（报表长表格跨页）：每一行都是行高那么高，框内不滚动；文字放不下时省略
+.table-chart.is-fixed-rows {
+  overflow: hidden;
+  .tc-cell {
+    padding: 0 6px;
+    line-height: 1;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    vertical-align: middle;
+  }
+  // 高度设在单元格上（含边框）；一行文字在行高里放得下，行高才是准的
+  thead th,
+  tbody tr > .tc-cell { height: var(--tc-row-h); }
+  // 不滚动，表头不用吸顶
+  thead th { position: static; }
+}
 // 基本表-分体：表头与表体之间留一条间距，不要外框和竖线，只留横向分隔线
 .table-chart.mode-split {
   // 浅色卡片是白底：表头用白色，看起来就是透明的，吸顶时又能挡住下面滚过的行
@@ -266,6 +315,8 @@ function onRowClick(row: BodyRow) {
     tbody tr:last-child > .tc-cell { border-bottom: 2px solid var(--tc-rule); }
   }
 }
+// 固定行高时不要这条间距：行高就守不住了
+.table-chart.is-fixed-rows.mode-split .tc tbody tr:first-child > .tc-cell { padding-top: 0; }
 
 .tc-empty {
   display: flex;
