@@ -37,8 +37,8 @@
     />
   </div>
 
-  <!-- 图表：卡片 + 渲染器 -->
-  <div v-else-if="objectType === 'chart'" class="pc-chart" :class="{ 'pc-chart--embedded': embedded }">
+  <!-- 图表：卡片 + 渲染器（令牌模式要等页面把内容取回来，见下方 loadIfReady） -->
+  <div v-else-if="objectType === 'chart' && (mode === 'login' || contentData)" class="pc-chart" :class="{ 'pc-chart--embedded': embedded }">
     <el-card>
       <template #header>{{ chartName }}</template>
       <ChartRenderer :type="chartType || 'bar'" :result="chartResult" :spec="chartSpec" :height="380" />
@@ -59,7 +59,7 @@
  * - 其余（没登录 / 没权限 / 设了密码）→ 发布令牌接口（token 即授权，设了密码的先输过密码）
  * 访问密码的输错重试由页面（Portal / PortalView）负责：它先调 viewByToken，成功才把内容传进来。
  */
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Printer, RefreshRight } from '@element-plus/icons-vue'
@@ -243,15 +243,22 @@ async function loadChart() {
   }
 }
 
-onMounted(() => {
+/**
+ * 什么时候去取数。门户菜单页是先挂载组件、再异步取内容（viewByToken），令牌模式下
+ * contentData 一开始是 null——不能只在挂载时取一次，要等这些入参就绪了才取、变了就重取
+ * （分享链接页是取完才渲染，以前没暴露这个问题；匿名打开门户里的单图表子项就是空的）。
+ */
+function loadIfReady() {
+  if (props.mode === 'token' && !props.contentData) return
   if (props.objectType === 'report') loadReport()
   else if (props.objectType === 'chart') loadChart()
-})
+}
 
-watch(contentKey, () => {
-  if (props.objectType === 'report') loadReport()
-  else if (props.objectType === 'chart') loadChart()
-})
+watch(
+  () => [props.mode, props.objectType, props.token, props.accessPassword, props.contentData, props.objectId],
+  () => loadIfReady(),
+  { immediate: true }
+)
 </script>
 
 <style scoped>
