@@ -1,3 +1,4 @@
+using Bi.Application.Charts;
 using Bi.Application.Permissions;
 using Bi.Application.Sql;
 using Bi.Domain.Entities;
@@ -48,7 +49,7 @@ public sealed class ParamOptionsResolver(
 
         var options = cfg.Source switch
         {
-            "orgTree" => await OrgTreeOptionsAsync(cfg, parentValues, ct),
+            "orgTree" => await OrgTreeOptionsAsync(cfg, def.Role, parentValues, ct),
             "datasetField" or "datasetColumns" => await DatasetOptionsAsync(cfg, parentValues, userId, requirePublicOptions, ct),
             _ => cfg.Options.Select(o => new ParamOption(o.Value, string.IsNullOrWhiteSpace(o.Label) ? o.Value : o.Label)).ToList(),
         };
@@ -57,12 +58,23 @@ public sealed class ParamOptionsResolver(
         return options;
     }
 
-    /// <summary>组织机构树：只返回启用的节点（编号 + 名称）。配置了级联父参数时，只返回父节点们（含下级）的子节点</summary>
+    /// <summary>
+    /// 组织机构树来源：只返回启用节点。
+    /// 机构角色（院区）只列顶级节点；科室角色配置了级联父参数时列所选节点（含下级）的直接子节点，
+    /// 没配置级联时列全部科室类型的节点——否则院区下拉里混着科室、选了科室节点翻译成业务取值就对不上。
+    /// </summary>
     private async Task<List<ParamOption>> OrgTreeOptionsAsync(
-        ParamOptionsConfig cfg, IReadOnlyDictionary<string, List<string>>? parentValues, CancellationToken ct)
+        ParamOptionsConfig cfg, string role, IReadOnlyDictionary<string, List<string>>? parentValues, CancellationToken ct)
     {
-        var orgs = await db.Orgs.AsNoTracking()
-            .Where(o => o.IsEnabled)
+        var query = db.Orgs.AsNoTracking().Where(o => o.IsEnabled);
+        if (role is "org" or "dept")
+        {
+            // 院区：顶级节点；科室：科室类型的节点（级联过滤在下面做）
+            query = role == "org"
+                ? query.Where(o => o.ParentId == 0)
+                : query.Where(o => o.OrgType == "dept");
+        }
+        var orgs = await query
             .OrderBy(o => o.SortOrder).ThenBy(o => o.Id)
             .Select(o => new { o.Id, o.OrgName, o.ParentId })
             .ToListAsync(ct);
@@ -123,8 +135,10 @@ public sealed class ParamOptionsResolver(
             }
         }
 
-        // 级联：父参数取值绑定到值域数据集声明的 SQL 参数（默认值兜底、没有绑 NULL）
-        var bound = DatasetSqlParamDef.Bind(dataset.SqlParams, parentValues);
+        // 级联：父参数取值绑定到值域数据集声明的 SQL 参数（默认值兜底、没有绑 NULL）。
+        // org/dept 角色的父参数传的是组织节点ID，SQL 里要的是业务取值——先翻译（节点含下级的业务取值并集，没配业务取值回退节点名称）
+        var translatedParents = await TranslateParentValuesAsync(parentValues, ct);
+        var bound = DatasetSqlParamDef.Bind(dataset.SqlParams, translatedParents);
         if (bound != null) parameters.AddRange(bound);
 
         var valueField = cfg.ValueField!.Trim();
@@ -180,5 +194,57 @@ public sealed class ParamOptionsResolver(
         // 规则文本可能很长：哈希一下当键
         var bytes = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text));
         return Convert.ToHexString(bytes)[..24];
+    }
+
+    /// <summary>
+    /// 级联父取值的翻译：org/dept 角色的父参数（院区/科室）在筛选栏里选的是组织节点ID，
+    /// 值域 SQL 里要的是业务取值——把节点ID（含下级）翻译成业务取值的并集；
+    /// 节点没配业务取值时回退节点名称（测试/演示数据常见）；非数字取值原样保留（点击联动传类目值的场景）。
+    /// </summary>
+    private async Task<Dictionary<string, List<string>>> TranslateParentValuesAsync(
+        IReadOnlyDictionary<string, List<string>>? parentValues, CancellationToken ct)
+    {
+        var result = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        if (parentValues == null || parentValues.Count == 0) return result;
+
+        // 哪些父参数是 org/dept 角色
+        var codes = parentValues.Keys.ToList();
+        var parentDefs = await db.ParamDefs.AsNoTracking()
+            .Where(d => codes.Contains(d.Code))
+            .ToDictionaryAsync(d => d.Code, d => d, ct);
+
+        List<DataPermissionService.OrgInput>? orgs = null;
+        foreach (var (code, values) in parentValues)
+        {
+            var role = parentDefs.TryGetValue(code, out var def) ? def.Role : null;
+            var nodeIds = values
+                .Where(v => long.TryParse(v, out var id) && id > 0)
+                .Select(v => long.Parse(v))
+                .ToList();
+            var directValues = values.Where(v => !long.TryParse(v, out _)).ToList();
+
+            if (role is not ("org" or "dept") || nodeIds.Count == 0)
+            {
+                if (directValues.Count > 0) result[code] = directValues;
+                continue;
+            }
+
+            orgs ??= await db.Orgs.AsNoTracking()
+                .Select(o => new DataPermissionService.OrgInput(o.Id, o.ParentId, o.DataValues))
+                .ToListAsync(ct);
+
+            var (translated, _, noValues) = ChartParamCore.TranslateOrgValues(nodeIds, orgs);
+            if (translated.Count == 0)
+            {
+                // 选中节点（含下级）都没配业务取值：回退节点名称（测试/演示数据常见）
+                translated = await db.Orgs.AsNoTracking()
+                    .Where(o => noValues.Contains(o.Id))
+                    .Select(o => o.OrgName)
+                    .ToListAsync(ct);
+            }
+            var merged = translated.Concat(directValues).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            if (merged.Count > 0) result[code] = merged;
+        }
+        return result;
     }
 }

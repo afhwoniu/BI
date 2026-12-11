@@ -189,6 +189,14 @@ async function loadOptions(p: ParamDef) {
   finally { loadingCode.value = '' }
 }
 
+// 带着取值打开页面（收藏/转发的链接）：预加载有值参数的选项，下拉回显显示名称而不是节点ID
+watch(() => props.params, () => {
+  for (const p of props.params) {
+    const v = props.modelValue[p.code]
+    if (Array.isArray(v) ? v.length : v) loadOptions(p)
+  }
+}, { immediate: true, deep: false })
+
 // 级联：院区取值变了，科室的选项缓存作废（下次展开按新院区取）
 watch(() => JSON.stringify(props.modelValue), (next, prev) => {
   if (next === prev) return
