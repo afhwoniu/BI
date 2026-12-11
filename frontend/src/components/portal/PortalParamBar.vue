@@ -49,9 +49,9 @@
             @update:model-value="(v: any) => setValue(p.code, v)"
             @change="emitApply"
             @visible-change="(visible: boolean) => visible && loadOptions(p)"
-            @focus="options.length || loadOptions(p)"
+            @focus="optionsFor(p).length || loadOptions(p)"
           >
-            <el-option v-for="opt in options" :key="opt.value" :label="opt.label" :value="opt.value" />
+            <el-option v-for="opt in optionsFor(p)" :key="opt.value" :label="opt.label" :value="opt.value" />
           </el-select>
         </div>
 
@@ -106,7 +106,7 @@ const shortcuts = dateRangeShortcuts().filter(s => ['今日', '本月', '上月'
 
 const mobileOpen = ref(false)
 const loadingCode = ref('')
-/** 下拉选项（按参数编码缓存；院区/科室共用一个列表来源——都来自组织树，科室由级联参数在服务端过滤） */
+/** 下拉选项：每个参数各自一份缓存（键 = 参数编码），院区/科室/医生互不混用 */
 const optionsCache = ref<Map<string, ParamOption[]>>(new Map())
 
 const activeCount = computed(() => props.params.filter(p => {
@@ -114,14 +114,14 @@ const activeCount = computed(() => props.params.filter(p => {
   return Array.isArray(v) ? v.length > 0 : v !== undefined && v !== null && v !== ''
 }).length)
 
-const options = computed(() => {
-  // 组织树来源的参数共用同一棵树（科室的过滤由级联参数在服务端做）
-  for (const p of props.params) {
-    const cached = optionsCache.value.get(p.code)
-    if (cached) return cached
+/** 某个参数当前的选项：数据集/组织树来源从缓存取；固定列表直接用配置 */
+function optionsFor(p: ParamDef): ParamOption[] {
+  const src = p.options?.source
+  if (src === 'orgTree' || src === 'datasetField' || src === 'datasetColumns') {
+    return optionsCache.value.get(p.code) || []
   }
-  return []
-})
+  return (p.options?.options || []).map(o => ({ value: o.value, label: o.label || o.value }))
+}
 
 /** 当前命中的快捷项文字（地址里的区间正好等于某快捷项时高亮） */
 const activeShortcut = computed(() => {
