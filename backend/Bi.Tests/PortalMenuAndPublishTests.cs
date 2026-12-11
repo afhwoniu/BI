@@ -46,6 +46,22 @@ public class PortalMenuAndPublishTests
             => Task.FromResult(new List<DataPermissionFilter>());
     }
 
+    /// <summary>固定的功能权限：给什么码有什么码（校验发布/挂菜单的人自己的查看权限用）</summary>
+    private sealed class StubPerm : IPermissionService
+    {
+        private readonly string[] _permissions;
+        public StubPerm(params string[] permissions) => _permissions = permissions;
+
+        public Task<UserPermissionSnapshot> GetAsync(long userId, CancellationToken ct = default)
+            => Task.FromResult(new UserPermissionSnapshot
+            {
+                UserId = userId,
+                Exists = true,
+                IsEnabled = true,
+                Permissions = _permissions.ToList()
+            });
+    }
+
     private static TestBiDbContext CreateDb()
     {
         var options = new DbContextOptionsBuilder<BiDbContext>()
@@ -71,14 +87,14 @@ public class PortalMenuAndPublishTests
         };
     }
 
-    private static PublishController CreatePublish(BiDbContext db, long userId = 1)
+    private static PublishController CreatePublish(BiDbContext db, long userId = 1, IPermissionService? perm = null)
     {
         var http = new DefaultHttpContext();
         http.User = new ClaimsPrincipal(new ClaimsIdentity(new[]
         {
             new Claim(ClaimTypes.NameIdentifier, userId.ToString())
         }, "TestAuth"));
-        return new PublishController(db)
+        return new PublishController(db, perm ?? new StubPerm("*"))
         {
             ControllerContext = new ControllerContext { HttpContext = http }
         };
@@ -101,11 +117,16 @@ public class PortalMenuAndPublishTests
         db.Roles.AddRange(roleA, roleB);
         await db.SaveChangesAsync();
 
-        var pubPublic = new BiPublish { Title = "公开看板", ObjectType = "panel", ObjectId = 1, AccessScope = "public", AccessToken = "tok_pub", IsEnabled = true, PublishedBy = 99 };
-        var pubRoleA = new BiPublish { Title = "科室A内部", ObjectType = "panel", ObjectId = 2, AccessScope = "role", AllowedRoles = $"[{roleA.Id}]", AccessToken = "tok_ra", IsEnabled = true, PublishedBy = 99 };
-        var pubRoleB = new BiPublish { Title = "科室B内部", ObjectType = "panel", ObjectId = 3, AccessScope = "role", AllowedRoles = $"[{roleB.Id}]", AccessToken = "tok_rb", IsEnabled = true, PublishedBy = 99 };
-        var pubDisabled = new BiPublish { Title = "已停用公开", ObjectType = "panel", ObjectId = 4, AccessScope = "public", AccessToken = "tok_dis", IsEnabled = false, PublishedBy = 99 };
-        var pubOtherPrivate = new BiPublish { Title = "他人私有", ObjectType = "panel", ObjectId = 5, AccessScope = "private", AccessToken = "tok_priv", IsEnabled = true, PublishedBy = 99 };
+        // 发布指向的对象要真实存在（对象已被删除的发布不会再出现在门户菜单里）
+        var panel = new Panel { Name = "看板面板", PanelType = "pc_dashboard" };
+        db.Panels.Add(panel);
+        await db.SaveChangesAsync();
+
+        var pubPublic = new BiPublish { Title = "公开看板", ObjectType = "panel", ObjectId = panel.Id, AccessScope = "public", AccessToken = "tok_pub", IsEnabled = true, PublishedBy = 99 };
+        var pubRoleA = new BiPublish { Title = "科室A内部", ObjectType = "panel", ObjectId = panel.Id, AccessScope = "role", AllowedRoles = $"[{roleA.Id}]", AccessToken = "tok_ra", IsEnabled = true, PublishedBy = 99 };
+        var pubRoleB = new BiPublish { Title = "科室B内部", ObjectType = "panel", ObjectId = panel.Id, AccessScope = "role", AllowedRoles = $"[{roleB.Id}]", AccessToken = "tok_rb", IsEnabled = true, PublishedBy = 99 };
+        var pubDisabled = new BiPublish { Title = "已停用公开", ObjectType = "panel", ObjectId = panel.Id, AccessScope = "public", AccessToken = "tok_dis", IsEnabled = false, PublishedBy = 99 };
+        var pubOtherPrivate = new BiPublish { Title = "他人私有", ObjectType = "panel", ObjectId = panel.Id, AccessScope = "private", AccessToken = "tok_priv", IsEnabled = true, PublishedBy = 99 };
         db.Publishes.AddRange(pubPublic, pubRoleA, pubRoleB, pubDisabled, pubOtherPrivate);
         await db.SaveChangesAsync();
 
@@ -216,12 +237,17 @@ public class PortalMenuAndPublishTests
         await using var db = CreateDb();
         var ctrl = CreatePublish(db, userId: 7);
 
+        // 发布前会校验对象存在：先建一个真实的面板
+        var panel = new Panel { Name = "发布校验用面板", PanelType = "pc_dashboard" };
+        db.Panels.Add(panel);
+        await db.SaveChangesAsync();
+
         // 1. 不传 AccessScope 时默认 private；设访问密码
         var createJson = ToJson(await ctrl.CreatePublish(new PublishCreateDto
         {
             Title = "私有测试发布",
             ObjectType = "panel",
-            ObjectId = 2,
+            ObjectId = panel.Id,
             AccessPassword = "sec-123"
         }));
         var pubId = createJson.GetProperty("data").GetProperty("id").GetInt64();
@@ -231,7 +257,7 @@ public class PortalMenuAndPublishTests
         {
             Title = "角色测试发布",
             ObjectType = "panel",
-            ObjectId = 2,
+            ObjectId = panel.Id,
             AccessScope = "role",
             AllowedRoles = "[1,2]",
             AccessPassword = ""
@@ -252,7 +278,7 @@ public class PortalMenuAndPublishTests
         {
             Title = "私有发布",
             ObjectType = "panel",
-            ObjectId = 2,
+            ObjectId = panel.Id,
             AccessScope = "private",
             ClearPassword = true
         }));

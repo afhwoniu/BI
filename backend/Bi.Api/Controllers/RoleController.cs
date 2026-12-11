@@ -211,10 +211,17 @@ public class RoleController : ControllerBase
         if (await _db.UserRoles.AnyAsync(ur => ur.RoleId == id))
             return Ok(ApiResponse<bool>.Fail("该角色下还有用户，请先解除分配"));
 
+        // 角色的菜单授权要清掉，涉及到的发布范围也跟着重算（这个角色不再出现在那些发布的允许范围里）
+        var roleMenuIds = await _db.RoleMenus.Where(rm => rm.RoleId == id).Select(rm => rm.MenuId).ToListAsync();
+        var publishIds = await Bi.Application.Portal.PortalMenuAccess.PublishIdsOfMenusAsync(_db, roleMenuIds);
+
         _db.DataRules.RemoveRange(role.DataRules);
         _db.RoleMenus.RemoveRange(_db.RoleMenus.Where(rm => rm.RoleId == id));
         _db.Roles.Remove(role);
         await _db.SaveChangesAsync();
+
+        foreach (var publishId in publishIds)
+            await Bi.Application.Portal.PortalMenuAccess.SyncPublishRolesAsync(_db, publishId);
         return Ok(ApiResponse<bool>.Success(true, "删除成功"));
     }
 
@@ -276,10 +283,18 @@ public class RoleController : ControllerBase
     {
         var ids = menuIds.Distinct().ToList();
         var validIds = await _db.Menus.Where(m => ids.Contains(m.Id)).Select(m => m.Id).ToListAsync();
+
+        // 改动涉及的发布（改动前后这个角色勾过的菜单挂的发布）：替换授权后要让发布范围与菜单授权保持一致
+        var oldMenuIds = await _db.RoleMenus.Where(rm => rm.RoleId == roleId).Select(rm => rm.MenuId).ToListAsync();
+        var publishIds = await Bi.Application.Portal.PortalMenuAccess.PublishIdsOfMenusAsync(_db, oldMenuIds.Concat(validIds));
+
         _db.RoleMenus.RemoveRange(_db.RoleMenus.Where(rm => rm.RoleId == roleId));
         foreach (var menuId in validIds)
             _db.RoleMenus.Add(new SysRoleMenu { RoleId = roleId, MenuId = menuId });
         await _db.SaveChangesAsync();
+
+        foreach (var publishId in publishIds)
+            await Bi.Application.Portal.PortalMenuAccess.SyncPublishRolesAsync(_db, publishId);
     }
 
     private static string? ToValuesJson((string ScopeKind, string ScopeMode, List<string> Values) rule)

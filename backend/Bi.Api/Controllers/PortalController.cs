@@ -11,6 +11,7 @@ using System.Security.Claims;
 using System.Text.Json;
 using Bi.Api.Auth;
 using Bi.Application.Permissions;
+using Bi.Application.Portal;
 
 namespace Bi.Api.Controllers;
 
@@ -47,9 +48,13 @@ public class PortalController : ControllerBase
             .OrderBy(m => m.SortOrder)
             .ToListAsync();
 
+        // 停用、已过期、指向对象已被删除的发布不出现（以前过期的还挂在菜单上）
+        var validPublishIds = await ValidPublishIdsAsync(allMenus);
+
         var keepIds = new HashSet<long>();
         foreach (var m in allMenus)
         {
+            if (m.PublishId != null && !validPublishIds.Contains(m.PublishId.Value)) continue;
             if (IsPublicAccessibleLeaf(m))
                 keepIds.Add(m.Id);
         }
@@ -90,9 +95,13 @@ public class PortalController : ControllerBase
             .OrderBy(m => m.SortOrder)
             .ToListAsync();
 
+        // 停用、已过期、指向对象已被删除的发布不出现（与公开菜单同一套有效性判断）
+        var validPublishIds = await ValidPublishIdsAsync(allMenus);
+
         var keepIds = new HashSet<long>();
         foreach (var m in allMenus)
         {
+            if (m.PublishId != null && !validPublishIds.Contains(m.PublishId.Value)) continue;
             if (IsPublicAccessibleLeaf(m))
             {
                 keepIds.Add(m.Id);
@@ -147,6 +156,47 @@ public class PortalController : ControllerBase
                 cur = parent;
             }
         }
+    }
+
+    /// <summary>
+    /// 菜单挂的发布里，哪些还有效：启用、没过期、指向的面板/报表/图表还在。
+    /// 不在集合里的（停用 / 过期 / 对象已删除）不出现在门户菜单里，菜单管理页会单独标出来。
+    /// </summary>
+    private async Task<HashSet<long>> ValidPublishIdsAsync(List<Bi.Domain.Entities.SysMenu> allMenus)
+    {
+        var publishes = allMenus.Where(m => m.Publish != null).Select(m => m.Publish!).ToList();
+        var existing = await PublishChecks.ExistingObjectPublishIdsAsync(_db, publishes);
+        return publishes
+            .Where(p => p.IsEnabled && !PublishChecks.IsExpired(p) && existing.Contains(p.Id))
+            .Select(p => p.Id)
+            .ToHashSet();
+    }
+
+    /// <summary>
+    /// 门户设置（匿名可读，都是展示用的）：名称、图标、首页菜单。
+    /// 存在系统配置表，菜单管理页右上角「门户设置」写入；没配置时给默认值。
+    /// </summary>
+    [HttpGet("settings")]
+    public async Task<IActionResult> GetSettings()
+    {
+        var keys = new[] { Bi.Api.Controllers.PortalSettings.NameKey, Bi.Api.Controllers.PortalSettings.LogoKey, Bi.Api.Controllers.PortalSettings.HomeMenuKey };
+        var configs = await _db.SysConfigs.AsNoTracking()
+            .Where(c => keys.Contains(c.ConfigKey))
+            .ToDictionaryAsync(c => c.ConfigKey, c => c.ConfigValue);
+
+        long? homeMenuId = long.TryParse(configs.GetValueOrDefault(Bi.Api.Controllers.PortalSettings.HomeMenuKey), out var home) && home > 0 ? home : null;
+        return Ok(new
+        {
+            code = 0,
+            message = "success",
+            data = new
+            {
+                Name = configs.GetValueOrDefault(Bi.Api.Controllers.PortalSettings.NameKey),
+                Logo = configs.GetValueOrDefault(Bi.Api.Controllers.PortalSettings.LogoKey),
+                HomeMenuId = homeMenuId,
+                DefaultName = Bi.Api.Controllers.PortalSettings.DefaultName
+            }
+        });
     }
 
     /// <summary>
@@ -398,7 +448,17 @@ public class PortalController : ControllerBase
                 }));
             var rows = rowSet.Rows;
 
-            var result2 = ChartQueryEngine.Reshape(spec, datasource.Type, rows, null, null, null);
+            // KPI 条件聚合与趋势同环比：和工作台的图表查询同一套。以前门户取数不算这些，
+            // 同一张图挂到门户或大屏上，KPI 卡片的同比/环比箭头、趋势图的对比线就没了
+            KpiCompareResult? kpi = null;
+            if (plan.KpiCompareSql != null)
+            {
+                var kr = await ChartExec(datasource, chartId, portalUserId, "PortalQueryKpi")(plan.KpiCompareSql, plan.KpiCompareParameters, ChartQueryStep.Main, 10);
+                kpi = ChartQueryEngine.ParseKpiRow(kr.Rows);
+            }
+            var (yoyRows, momRows) = await LoadCompareRowsAsync(spec, plan, rowSet, datasource, chartId, portalUserId);
+
+            var result2 = ChartQueryEngine.Reshape(spec, datasource.Type, rows, null, yoyRows, momRows);
             var resp = new ChartQueryResult
             {
                 Categories = result2.Categories,
@@ -406,6 +466,7 @@ public class PortalController : ControllerBase
                 RawData = result2.RawData,
                 YoySeries = result2.YoySeries?.Select(s => new SeriesData { Name = s.Name, Data = s.Data }).ToList(),
                 MomSeries = result2.MomSeries?.Select(s => new SeriesData { Name = s.Name, Data = s.Data }).ToList(),
+                Kpi = kpi,
                 SpecJson = ChartSpecV2Parser.Serialize(spec),
                 Truncated = result2.Truncated
             };
@@ -453,6 +514,51 @@ public class PortalController : ControllerBase
         return set;
     }
 
+    /// <summary>
+    /// 门户取数的执行器：与 ChartController 的 ChartExec 同构，用途名前缀区分（审计和慢查询日志里能分开看）。
+    /// </summary>
+    private ChartQueryExecutor ChartExec(Bi.Domain.Entities.Datasource datasource, long chartId, long? userId, string purpose)
+        => async (sql, parameters, step, maxRows) => await _sqlGateway.ExecuteAsync(new BusinessQueryRequest
+        {
+            Sql = sql,
+            Parameters = parameters,
+            MaxRows = maxRows,
+            DatasourceType = datasource.Type,
+            ConnString = datasource.ConnString,
+            DatasourceId = datasource.Id,
+            ChartId = chartId,
+            Purpose = step switch
+            {
+                ChartQueryStep.TopCategories => purpose + "Top",
+                ChartQueryStep.Other => purpose + "Other",
+                _ => purpose
+            },
+            UserId = userId
+        });
+
+    /// <summary>
+    /// 趋势同环比：把本期的日期区间平移到上期 / 去年同期，主查询各再查一遍（与 ChartController 同一套）。
+    /// TOP N（带不带系列都一样）仍只查本期的前 N 个类别，上下两期才对得上。
+    /// </summary>
+    private async Task<(List<Dictionary<string, object?>>? Yoy, List<Dictionary<string, object?>>? Mom)> LoadCompareRowsAsync(
+        ChartSpecV2 spec, ChartQueryPlan plan, ChartRowSet rowSet, Bi.Domain.Entities.Datasource datasource, long chartId, long? userId)
+    {
+        if (spec.Dimensions.Count == 0 || plan.DateRange == null || spec.Compare == null) return (null, null);
+
+        var compareExec = ChartExec(datasource, chartId, userId, "PortalCompare");
+        List<Dictionary<string, object?>>? yoy = null, mom = null;
+        if (spec.Compare.YoyEnabled)
+            yoy = (await ChartRowLoader.LoadShiftedAsync(rowSet, plan.DateRange, yearShift: -1, dayShift: 0, 5000, compareExec))?.Rows;
+        if (spec.Compare.MomEnabled)
+        {
+            var spanDays = plan.DateRange.StartValue.HasValue && plan.DateRange.EndValue.HasValue
+                ? (plan.DateRange.EndValue.Value - plan.DateRange.StartValue.Value).Days + 1
+                : 30;
+            mom = (await ChartRowLoader.LoadShiftedAsync(rowSet, plan.DateRange, yearShift: 0, dayShift: -spanDays, 5000, compareExec))?.Rows;
+        }
+        return (yoy, mom);
+    }
+
     private List<object> BuildTree(List<Bi.Domain.Entities.SysMenu> menus, long parentId)
     {
         return menus
@@ -462,6 +568,10 @@ public class PortalController : ControllerBase
                 m.Id, m.Name, m.MenuType, m.Icon, m.LinkUrl,
                 m.PublishId, PublishToken = m.Publish?.AccessToken,
                 ObjectType = m.Publish?.ObjectType,
+                // 对象编号给前端：登录用户在门户里走登录态接口取数（能下钻、看明细）；令牌还是给匿名 / 设了密码的用
+                ObjectId = m.Publish?.ObjectId,
+                // 设了访问密码的内容不走登录态（密码是额外的一道门，登录了也不该绕过去）
+                HasPassword = !string.IsNullOrEmpty(m.Publish?.AccessPassword),
                 Children = BuildTree(menus, m.Id)
             })
             .Cast<object>()

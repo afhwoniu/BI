@@ -19,10 +19,12 @@ namespace Bi.Api.Controllers;
 public class PublishController : ControllerBase
 {
     private readonly BiDbContext _db;
+    private readonly IPermissionService _permissionService;
 
-    public PublishController(BiDbContext db)
+    public PublishController(BiDbContext db, IPermissionService permissionService)
     {
         _db = db;
+        _permissionService = permissionService;
     }
 
     /// <summary>
@@ -72,6 +74,10 @@ public class PublishController : ControllerBase
     {
         var userId = long.Parse(User.FindFirst(ClaimTypes.NameIdentifier)?.Value ?? "0");
 
+        // 发布前校验：对象存在、发布的人自己有这类内容的查看权限（以前按编号就能发，发个不存在的编号也能存进去）
+        var invalid = await DenyIfObjectInvalidAsync(dto.ObjectType, dto.ObjectId, userId);
+        if (invalid != null) return invalid;
+
         var scope = string.IsNullOrWhiteSpace(dto.AccessScope) ? "private" : dto.AccessScope.Trim();
         var publish = new BiPublish
         {
@@ -106,6 +112,11 @@ public class PublishController : ControllerBase
         if (publish == null)
             return NotFound(new { code = 404, message = "发布记录不存在" });
 
+        var userId = long.Parse(User.FindFirst(ClaimTypes.NameIdentifier)?.Value ?? "0");
+        // 对象类型编辑时不让改（与界面一致），但仍校验一遍存在与查看权限，防止绕过界面直接发请求
+        var invalid = await DenyIfObjectInvalidAsync(dto.ObjectType, dto.ObjectId, userId);
+        if (invalid != null) return invalid;
+
         var scope = string.IsNullOrWhiteSpace(dto.AccessScope) ? publish.AccessScope : dto.AccessScope.Trim();
         publish.Title = dto.Title;
         publish.AccessScope = scope;
@@ -123,7 +134,8 @@ public class PublishController : ControllerBase
     }
 
     /// <summary>
-    /// 删除发布（取消发布）
+    /// 删除发布（取消发布）。有门户菜单在用时不删——菜单项会变成悬空的，
+    /// 提示先把对应菜单项删掉或改挂其它内容。
     /// </summary>
     [HasPermission(PermissionCodes.PublishManage)]
     [HttpDelete("{id}")]
@@ -132,6 +144,10 @@ public class PublishController : ControllerBase
         var publish = await _db.Publishes.FindAsync(id);
         if (publish == null)
             return NotFound(new { code = 404, message = "发布记录不存在" });
+
+        var usingMenus = await _db.Menus.Where(m => m.PublishId == id).Select(m => m.Name).ToListAsync();
+        if (usingMenus.Count > 0)
+            return BadRequest(new { code = 400, message = $"有门户菜单在用这份发布（{string.Join("、", usingMenus)}），请先在菜单管理里删除对应菜单项或改挂其它内容" });
 
         _db.Publishes.Remove(publish);
         await _db.SaveChangesAsync();
@@ -175,6 +191,25 @@ public class PublishController : ControllerBase
     }
 
     private static string GenerateToken() => Guid.NewGuid().ToString("N")[..16];
+
+    /// <summary>
+    /// 对象不存在、类型未知、或发布的人没有这类内容的查看权限时，返回拒绝结果；通过返回 null。
+    /// 发布的人要能看得到自己发出去的东西，不然发出去的链接他自己打开是 403。
+    /// </summary>
+    private async Task<IActionResult?> DenyIfObjectInvalidAsync(string objectType, long objectId, long userId)
+    {
+        var viewPermission = Bi.Application.Portal.PublishChecks.ViewPermissionOf(objectType);
+        if (viewPermission == null)
+            return BadRequest(new { code = 400, message = $"未知的对象类型：{objectType}" });
+
+        if (!await Bi.Application.Portal.PublishChecks.ObjectExistsAsync(_db, objectType, objectId))
+            return BadRequest(new { code = 400, message = $"要发布的{objectType switch { "panel" => "面板", "report" => "报表", _ => "图表" }}不存在（编号 {objectId}）" });
+
+        var snapshot = await _permissionService.GetAsync(userId);
+        if (!snapshot.Has(viewPermission))
+            return StatusCode(403, new { code = 403, message = "你没有查看这类内容的权限，不能发布它" });
+        return null;
+    }
 }
 
 public class PublishCreateDto

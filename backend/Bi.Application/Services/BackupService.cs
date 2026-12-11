@@ -37,6 +37,12 @@ public class BackupData
     public List<MenuBackup> Menus { get; set; } = new();
     public List<KpiCategoryBackup> KpiCategories { get; set; } = new();
     public List<KpiDefinitionBackup> KpiDefinitions { get; set; } = new();
+
+    /// <summary>门户的发布记录（2026-12 起）：不带令牌和访问密码，导入时重新生成令牌</summary>
+    public List<PublishBackup> Publishes { get; set; } = new();
+
+    /// <summary>门户菜单的角色授权（2026-12 起）：按角色编码匹配，库里没有这个角色就跳过</summary>
+    public List<RoleMenuAuthBackup> RoleMenuAuths { get; set; } = new();
 }
 
 /// <summary>
@@ -53,6 +59,11 @@ public class ImportResult
     public int MenusImported { get; set; }
     public int KpiCategoriesImported { get; set; }
     public int KpiDefinitionsImported { get; set; }
+    public int PublishesImported { get; set; }
+    public int RoleMenusImported { get; set; }
+
+    /// <summary>导入时跳过的内容说明（对象不在、角色不在等），拼进结果消息</summary>
+    public List<string> Skipped { get; } = new();
 }
 
 // 备份实体类
@@ -114,6 +125,10 @@ public class PanelItemBackup
     public int SortOrder { get; set; }
 }
 
+/// <summary>
+/// 门户菜单的备份。ExportId / ParentExportId 是备份文件内部的序号（树形结构靠它还原；
+/// 菜单在不同库里编号会变，不能拿编号当关联）。旧版备份没有这些字段，按旧字段还原成目录或链接。
+/// </summary>
 public class MenuBackup
 {
     public string Name { get; set; } = "";
@@ -122,6 +137,48 @@ public class MenuBackup
     public string? Path { get; set; }
     public int SortOrder { get; set; }
     public bool IsEnabled { get; set; }
+
+    /// <summary>备份文件内部的序号（角色授权靠它指到菜单）</summary>
+    public int ExportId { get; set; }
+
+    /// <summary>父菜单在备份文件里的序号（0 = 顶级）</summary>
+    public int ParentExportId { get; set; }
+
+    /// <summary>菜单类型：folder / link / publish / screen（旧备份没有 = 按有无 Path 还原）</summary>
+    public string? MenuType { get; set; }
+
+    public string? LinkUrl { get; set; }
+
+    /// <summary>挂的发布在 Publishes 列表里的序号（-1 或越界 = 没挂）</summary>
+    public int PublishIndex { get; set; } = -1;
+
+    public string? Remark { get; set; }
+}
+
+/// <summary>
+/// 门户发布记录的备份：令牌和访问密码不进备份（令牌导入时重新生成；密码不迁库，导入后按需重设）。
+/// 私有发布的可见人与发布人绑定，跨库没有意义，导入时跳过。
+/// </summary>
+public class PublishBackup
+{
+    public string Title { get; set; } = "";
+    public string ObjectType { get; set; } = "";
+    public string ObjectName { get; set; } = "";
+    public string AccessScope { get; set; } = "private";
+
+    /// <summary>允许访问的角色编码列表（按编码匹配，比编号稳）</summary>
+    public List<string> AllowedRoleCodes { get; set; } = new();
+
+    public bool IsEnabled { get; set; } = true;
+    public DateTime? ExpireAt { get; set; }
+    public string? Remark { get; set; }
+}
+
+/// <summary>门户菜单的角色授权备份：角色按编码、菜单按备份序号</summary>
+public class RoleMenuAuthBackup
+{
+    public string RoleCode { get; set; } = "";
+    public int MenuExportId { get; set; }
 }
 
 public class KpiCategoryBackup
@@ -225,18 +282,66 @@ public class BackupService : IBackupService
             }).ToList()
         }).ToList();
 
-        // 导出菜单（SysMenu没有Parent导航属性，通过ParentId查找）
+        // 导出门户相关：发布 → 菜单（树形用文件内序号还原）→ 角色授权（角色按编码）
+        var publishes = await _db.Publishes.ToListAsync();
         var menus = await _db.Menus.ToListAsync();
-        var menuDict = menus.ToDictionary(m => m.Id, m => m.Name);
-        data.Menus = menus.Select(m => new MenuBackup
+        var roleMenuRows = await _db.RoleMenus.ToListAsync();
+        var roleCodes = await _db.Roles.ToDictionaryAsync(r => r.Id, r => r.RoleCode ?? "");
+        var publishIndex = publishes.Select((p, i) => (p, i)).ToDictionary(x => x.p.Id, x => x.i);
+        // 发布指向的对象按名称进备份（导入时按名称找回来；对象本身不在这次导入范围，找不到就跳过并说明）
+        var panelNames = await _db.Panels.ToDictionaryAsync(p => p.Id, p => p.Name);
+        var reportNames = await _db.Reports.ToDictionaryAsync(r => r.Id, r => r.Name);
+        var chartNames = await _db.Charts.ToDictionaryAsync(c => c.Id, c => c.Name);
+        string ObjectName(BiPublish p) => p.ObjectType switch
+        {
+            "panel" => panelNames.GetValueOrDefault(p.ObjectId),
+            "report" => reportNames.GetValueOrDefault(p.ObjectId),
+            "chart" => chartNames.GetValueOrDefault(p.ObjectId),
+            _ => null
+        } ?? $"#{p.ObjectId}";
+
+        data.Publishes = publishes.Select(p => new PublishBackup
+        {
+            Title = p.Title,
+            ObjectType = p.ObjectType,
+            ObjectName = ObjectName(p),
+            AccessScope = p.AccessScope ?? "private",
+            AllowedRoleCodes = ParseAllowedRoles(p.AllowedRoles)
+                .Select(id => roleCodes.GetValueOrDefault(id))
+                .Where(code => !string.IsNullOrEmpty(code))
+                .Select(code => code!)
+                .Distinct().ToList(),
+            IsEnabled = p.IsEnabled,
+            ExpireAt = p.ExpireAt,
+            Remark = p.Remark
+        }).ToList();
+
+        var menuDict = menus.ToDictionary(m => m.Id, m => m);
+        data.Menus = menus.Select((m, i) => new MenuBackup
         {
             Name = m.Name,
-            ParentName = m.ParentId > 0 && menuDict.ContainsKey(m.ParentId) ? menuDict[m.ParentId] : null,
+            ParentName = m.ParentId > 0 && menuDict.ContainsKey(m.ParentId) ? menuDict[m.ParentId].Name : null,
             Icon = m.Icon,
             Path = m.LinkUrl,
             SortOrder = m.SortOrder,
-            IsEnabled = m.IsVisible
+            IsEnabled = m.IsVisible,
+            ExportId = i,
+            ParentExportId = m.ParentId > 0 ? menus.FindIndex(x => x.Id == m.ParentId) : -1,
+            MenuType = m.MenuType,
+            LinkUrl = m.LinkUrl,
+            PublishIndex = m.PublishId != null && publishIndex.ContainsKey(m.PublishId.Value) ? publishIndex[m.PublishId.Value] : -1,
+            Remark = m.Remark
         }).ToList();
+
+        data.RoleMenuAuths = roleMenuRows
+            .Where(rm => menuDict.ContainsKey(rm.MenuId))
+            .Select(rm => new RoleMenuAuthBackup
+            {
+                RoleCode = roleCodes.GetValueOrDefault(rm.RoleId) ?? "",
+                MenuExportId = menus.FindIndex(m => m.Id == rm.MenuId)
+            })
+            .Where(x => !string.IsNullOrEmpty(x.RoleCode) && x.MenuExportId >= 0)
+            .ToList();
 
         // 导出指标分类
         var categories = await _db.KpiCategories.Include(c => c.Parent).ToListAsync();
@@ -371,9 +476,15 @@ public class BackupService : IBackupService
             }
             await _db.SaveChangesAsync();
 
+            // ---------- 门户：发布记录、菜单、角色授权（2026-12 起备份里才有；旧备份没有这几段就跳过） ----------
+            var publishIdByIndex = await ImportPublishesAsync(data, overwrite, result);
+            await ImportMenusAsync(data, overwrite, result, publishIdByIndex);
+
             result.Message = rejectedDatasources.Count == 0
                 ? "导入成功"
                 : $"导入成功；有 {rejectedDatasources.Count} 个数据源指向 BI 管理库自己，没有导入（{string.Join("、", rejectedDatasources)}）——管理库不能当业务数据源用";
+            if (result.Skipped.Count > 0)
+                result.Message += "。" + string.Join("。", result.Skipped.Take(6)) + (result.Skipped.Count > 6 ? $"（还有 {result.Skipped.Count - 6} 条）" : "");
         }
         catch (Exception ex)
         {
@@ -383,6 +494,231 @@ public class BackupService : IBackupService
         }
 
         return result;
+    }
+
+    // ---------- 门户的导入（发布 / 菜单 / 角色授权） ----------
+
+    /// <summary>
+    /// 导入发布记录。对象按 名称+类型 在库里找（面板/报表/图表本身不在这次导入范围，找不到就跳过并说明）；
+    /// 令牌重新生成、访问密码不迁库；私有发布跳过（可见人与发布人绑定，跨库没有意义）。
+    /// 返回 备份序号 → 发布编号，给菜单挂接用。
+    /// </summary>
+    private async Task<Dictionary<int, long>> ImportPublishesAsync(BackupData data, bool overwrite, ImportResult result)
+    {
+        var map = new Dictionary<int, long>();
+        for (var i = 0; i < data.Publishes.Count; i++)
+        {
+            var pb = data.Publishes[i];
+            var objectType = string.IsNullOrWhiteSpace(pb.ObjectType) ? "panel" : pb.ObjectType.Trim();
+            if ((pb.AccessScope ?? "private") == "private")
+            {
+                result.Skipped.Add($"私有发布「{pb.Title}」没有导入（可见人与发布人绑定，换个库没有意义）");
+                continue;
+            }
+            if (objectType != "panel" && objectType != "report" && objectType != "chart")
+            {
+                result.Skipped.Add($"发布「{pb.Title}」的对象类型「{objectType}」未知，没有导入");
+                continue;
+            }
+
+            var objectId = objectType switch
+            {
+                "panel" => await _db.Panels.Where(x => x.Name == pb.ObjectName).Select(x => (long?)x.Id).FirstOrDefaultAsync(),
+                "report" => await _db.Reports.Where(x => x.Name == pb.ObjectName).Select(x => (long?)x.Id).FirstOrDefaultAsync(),
+                "chart" => await _db.Charts.Where(x => x.Name == pb.ObjectName).Select(x => (long?)x.Id).FirstOrDefaultAsync(),
+                _ => null
+            };
+            if (objectId == null)
+            {
+                result.Skipped.Add($"发布「{pb.Title}」指向的{objectType switch { "panel" => "面板", "report" => "报表", _ => "图表" }}「{pb.ObjectName}」不在库里，没有导入");
+                continue;
+            }
+
+            var roleIds = await ResolveRoleIdsAsync(pb.AllowedRoleCodes);
+            var missingRoles = pb.AllowedRoleCodes.Distinct().Count() - roleIds.Count;
+            if (missingRoles > 0)
+                result.Skipped.Add($"发布「{pb.Title}」有 {missingRoles} 个角色在库里不存在，允许范围里没算它们");
+
+            var existing = await _db.Publishes.FirstOrDefaultAsync(p => p.Title == pb.Title && p.ObjectType == objectType);
+            var allowedRoles = pb.AccessScope == "role" && roleIds.Count > 0 ? JsonSerializer.Serialize(roleIds.OrderBy(x => x)) : null;
+            if (existing != null)
+            {
+                // 已有同名同类型的发布：不覆盖时只记住编号给菜单挂接；覆盖时更新范围和角色
+                if (overwrite)
+                {
+                    existing.AccessScope = pb.AccessScope;
+                    existing.AllowedRoles = allowedRoles;
+                    existing.IsEnabled = pb.IsEnabled;
+                    existing.ExpireAt = pb.ExpireAt;
+                    existing.UpdatedAt = DateTime.UtcNow;
+                    result.PublishesImported++;
+                }
+                map[i] = existing.Id;
+                continue;
+            }
+
+            var publish = new BiPublish
+            {
+                Title = pb.Title,
+                ObjectType = objectType,
+                ObjectId = objectId.Value,
+                AccessScope = pb.AccessScope,
+                AccessToken = Guid.NewGuid().ToString("N")[..16],
+                IsEnabled = pb.IsEnabled,
+                ExpireAt = pb.ExpireAt,
+                PublishedBy = 0,   // 备份不迁发布人：导入的发布在「发布管理」里按备注识别
+                AllowedRoles = allowedRoles,
+                Remark = string.IsNullOrWhiteSpace(pb.Remark) ? "备份导入" : pb.Remark,
+                CreatedAt = DateTime.UtcNow
+            };
+            _db.Publishes.Add(publish);
+            await _db.SaveChangesAsync();
+            map[i] = publish.Id;
+            result.PublishesImported++;
+        }
+        return map;
+    }
+
+    /// <summary>
+    /// 导入菜单（含挂接发布）和角色授权。
+    /// 新版备份用文件内序号还原树形；旧版备份没有这些字段，按 有无 Path 还原成链接或目录、按上级名称挂父级。
+    /// 已有判断：名称 + 上级名称 都相同才算同一条（不同目录下允许同名菜单）。
+    /// </summary>
+    private async Task ImportMenusAsync(BackupData data, bool overwrite, ImportResult result, Dictionary<int, long> publishIdByIndex)
+    {
+        if (data.Menus.Count == 0) return;
+        var newFormat = data.Menus.Any(m => !string.IsNullOrEmpty(m.MenuType) || m.ExportId != 0 || m.ParentExportId != 0);
+
+        var allMenus = await _db.Menus.ToListAsync();
+        var nameById = allMenus.ToDictionary(m => m.Id, m => m.Name);
+        string ParentNameOf(Bi.Domain.Entities.SysMenu m)
+            => m.ParentId > 0 && nameById.ContainsKey(m.ParentId) ? nameById[m.ParentId] : "";
+
+        // 备份序号 → 库里菜单编号（新建的存新编号，已有的存原编号），后面挂父级、挂发布、角色授权都用它
+        var menuIdByExport = new Dictionary<int, long>();
+        foreach (var mb in data.Menus)
+        {
+            var menuType = newFormat && !string.IsNullOrEmpty(mb.MenuType) ? mb.MenuType
+                : !string.IsNullOrEmpty(mb.Path ?? mb.LinkUrl) ? "link" : "folder";
+            var parentName = mb.ParentName ?? "";
+            var existing = allMenus.FirstOrDefault(m => m.Name == mb.Name && ParentNameOf(m) == parentName);
+            if (existing != null)
+            {
+                if (overwrite)
+                {
+                    existing.Icon = mb.Icon;
+                    existing.LinkUrl = mb.LinkUrl ?? mb.Path;
+                    existing.SortOrder = mb.SortOrder;
+                    existing.IsVisible = mb.IsEnabled;
+                    existing.Remark = mb.Remark;
+                    if (newFormat) existing.MenuType = menuType;
+                    existing.UpdatedAt = DateTime.UtcNow;
+                    result.MenusImported++;
+                }
+                menuIdByExport[mb.ExportId] = existing.Id;
+                continue;
+            }
+
+            var menu = new Bi.Domain.Entities.SysMenu
+            {
+                Name = mb.Name,
+                ParentId = 0,   // 先都挂顶级，全部建完再按文件内的父序号挂接
+                MenuType = menuType,
+                Icon = mb.Icon,
+                LinkUrl = mb.LinkUrl ?? mb.Path,
+                SortOrder = mb.SortOrder,
+                IsVisible = mb.IsEnabled,
+                Remark = mb.Remark,
+                CreatedAt = DateTime.UtcNow
+            };
+            _db.Menus.Add(menu);
+            await _db.SaveChangesAsync();
+            allMenus.Add(menu);
+            nameById[menu.Id] = menu.Name;
+            menuIdByExport[mb.ExportId] = menu.Id;
+            result.MenusImported++;
+        }
+
+        // 挂父级：按文件内的父序号；旧备份按上级名称找。成环或找不到就留顶级并说明
+        foreach (var mb in data.Menus)
+        {
+            if (!menuIdByExport.TryGetValue(mb.ExportId, out var menuId)) continue;
+            long parentId = 0;
+            if (newFormat)
+            {
+                if (mb.ParentExportId >= 0 && menuIdByExport.TryGetValue(mb.ParentExportId, out var pid) && pid != menuId)
+                    parentId = pid;
+            }
+            else if (!string.IsNullOrEmpty(mb.ParentName))
+            {
+                parentId = allMenus.FirstOrDefault(m => m.Name == mb.ParentName && m.Id != menuId)?.Id ?? 0;
+            }
+            if (parentId > 0)
+            {
+                if (await Bi.Application.Portal.PortalMenuAccess.WouldMakeCycleAsync(_db, menuId, parentId))
+                {
+                    result.Skipped.Add($"菜单「{mb.Name}」的上级会构成循环，留在顶级");
+                    continue;
+                }
+                var menu = await _db.Menus.FirstAsync(m => m.Id == menuId);
+                menu.ParentId = parentId;
+            }
+        }
+        await _db.SaveChangesAsync();
+
+        // 挂发布：备份序号 → 导入/已有发布
+        foreach (var mb in data.Menus)
+        {
+            if (mb.PublishIndex < 0 || !menuIdByExport.TryGetValue(mb.ExportId, out var menuId)) continue;
+            if (!publishIdByIndex.TryGetValue(mb.PublishIndex, out var publishId))
+            {
+                result.Skipped.Add($"菜单「{mb.Name}」挂的发布没有导入成功，菜单先留着但不显示内容");
+                continue;
+            }
+            var menu = await _db.Menus.FirstAsync(m => m.Id == menuId);
+            menu.PublishId = publishId;
+            if (menu.MenuType == "folder" || menu.MenuType == "link") menu.MenuType = "publish";
+        }
+        await _db.SaveChangesAsync();
+
+        // 角色授权：角色按编码、菜单按文件内序号；库里没有的角色跳过
+        foreach (var auth in data.RoleMenuAuths)
+        {
+            var role = string.IsNullOrEmpty(auth.RoleCode) ? null : await _db.Roles.FirstOrDefaultAsync(r => r.RoleCode == auth.RoleCode);
+            if (role == null || !menuIdByExport.TryGetValue(auth.MenuExportId, out var menuId))
+            {
+                result.Skipped.Add($"角色「{auth.RoleCode}」的门户菜单授权没有还原（角色或菜单不在）");
+                continue;
+            }
+            if (await _db.RoleMenus.AnyAsync(rm => rm.RoleId == role.Id && rm.MenuId == menuId)) continue;
+            _db.RoleMenus.Add(new Bi.Domain.Entities.SysRoleMenu { RoleId = role.Id, MenuId = menuId });
+            result.RoleMenusImported++;
+        }
+        await _db.SaveChangesAsync();
+    }
+
+    /// <summary>角色编码 → 角色编号（备份里的授权按编码存，比编号稳）</summary>
+    private async Task<List<long>> ResolveRoleIdsAsync(IEnumerable<string> roleCodes)
+    {
+        var codes = roleCodes.Where(c => !string.IsNullOrWhiteSpace(c)).Distinct().ToList();
+        if (codes.Count == 0) return new List<long>();
+        return await _db.Roles.AsNoTracking()
+            .Where(r => codes.Contains(r.RoleCode))
+            .Select(r => r.Id).ToListAsync();
+    }
+
+    /// <summary>解析 allowed_roles（角色编号数组的 JSON）；解析失败按空处理</summary>
+    private static List<long> ParseAllowedRoles(string? allowedRolesJson)
+    {
+        if (string.IsNullOrWhiteSpace(allowedRolesJson)) return new List<long>();
+        try
+        {
+            return JsonSerializer.Deserialize<List<long>>(allowedRolesJson) ?? new List<long>();
+        }
+        catch
+        {
+            return new List<long>();
+        }
     }
 }
 
