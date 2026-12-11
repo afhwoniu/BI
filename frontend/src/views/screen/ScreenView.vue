@@ -5,6 +5,10 @@
       <button v-if="!effectiveToken" type="button" class="tb-btn" title="返回分析面板" @click="goBack">
         <el-icon><Back /></el-icon><span>返回</span>
       </button>
+      <!-- 从门户进来的免登录大屏：给一个回门户的按钮（登录态的用上面的返回） -->
+      <button v-else-if="route.query.from === 'portal'" type="button" class="tb-btn" title="返回门户" @click="router.push('/portal')">
+        <el-icon><Back /></el-icon><span>返回门户</span>
+      </button>
       <button type="button" class="tb-btn" title="立即刷新" @click="viewerRef?.refresh()">
         <el-icon><Refresh /></el-icon><span>刷新</span>
       </button>

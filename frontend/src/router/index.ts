@@ -169,6 +169,13 @@ const routes: RouteRecordRaw[] = [
     component: () => import('@/views/portal/Portal.vue'),
     meta: { title: '数据门户', requiresAuth: false }
   },
+  // 门户里选中的菜单项：地址能收藏、能发给别人，刷新不丢（2026-12 门户与菜单）
+  {
+    path: '/portal/m/:menuId',
+    name: 'PortalMenu',
+    component: () => import('@/views/portal/Portal.vue'),
+    meta: { title: '数据门户', requiresAuth: false }
+  },
   {
     path: '/portal/view/:token',
     name: 'PortalView',

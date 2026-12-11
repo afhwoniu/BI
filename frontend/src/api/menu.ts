@@ -12,11 +12,35 @@ export interface MenuItem {
   publishId?: number
   publishToken?: string
   objectType?: string
+  /** 挂的对象编号（登录用户在门户里走登录态接口取数用） */
+  objectId?: number
+  /** 发布有没有设访问密码（设了密码的内容不走登录态，密码是额外的一道门） */
+  hasPassword?: boolean
   sortOrder: number
   isVisible: boolean
   remark?: string
   publishTitle?: string
   children?: MenuItem[]
+}
+
+/** 管理用的菜单树节点：带发布记录的状态（菜单管理页标「停用 / 过期 / 内容已删」用） */
+export interface AdminMenuItem extends MenuItem {
+  publish?: {
+    id: number
+    title: string
+    objectType: string
+    objectId: number
+    accessScope: string
+    isEnabled: boolean
+    expireAt?: string
+    /** 有效期已过 */
+    expired: boolean
+    /** 指向的面板/报表/图表还在不在 */
+    objectExists: boolean
+    hasPassword: boolean
+    /** 允许访问的角色编号（编辑表单里预填「指定角色」） */
+    allowedRoleIds: number[]
+  } | null
 }
 
 // 发布项
@@ -37,7 +61,7 @@ export interface PublishItem {
   remark?: string
 }
 
-// 创建菜单请求
+// 创建/更新菜单请求
 export interface MenuCreate {
   name: string
   parentId: number
@@ -48,6 +72,26 @@ export interface MenuCreate {
   sortOrder: number
   isVisible?: boolean
   remark?: string
+  /** 一步到位：菜单类型是 发布内容/大屏 时，直接选对象（panel/report/chart），后端同时建发布记录 */
+  objectType?: string
+  objectId?: number
+  /** 可见范围的角色编号：空 = 所有人（公开）；有值 = 指定角色（发布范围 + 菜单授权一次写齐） */
+  roleIds?: number[]
+}
+
+/** 拖拽排序的一项：新父级 + 新顺序 */
+export interface MenuReorderItem {
+  id: number
+  parentId: number
+  sortOrder: number
+}
+
+/** 门户设置（名称、图标、首页菜单；存在系统配置里，首页空 = 欢迎页） */
+export interface PortalSettings {
+  name?: string
+  logo?: string
+  homeMenuId?: number
+  defaultName?: string
 }
 
 // 创建发布请求
@@ -83,9 +127,19 @@ export function updateMenu(id: number, data: MenuCreate) {
   return request.put<void>(`/menus/${id}`, data)
 }
 
-// 删除菜单
+// 删除菜单（后端连带清角色授权；挂的发布记录保留，在发布管理里决定要不要取消）
 export function deleteMenu(id: number) {
   return request.delete<void>(`/menus/${id}`)
+}
+
+// 拖拽排序：一批菜单的新父级和新顺序；父级成环或不存在时整体拒绝
+export function reorderMenus(items: MenuReorderItem[]) {
+  return request.put<void>('/menus/reorder', items)
+}
+
+// 门户设置：读是匿名的（GET /portal/settings，在下面），写要菜单管理权限
+export function savePortalSettings(data: { name?: string; logo?: string; homeMenuId?: number }) {
+  return request.put<void>('/menus/portal-settings', data)
 }
 
 // 获取发布列表
@@ -127,6 +181,11 @@ export function getPortalMenus() {
 // 获取当前登录用户可访问的门户菜单（公开项 ∪ 角色授权项，保留父级目录）
 export function getPortalUserMenus() {
   return request.get<MenuItem[]>('/portal/user-menus', { skipErrorToast: true })
+}
+
+// 门户设置（匿名可读，都是展示用的）：名称、图标、首页菜单
+export function getPortalSettings() {
+  return request.get<PortalSettings>('/portal/settings')
 }
 
 // 通过Token访问发布内容。访问密码放在请求头里：写进 URL 会留在浏览器历史和服务端访问日志中
