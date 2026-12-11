@@ -20,6 +20,13 @@ public class ChartQueryPlan
     /// <summary>主查询返回行数等于 TopN.Count 时才需要执行 OtherSql</summary>
     public bool NeedOtherWhenFull { get; set; }
 
+    /// <summary>
+    /// 不带系列的 TOP N：「其他」的另一种算法——名单之外的全部类别合成一行（不分系列、不排序）。
+    /// 只给同环比的平移查询用：上期的「其他」要按「本期的名单」算；<see cref="OtherSql"/> 取的是「第 N 名之后」的行，
+    /// 平移到上期就成了上期自己的前 N 之外，和图上画的本期名单对不上。没有则 null。
+    /// </summary>
+    public string? OtherTotalSql { get; set; }
+
     /// <summary>是否含系列拆分维度</summary>
     public bool HasSeriesSplit { get; set; }
 
@@ -527,6 +534,8 @@ public static class ChartQueryEngine
                 plan.OtherSql = $"SELECT {string.Join(", ", otherSelect)} FROM ({otherInner}) AS t";
                 plan.OtherParameters = parameters.ToList();
                 plan.NeedOtherWhenFull = true;
+                // 同环比的平移查询算上期的「其他」时用这一条：不带「第 N 名之后」，名单由取数入口按本期的名单补上（见 ChartRowLoader）
+                plan.OtherTotalSql = $"SELECT {string.Join(", ", otherSelect)} FROM ({innerWithGroup}) AS t";
             }
         }
         else
@@ -831,19 +840,28 @@ public static class ChartQueryEngine
 
         if (seriesField == null)
         {
-            // 按类别名对齐：yoy 系列的下标与 categories 对齐（缺失补 null）
+            // 每行一个类别：对比系列的下标与 categories（也就是行）一一对应，按「类别名」到平移区间的行里找同名的，缺失补 null。
+            // 表格有多个行维度时，一行是一个「维度值的组合」，整个组合都相同才是同一个类别——只按第一个维度找的话，
+            // 上期同一个科室的男、女两行就重名了（以前在这里报「已添加了相同的键」，整张表查不出来）。
             // 按类别取前 N 时空的类别显示成「(空)」，对齐时也用这个名字去找
             var nullLabel = IsTopNByCategory(spec) ? NullLabel : null;
-            string Cat(Dictionary<string, object?> r)
+            var dimFields = spec.Dimensions.Select(d => d.Field).ToList();
+            string Part(Dictionary<string, object?> r, string field)
             {
-                var k = Val(r, dimField);
-                return k.Length == 0 && nullLabel != null ? nullLabel : k;
+                var k = Val(r, field);
+                return k.Length == 0 && nullLabel != null ? NullLabel : k;
             }
-            var map = shiftedRows.ToDictionary(Cat, r => r.TryGetValue(measureAlias, out var v) ? v : null);
+            string Cat(Dictionary<string, object?> r) => string.Join("\u0001", dimFields.Select(f => Part(r, f)));
+            var map = new Dictionary<string, object?>(StringComparer.Ordinal);
+            foreach (var r in shiftedRows)
+            {
+                var key = Cat(r);
+                if (!map.ContainsKey(key)) map[key] = r.TryGetValue(measureAlias, out var v) ? v : null;
+            }
             var series = new SeriesDataV2
             {
                 Name = $"{MeasureAliasOrFirst(spec)}（{(isYoy ? "同比" : "环比")}）",
-                Data = result.Categories.Select(c => map.TryGetValue(c, out var v) ? v : null).ToList()
+                Data = result.RawData.Select(r => map.TryGetValue(Cat(r), out var v) ? v : null).ToList()
             };
             if (isYoy) result.YoySeries = new List<SeriesDataV2> { series };
             else result.MomSeries = new List<SeriesDataV2> { series };
@@ -1095,8 +1113,11 @@ public static class ChartQueryEngine
         return "ORDER BY " + string.Join(", ", parts);
     }
 
-    /// <summary>维度是否带有效的日期粒度</summary>
-    private static bool HasGrain(ChartSpecDimension dim)
+    /// <summary>
+    /// 维度是否带有效的日期粒度（年 / 季 / 月 / 周 / 日）。
+    /// 带日期粒度时类别名里带着年份，两期的类别名永远对不上，同环比对不齐。
+    /// </summary>
+    public static bool HasGrain(ChartSpecDimension dim)
         => !string.IsNullOrWhiteSpace(dim.Granularity) && !string.Equals(dim.Granularity.Trim(), "none", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>

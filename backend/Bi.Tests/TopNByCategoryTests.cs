@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using Bi.Application.Charts;
 using Bi.Application.Sql;
@@ -9,6 +10,7 @@ namespace Bi.Tests;
 /// 体验优化阶段 C（T3）：带系列维度的 TOP N 按「类别」取前 N。
 /// 以前是把「类别 × 系列」的组合行硬截断，一个类别可能只剩部分系列，也没有「其他」。
 /// 现在：① 按类别合计排出前 N 个类别；② 主查询只取这些类别的全部系列；③ 名单之外的并成「其他」，按系列合计，排在最后。
+/// 后来补上：不带系列的 TOP N 加同环比时，平移查询也沿用本期的名单（原来查的是上期自己的前 N 名，和本期名单对不上）。
 /// </summary>
 public class TopNByCategoryTests
 {
@@ -326,13 +328,52 @@ public class TopNByCategoryTests
         Assert.Equal([ChartQueryStep.Main, ChartQueryStep.Other], full.Calls.Select(c => c.Step).ToArray());
         Assert.Equal(5, set.Rows.Count);
         Assert.Equal(2, full.Calls[1].MaxRows);
-        Assert.False(set.ShiftOther);
+        // 图上有「其他」行：平移查询（同环比）时上期的「其他」也要查
+        Assert.True(set.ShiftOther);
 
         // 不足 N 行：没有剩下的，不查
         var short_ = new FakeExecutor { MainRows = [Row(("科室", "内科")), Row(("科室", "外科"))] };
         set = await ChartRowLoader.LoadAsync(plan, 5000, short_.Exec);
         Assert.Equal([ChartQueryStep.Main], short_.Calls.Select(c => c.Step).ToArray());
         Assert.Equal(2, set.Rows.Count);
+        // 图上没有「其他」，对比线上也就没有它
+        Assert.False(set.ShiftOther);
+        Assert.Null(set.ShiftOtherSql);
+
+        // 正好 N 个类别、没有剩下的：「其他」查询也回来一行，但没有数（度量全是空）——不算，图上不出现「其他」
+        var exact = new FakeExecutor { OtherRows = [Row(("科室", "其他"), ("费用", null))] };
+        set = await ChartRowLoader.LoadAsync(plan, 5000, exact.Exec);
+        Assert.Equal([ChartQueryStep.Main, ChartQueryStep.Other], exact.Calls.Select(c => c.Step).ToArray());
+        Assert.Equal(4, set.Rows.Count);
+        Assert.DoesNotContain(set.Rows, r => Equals(r["科室"], "其他"));
+        Assert.False(set.ShiftOther);
+    }
+
+    [Fact]
+    public async Task Empty_Previous_Period_Puts_No_Other_Row_On_The_Compare_Line()
+    {
+        // 上期一条数据都没有（比如同比查去年、数据只有今年）：带名单条件的查询回来 0 行；
+        // 不分组的「其他」合计却会回来一行（没有数）——不算，不然对比线上多出一条全是空点的线
+        var spec = Spec(count: 3, withSeries: false);
+        var db = new FakeExecutor
+        {
+            MainRows = [Row(("科室", "口腔科"), ("费用", 48m)), Row(("科室", "普外科"), ("费用", 46m)), Row(("科室", "妇产科"), ("费用", 44m))],
+            OtherRows = [Row(("科室", "其他"), ("费用", 300m))],
+        };
+        var current = await ChartRowLoader.LoadAsync(Plan(spec), 5000, db.Exec);
+        var range = new DateRangeInfo { StartParam = "@p0", EndParam = "@p1", StartValue = new DateTime(2025, 3, 1), EndValue = new DateTime(2025, 3, 31) };
+        db.MainRows = [];
+        db.OtherRows = [Row(("科室", "其他"), ("费用", null))];
+
+        var lastYear = await ChartRowLoader.LoadShiftedAsync(current, range, yearShift: -1, dayShift: 0, 5000, db.Exec);
+
+        // 「其他」照样查了，空的那一行没有并进来：一行都没有，对比线就不出现（和带系列的一样）
+        Assert.Contains(db.Calls, c => c.Step == ChartQueryStep.Other);
+        Assert.Empty(lastYear!.Rows);
+        var result = ChartQueryEngine.Reshape(spec, "mysql", current.Rows, null, lastYear.Rows, null);
+        Assert.Null(result.YoySeries);
+        // 本期自己的「其他」行不受影响
+        Assert.Equal("其他", current.Rows[^1]["科室"]);
     }
 
     [Fact]
@@ -374,6 +415,232 @@ public class TopNByCategoryTests
         Assert.Null(none);
     }
 
+    // ---------- 不带系列的 TOP N：同环比沿用本期的名单 ----------
+    //
+    // 主查询取的是「本期前 N 名」。以前平移查询把它原样再跑一遍，取到的就是上期自己的前 N 名，和图上画的本期名单对不上：
+    // 本期进了前 N、上期没进的类别，在上期被并进了「其他」，对比线上没有值。
+    // 现在平移查询只查本期名单内的类别，上期的「其他」也按本期的名单算。
+
+    [Fact]
+    public void Plan_Without_Series_Builds_The_Other_Total_For_Shifted_Periods()
+    {
+        var plan = Plan(Spec(count: 10, withSeries: false));
+
+        // 「其他」有两种算法：本期取「第 N 名之后的行」；上期要按本期的名单算，另备一条不限名次的，名单由取数入口补上
+        var grouped = $"SELECT 科室 AS 科室, SUM(费用) AS 费用 FROM ({Inner}) AS t GROUP BY 科室";
+        Assert.Equal($"SELECT '其他' AS 科室, SUM(费用) AS 费用 FROM ({grouped} ORDER BY 2 DESC, 1 DESC LIMIT 10, 100000) AS t", plan.OtherSql);
+        Assert.Equal($"SELECT '其他' AS 科室, SUM(费用) AS 费用 FROM ({grouped}) AS t", plan.OtherTotalSql);
+
+        // 不合并「其他」、带系列、没开 TOP N：都用不上
+        Assert.Null(Plan(Spec(count: 10, withSeries: false, showOther: false)).OtherTotalSql);
+        Assert.Null(Plan(Spec()).OtherTotalSql);
+        var noTop = Spec(withSeries: false);
+        noTop.TopN = null;
+        Assert.Null(Plan(noTop).OtherTotalSql);
+    }
+
+    [Fact]
+    public async Task Load_Without_Series_Prepares_Shift_Queries_That_Keep_The_Current_Members()
+    {
+        // 不带系列的 TOP 4：主查询给回本期的前 4 名，末尾追加上「其他」
+        var plan = Plan(Spec(count: 4, withSeries: false));
+        var db = new FakeExecutor
+        {
+            MainRows =
+            [
+                Row(("科室", "口腔科"), ("费用", 48m)), Row(("科室", "普外科"), ("费用", 46m)),
+                Row(("科室", "妇产科"), ("费用", 44m)), Row(("科室", "中医科"), ("费用", 40m)),
+            ],
+            OtherRows = [Row(("科室", "其他"), ("费用", 300m))],
+        };
+
+        var set = await ChartRowLoader.LoadAsync(plan, 5000, db.Exec);
+
+        // 本期照旧：取前 N 的主查询、「其他」查询都没有变，也没有多查
+        Assert.Equal([plan.MainSql, plan.OtherSql!], db.Calls.Select(c => c.Sql).ToArray());
+        Assert.Equal(plan.MainSql, set.MainSql);
+        Assert.Equal(5, set.Rows.Count);
+
+        // 给平移查询用的主查询：只在内层多了「只取本期这 4 个类别」的条件，排序、限行都照旧
+        const string members = "CASE WHEN 科室 IN (@tc0, @tc1, @tc2, @tc3) THEN 1 ELSE 0 END = 1";
+        var grouped = $"SELECT 科室 AS 科室, SUM(费用) AS 费用 FROM ({Inner} WHERE {members}) AS t GROUP BY 科室";
+        Assert.Equal($"{grouped} ORDER BY 2 DESC, 1 DESC LIMIT 4", set.ShiftMainSql);
+        // 参数 = 筛选参数 + 名单参数；「其他」那一行不算名单内的类别
+        Assert.Equal(["口腔科", "普外科", "妇产科", "中医科"], set.ShiftMainParameters!.Select(p => p.Value).ToArray());
+        // 给平移查询用的「其他」：本期名单之外的全部类别合成一行（条件取反），不限名次
+        var rest = $"SELECT 科室 AS 科室, SUM(费用) AS 费用 FROM ({Inner} WHERE NOT ({members})) AS t GROUP BY 科室";
+        Assert.Equal($"SELECT '其他' AS 科室, SUM(费用) AS 费用 FROM ({rest}) AS t", set.ShiftOtherSql);
+        Assert.True(set.ShiftOther);
+        // 表格小计、行合计用的名单条件不受影响（不带系列的 TOP N 不重算它们）
+        Assert.Null(set.CategoryFilterSql);
+    }
+
+    [Theory]
+    [InlineData(0, -31, "2025-01-29", "2025-02-28")]     // 环比：整体往前挪本期的天数（31 天）
+    [InlineData(-1, 0, "2024-03-01", "2024-03-31")]      // 同比：挪一年
+    public async Task Shifted_Query_Without_Series_Queries_Only_The_Current_Members(
+        int yearShift, int dayShift, string expectStart, string expectEnd)
+    {
+        var spec = Spec(count: 3, withSeries: false);
+        spec.Compare = new ChartSpecCompare { YoyEnabled = true, MomEnabled = true, DateField = "就诊日期" };
+        var filters = new List<ChartFilterSpec>
+        {
+            new() { Field = "就诊日期", Operator = "between", Value = JsonSerializer.SerializeToElement(new[] { "2025-03-01", "2025-03-31" }) }
+        };
+        var plan = Plan(spec, filters: filters);
+        // 本期（3 月）：口腔科 48、普外科 46、妇产科 44，其余并成「其他」
+        var db = new FakeExecutor
+        {
+            MainRows = [Row(("科室", "口腔科"), ("费用", 48m)), Row(("科室", "普外科"), ("费用", 46m)), Row(("科室", "妇产科"), ("费用", 44m))],
+            OtherRows = [Row(("科室", "其他"), ("费用", 200m))],
+        };
+        var current = await ChartRowLoader.LoadAsync(plan, 5000, db.Exec);
+        db.Calls.Clear();
+        // 上期：本期这 3 个类别的值，和上期里名单之外的全部。
+        // 口腔科、妇产科在上期排不进前 3（上期另有呼吸内科 60、皮肤科 50），以前它们被并进上期的「其他」，对比线上没有值
+        db.MainRows = [Row(("科室", "口腔科"), ("费用", 28m)), Row(("科室", "普外科"), ("费用", 46m)), Row(("科室", "妇产科"), ("费用", 26m))];
+        db.OtherRows = [Row(("科室", "其他"), ("费用", 160m))];
+
+        var last = await ChartRowLoader.LoadShiftedAsync(current, plan.DateRange!, yearShift, dayShift, 5000, db.Exec);
+
+        // 主查询用的是带名单条件的那一份，不是本期取前 N 的那条（那条平移到上期取的就是上期自己的前 N 名）
+        var main = db.Calls.Single(c => c.Step == ChartQueryStep.Main);
+        Assert.Equal(current.ShiftMainSql, main.Sql);
+        Assert.NotEqual(plan.MainSql, main.Sql);
+        Assert.Contains("科室 IN (@tc0, @tc1, @tc2)", main.Sql);
+        // 日期参数平移到上期，名单还是本期的 3 个类别
+        var dates = main.Parameters.Where(p => p.Name.TrimStart('@').StartsWith('p')).Select(p => Assert.IsType<DateTime>(p.Value)).ToList();
+        Assert.Equal(
+            [DateTime.ParseExact(expectStart, "yyyy-MM-dd", CultureInfo.InvariantCulture), DateTime.ParseExact(expectEnd, "yyyy-MM-dd", CultureInfo.InvariantCulture)],
+            dates);
+        Assert.Equal(["口腔科", "普外科", "妇产科"], main.Parameters.Where(p => p.Name.TrimStart('@').StartsWith("tc")).Select(p => p.Value).ToArray());
+        // 「其他」：上期里本期名单之外的全部（不是上期自己的第 3 名之后）；图表自己的筛选（日期区间）原样带着
+        var other = db.Calls.Single(c => c.Step == ChartQueryStep.Other);
+        Assert.Equal(current.ShiftOtherSql, other.Sql);
+        Assert.Contains("AND NOT (CASE WHEN 科室 IN (@tc0, @tc1, @tc2) THEN 1 ELSE 0 END = 1)) AS t GROUP BY 科室) AS t", other.Sql);
+        // 本期的参数没有被平移改掉：还是筛选给的原值
+        Assert.Equal(["2025-03-01", "2025-03-31"], current.ShiftMainParameters!.Where(p => p.Name.TrimStart('@').StartsWith('p')).Select(p => p.Value).ToArray());
+
+        // 图上：本期的每个类别和「其他」在环比线上都有值
+        var result = ChartQueryEngine.Reshape(spec, "mysql", current.Rows, null, null, last!.Rows);
+        Assert.Equal(["口腔科", "普外科", "妇产科", "其他"], result.Categories);
+        Assert.Equal(new List<object?> { 48m, 46m, 44m, 200m }, result.Series[0].Data);
+        Assert.Equal(new List<object?> { 28m, 46m, 26m, 160m }, result.MomSeries![0].Data);
+    }
+
+    [Fact]
+    public async Task Shift_Queries_For_A_Table_With_Several_Row_Dims_Match_Whole_Combinations()
+    {
+        // 两个行维度的表格（不带系列）：TOP N 取的是「科室 × 医生」的组合，名单也按组合算
+        var spec = Spec(count: 2, withSeries: false);
+        spec.Dimensions.Add(new ChartSpecDimension { Field = "医生" });
+        var plan = Plan(spec, chartType: "table");
+        var db = new FakeExecutor
+        {
+            MainRows = [Row(("科室", "内科"), ("医生", "张医生"), ("费用", 30m)), Row(("科室", "内科"), ("医生", null), ("费用", 20m))],
+            OtherRows = [Row(("科室", "其他"), ("费用", 8m))],
+        };
+
+        var set = await ChartRowLoader.LoadAsync(plan, 5000, db.Exec);
+
+        // 空的医生不占参数，走 IS NULL；类别之间是「或」，整体带一层括号，取反时不再套
+        const string members =
+            "(CASE WHEN 科室 = @tc0_0 AND 医生 = @tc0_1 THEN 1 ELSE 0 END = 1" +
+            " OR CASE WHEN 科室 = @tc1_0 AND 医生 IS NULL THEN 1 ELSE 0 END = 1)";
+        Assert.Contains($"AS t WHERE {members}) AS t GROUP BY 科室, 医生 ORDER BY", set.ShiftMainSql);
+        Assert.Contains($"AS t WHERE NOT {members}) AS t GROUP BY 科室, 医生) AS t", set.ShiftOtherSql);
+        Assert.Equal(["内科", "张医生", "内科"], set.ShiftMainParameters!.Select(p => p.Value).ToArray());
+        Assert.True(set.ShiftOther);
+    }
+
+    [Fact]
+    public void Restore_From_Cached_Rows_Also_Prepares_The_Shift_Queries_Without_Series()
+    {
+        // 图表查询接口命中结果缓存时没有取数这一步：平移查询要的名单条件也只能从缓存的行里归并出来
+        var plan = Plan(Spec(count: 2, withSeries: false));
+        var cached = new List<Dictionary<string, object?>>
+        {
+            Row(("科室", "内科"), ("费用", 50m)), Row(("科室", "外科"), ("费用", 13m)), Row(("科室", "其他"), ("费用", 1m)),
+        };
+
+        var set = ChartRowLoader.Restore(plan, cached);
+
+        Assert.Equal(plan.MainSql, set.MainSql);
+        Assert.Contains("AS t WHERE CASE WHEN 科室 IN (@tc0, @tc1) THEN 1 ELSE 0 END = 1) AS t GROUP BY 科室 ORDER BY 2 DESC, 1 DESC LIMIT 2", set.ShiftMainSql);
+        Assert.Equal(["内科", "外科"], set.ShiftMainParameters!.Select(p => p.Value).ToArray());
+        Assert.Contains("WHERE NOT (CASE WHEN 科室 IN (@tc0, @tc1) THEN 1 ELSE 0 END = 1)) AS t GROUP BY 科室) AS t", set.ShiftOtherSql);
+        Assert.True(set.ShiftOther);
+        Assert.Null(set.CategoryFilterSql);
+    }
+
+    [Fact]
+    public async Task Date_Grain_Top_N_Does_Not_Compare_Other()
+    {
+        // 维度带日期粒度：类别名里带着年份（2025-03），上期没有同名的时间点，名单里的类别本来就没有对比值；
+        // 「其他」也不能比——上期「名单之外」是上期的全部数据，而本期的「其他」只是没排进前 N 的几个时间点。对比线上留空。
+        var flat = Spec(count: 3, withSeries: false);
+        flat.Dimensions[0].Granularity = "month";
+        var db = new FakeExecutor
+        {
+            MainRows = [Row(("科室", "2025-03"), ("费用", 90m)), Row(("科室", "2025-04"), ("费用", 80m)), Row(("科室", "2025-05"), ("费用", 70m))],
+        };
+        var set = await ChartRowLoader.LoadAsync(Plan(flat), 5000, db.Exec);
+        Assert.Equal("其他", set.Rows[^1]["科室"]);   // 图上有「其他」
+        // 名单条件照常备着：上期没有这些类别，对比线自然是空的
+        Assert.Contains("DATE_FORMAT(科室, '%Y-%m') IN (@tc0, @tc1, @tc2)", set.ShiftMainSql);
+        Assert.Null(set.ShiftOtherSql);
+        Assert.False(set.ShiftOther);
+
+        // 带系列也一样（以前这里会给「其他」一个上期的合计，和本期的「其他」不是一回事）
+        var trend = Spec(count: 3);
+        trend.Dimensions[0].Granularity = "month";
+        set = await ChartRowLoader.LoadAsync(Plan(trend), 5000, db.Exec);
+        Assert.NotNull(set.OtherSql);
+        Assert.False(set.ShiftOther);
+
+        // 维度不带日期粒度时照常对比（上一组测试）；系列维度带日期粒度不影响：类别是按第一个维度对齐的
+        var byDept = Spec(count: 3);
+        byDept.SeriesDimension!.Granularity = "month";
+        set = await ChartRowLoader.LoadAsync(Plan(byDept), 5000, db.Exec);
+        Assert.True(set.ShiftOther);
+    }
+
+    [Theory]
+    [InlineData(true)]    // 带 TOP N：「其他」一行也要对上
+    [InlineData(false)]   // 不带 TOP N：以前这个写法直接报「已添加了相同的键」，整张表查不出来
+    public void Compare_Line_Of_A_Table_With_Several_Row_Dims_Matches_Whole_Combinations(bool withTopN)
+    {
+        // 两个行维度的表格（科室 × 性别）加环比：上期同一个科室有男、女两行，只按科室对齐就重名了；要整个组合都相同才算同一个类别
+        var spec = Spec(count: 4, withSeries: false, showOther: withTopN);
+        if (!withTopN) spec.TopN = null;
+        spec.Dimensions.Add(new ChartSpecDimension { Field = "性别" });
+        var rows = new List<Dictionary<string, object?>>
+        {
+            Row(("科室", "内科"), ("性别", "男"), ("费用", 30m)), Row(("科室", "内科"), ("性别", "女"), ("费用", 20m)),
+            Row(("科室", "外科"), ("性别", "男"), ("费用", 5m)), Row(("科室", "外科"), ("性别", "女"), ("费用", 8m)),
+        };
+        // 上期：每个组合自己的值（同一个科室的男、女不是同一个数）；外科女上期没有
+        var last = new List<Dictionary<string, object?>>
+        {
+            Row(("科室", "内科"), ("性别", "女"), ("费用", 25m)), Row(("科室", "内科"), ("性别", "男"), ("费用", 10m)),
+            Row(("科室", "外科"), ("性别", "男"), ("费用", 9m)),
+        };
+        if (withTopN)
+        {
+            rows.Add(Row(("科室", "其他"), ("费用", 3m)));
+            last.Add(Row(("科室", "其他"), ("费用", 7m)));
+        }
+
+        var result = ChartQueryEngine.Reshape(spec, "mysql", rows, null, null, last);
+
+        // 每一行的对比值 = 上期同一个组合的值；上期没有这个组合就是空（按数值从大到小排，「其他」在最后）
+        Assert.Equal(["内科/男", "内科/女", "外科/女", "外科/男"], result.RawData.Take(4).Select(r => r["科室"] + "/" + r["性别"]));
+        var expected = new List<object?> { 10m, 25m, null, 9m };
+        if (withTopN) expected.Add(7m);
+        Assert.Equal(expected, result.MomSeries![0].Data);
+        Assert.Equal(expected.Count, result.Categories.Count);
+    }
+
     [Fact]
     public void Restore_From_Cached_Rows_Rebuilds_The_Member_Filter()
     {
@@ -396,10 +663,11 @@ public class TopNByCategoryTests
         Assert.Contains("AS t WHERE CASE WHEN 科室 IN (@tc0) OR 科室 IS NULL THEN 1 ELSE 0 END = 1) AS t GROUP BY 科室, 性别", set.MainSql);
         Assert.True(set.ShiftOther);
 
-        // 不带系列时原样返回
+        // 不带系列：表格用的名单条件不设（不带系列的 TOP N 不重算小计），平移查询用的条件另放一份（见下一组测试）
         var plain = ChartRowLoader.Restore(Plan(Spec(withSeries: false)), cached);
         Assert.Null(plain.CategoryFilterSql);
         Assert.Same(cached, plain.Rows);
+        Assert.NotNull(plain.ShiftMainSql);
 
         // 缓存里顶替 null 的占位对象换回 null（带不带系列都换）：不换的话，命中缓存时空的类别成了「System.Object」，
         // 而没命中时它是「(空)」，同一个图表两次查询的结果对不上

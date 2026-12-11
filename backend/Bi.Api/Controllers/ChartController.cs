@@ -710,7 +710,7 @@ public class ChartController : ControllerBase
 
     /// <summary>
     /// 趋势同环比：把本期的日期区间平移到上期 / 去年同期，主查询各再查一遍。
-    /// 带系列维度的 TOP N 仍只查本期的前 N 个类别（「其他」也跟着查），上下两期才对得上。
+    /// TOP N（带不带系列都一样）仍只查本期的前 N 个类别（「其他」也按本期的名单查），上下两期才对得上。
     /// </summary>
     private async Task<(List<Dictionary<string, object?>>? Yoy, List<Dictionary<string, object?>>? Mom)> LoadCompareRowsAsync(
         ChartSpecV2 spec, ChartQueryPlan plan, ChartRowSet rowSet, Datasource datasource, long? chartId, long? userId)
