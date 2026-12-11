@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { parseParamUrlQuery, buildChartParams, applyParamDefaults, describeActiveParams, expandGranularityValue } from './chartParams'
+import { parseParamUrlQuery, buildChartParams, applyParamDefaults, describeActiveParams, expandGranularityValue, dateRangeShortcuts } from './chartParams'
 import type { FilterRole } from '@/api/panel'
 
 const time: FilterRole = { id: 'fr_time', label: '时间', role: 'time', type: 'daterange' }
@@ -27,6 +27,17 @@ describe('parseParamUrlQuery', () => {
       { field: 'tags', operator: 'in', value: ['a', 'b'] },
       { field: 'reg', operator: 'like', value: '^x' }
     ])
+  })
+
+  it('参数中心：地址编码对不上编号时按语义角色兜底（?f.time 驱动报表里的 fr_time）', () => {
+    const r = parseParamUrlQuery({ 'f.time': '2025-01-01,2025-03-31', 'f.dept': '内科,外科' }, roles)
+    expect(r.values).toEqual({ fr_time: ['2025-01-01', '2025-03-31'], fr_dept: ['内科', '外科'] })
+  })
+
+  it('参数中心：编号能对上时优先按编号（不落到角色兜底）', () => {
+    const byId: FilterRole[] = [{ id: 'dept', label: '科室', role: 'org', type: 'select' }]
+    const r = parseParamUrlQuery({ 'f.dept': '内科' }, byId)
+    expect(r.values).toEqual({ dept: '内科' })
   })
 
   it('空值和未知参数忽略', () => {
@@ -120,5 +131,58 @@ describe('expandGranularityValue', () => {
     expect(expandGranularityValue(undefined, '内科')).toBeNull()
     expect(expandGranularityValue('month', '2025-2')).toBeNull()
     expect(expandGranularityValue('year', '')).toBeNull()
+  })
+})
+
+describe('参数中心的默认值规则（与后端 ParamDefaultValue 同一套语义）', () => {
+  const t: FilterRole = { id: 'fr_time', label: '时间', role: 'time', type: 'daterange' }
+  const day = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+
+  it('今日 / 近 7 天：含首尾两天', () => {
+    const today = new Date()
+    const values: Record<string, any> = {}
+    applyParamDefaults([{ ...t, defaultSource: 'today' }], values)
+    expect(values.fr_time).toEqual([day(today), day(today)])
+
+    const v7: Record<string, any> = {}
+    applyParamDefaults([{ ...t, defaultSource: 'last7Days' }], v7)
+    const start7 = new Date(); start7.setDate(start7.getDate() - 6)
+    expect(v7.fr_time).toEqual([day(start7), day(today)])
+  })
+
+  it('去年：完整的一整年', () => {
+    const y = new Date().getFullYear() - 1
+    const values: Record<string, any> = {}
+    applyParamDefaults([{ ...t, defaultSource: 'lastYear' }], values)
+    expect(values.fr_time).toEqual([`${y}-01-01`, `${y}-12-31`])
+  })
+
+  it('上月：从上月 1 号到上月末', () => {
+    const t0 = new Date()
+    const values: Record<string, any> = {}
+    applyParamDefaults([{ ...t, defaultSource: 'lastMonth' }], values)
+    expect(values.fr_time).toEqual([
+      day(new Date(t0.getFullYear(), t0.getMonth() - 1, 1)),
+      day(new Date(t0.getFullYear(), t0.getMonth(), 0))
+    ])
+  })
+
+  it('旧写法 currentMonth 继续按本月预填', () => {
+    const t0 = new Date()
+    const values: Record<string, any> = {}
+    applyParamDefaults([{ ...t, defaultSource: 'currentMonth' }], values)
+    expect(values.fr_time).toEqual([day(new Date(t0.getFullYear(), t0.getMonth(), 1)), day(t0)])
+  })
+
+  it('日期快捷项：区间都是含首尾两天且开始不晚于结束', () => {
+    const ms = (d: Date) => d.getTime()
+    for (const s of dateRangeShortcuts()) {
+      const [start, end] = s.value()
+      expect(ms(start)).toBeLessThanOrEqual(ms(end))
+      expect(s.text.length).toBeGreaterThan(0)
+    }
+    expect(dateRangeShortcuts().map(s => s.text)).toEqual(
+      expect.arrayContaining(['今日', '本月', '上月', '今年', '去年'])
+    )
   })
 })

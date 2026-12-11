@@ -97,6 +97,8 @@ export interface ChartQueryResult {
   skipped?: string[] | null // 构建时被跳过的配置项
   /** 必填参数没有取到值：服务端没有执行查询，前端显示"请选择" */
   pendingParams?: string[] | null
+  /** 被忽略的参数说明（数据集接不住某个筛选）：卡片上标"未按 X 筛选" */
+  ignoredParams?: string[] | null
   /** 数据集的"角色 → 字段"映射（阶段6 点击联动把维度字段翻译成语义角色，跨数据集联动） */
   paramMap?: Record<string, string> | null
   /** 表格模型（图表类型为 table 时返回）：列、行、小计合计、合并信息；没有度量时为空 */

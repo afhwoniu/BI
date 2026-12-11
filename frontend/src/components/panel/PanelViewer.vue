@@ -57,6 +57,11 @@ const props = withDefaults(defineProps<{
   exportable?: boolean
   /** 铺满容器（报表里用）：不按固定行高，把容器高度平分给各行 */
   fill?: boolean
+  /**
+   * 要隐藏的参数编码（门户筛选栏接管时传）：面板里同编号新式筛选器（含参数引用）不显示控件，
+   * 但取值照常生效（门户栏的取值写进地址，这里解析后照常发给每张图）
+   */
+  hideParamCodes?: string[]
 }>(), {
   panelId: 0,
   token: '',
@@ -71,7 +76,8 @@ const props = withDefaults(defineProps<{
   embedded: false,
   extraParams: () => [],
   exportable: true,
-  fill: false
+  fill: false,
+  hideParamCodes: () => []
 })
 
 const emit = defineEmits<{
@@ -99,6 +105,16 @@ const effectiveVariant = computed(() => props.variant || (props.device === 'scre
 const filterRoles = ref<FilterRole[]>([])
 const linkageEnabled = ref(true)
 
+/** 门户筛选栏接管了哪些参数编码：这些筛选器不显示控件（取值照常生效） */
+const hiddenIds = computed(() => new Set(
+  (props.hideParamCodes || []).flatMap(code => filterRoles.value
+    .filter(fr => fr.paramCode === code || fr.id === code)
+    .map(fr => fr.id))
+))
+
+/** 界面上显示的筛选器（取数仍用完整的 filterRoles） */
+const visibleFilterRoles = computed(() => filterRoles.value.filter(fr => !hiddenIds.value.has(fr.id)))
+
 interface CanvasItem {
   i: string
   chartId: number
@@ -116,6 +132,8 @@ const canvasItems = ref<CanvasItem[]>([])
 const results = ref<Map<string, ChartQueryResult>>(new Map())
 const skipHints = ref<Map<string, string[]>>(new Map())
 const pendingHints = ref<Map<string, string[]>>(new Map())
+/** 被忽略的参数（数据集接不住某个筛选）：查询结果带回，卡片上标"未按 X 筛选" */
+const ignoredHints = ref<Map<string, string[]>>(new Map())
 
 const gridConfig = computed(() => getPanelGrid(props.device))
 
@@ -436,6 +454,7 @@ async function renderItem(itemKey: string) {
   const { params, filters, unbound, specOverride } = buildQueryPayload(item)
   skipHints.value.set(itemKey, unbound.length > 0 ? [`筛选器未绑定字段：${unbound.join('、')}，对该图表不生效`] : [])
   pendingHints.value.delete(itemKey)
+  ignoredHints.value.delete(itemKey)
   emit('item-queried', { key: itemKey, chartId: item.chartId, chartType: item.chartType, params, filters })
 
   try {
@@ -449,6 +468,8 @@ async function renderItem(itemKey: string) {
         results.value.delete(itemKey)
         return
       }
+      // 数据集接不住某个参数时服务端会给说明：卡片上标"未按 X 筛选"，别让没生效看着像生效了
+      if (res.data.ignoredParams?.length) ignoredHints.value.set(itemKey, res.data.ignoredParams)
       results.value.set(itemKey, res.data)
       const specJson = res.data.specJson
       item.spec = specJson ? JSON.parse(specJson) : null
@@ -508,11 +529,19 @@ onBeforeUnmount(() => {
 })
 
 watch(() => route.query, async () => {
-  if (props.embedded) return
-  const routeId = route.params.id
-  if (routeId !== undefined && props.panelId && String(routeId) !== String(props.panelId)) return
   await nextTick()
   if (disposed) return
+  if (props.embedded) {
+    // 门户里的面板：地址参数变了（门户筛选栏写地址）→ 重新解析取值并重查所有图，不整页重载
+    if (canvasItems.value.length) {
+      urlFilters.value = []
+      parseUrlParams()
+      await renderItemsBatched(canvasItems.value.map(i => i.i))
+    }
+    return
+  }
+  const routeId = route.params.id
+  if (routeId !== undefined && props.panelId && String(routeId) !== String(props.panelId)) return
   urlFilters.value = []
   filterValues.value = {}
   loadPanel()
@@ -522,6 +551,7 @@ watch([() => props.panelId, () => props.token, () => props.accessPassword, () =>
   results.value = new Map()
   skipHints.value = new Map()
   pendingHints.value = new Map()
+  ignoredHints.value = new Map()
   drillStates.value = new Map()
   linkage.value = null
   loadPanel()
@@ -559,7 +589,7 @@ defineExpose({
         <div class="pv-actions"><slot name="actions" /></div>
       </div>
       <div class="filter-bar">
-        <ParamFilterBar v-model="filterValues" :roles="filterRoles" @apply="applyFilters">
+        <ParamFilterBar v-model="filterValues" :roles="visibleFilterRoles" @apply="applyFilters">
           <el-button type="primary" size="small" :icon="RefreshRight" @click="applyFilters">查询</el-button>
         </ParamFilterBar>
       </div>
@@ -581,7 +611,7 @@ defineExpose({
       <div class="m-bar">
         <slot name="title-prefix" />
         <span class="m-title">{{ panelName }}</span>
-        <button v-if="filterRoles.length" type="button" class="m-btn" @click="filterDrawer = true">
+        <button v-if="visibleFilterRoles.length" type="button" class="m-btn" @click="filterDrawer = true">
           <el-icon><Filter /></el-icon>
           <span>筛选</span>
           <span v-if="activeParams.length" class="m-count">{{ activeParams.length }}</span>
@@ -592,7 +622,7 @@ defineExpose({
         <slot name="actions" />
       </div>
       <div v-if="activeParams.length || linkage" class="m-tags">
-        <template v-if="filterRoles.length">
+        <template v-if="visibleFilterRoles.length">
           <el-tag v-for="p in activeParams" :key="p.id" size="small" type="info" effect="plain" class="m-tag"
                   @click="filterDrawer = true">{{ p.label }}：{{ p.text }}</el-tag>
         </template>
@@ -628,7 +658,7 @@ defineExpose({
           :result="results.get(item.i) || null"
           :spec="item.spec"
           :pending="pendingHints.get(item.i) || []"
-          :hints="skipHints.get(item.i) || []"
+          :hints="[...(skipHints.get(item.i) || []), ...(ignoredHints.get(item.i) || [])]"
           @chart-click="(p: any) => handleChartClick(item.i, p)"
           @export="(f: TableExportFormat) => exportTable(item, f)"
         >
@@ -647,7 +677,7 @@ defineExpose({
     <!-- 手机端筛选抽屉 -->
     <el-drawer v-if="header === 'mobile'" v-model="filterDrawer" direction="btt" size="auto" class="m-filter-drawer">
       <template #header><span class="m-drawer-title">筛选条件</span></template>
-      <ParamFilterBar v-model="filterValues" :roles="filterRoles" stacked @apply="applyFilters" />
+      <ParamFilterBar v-model="filterValues" :roles="visibleFilterRoles" stacked @apply="applyFilters" />
       <template #footer>
         <div class="m-drawer-footer">
           <el-button @click="resetFilters">重置</el-button>

@@ -50,14 +50,25 @@ export interface FilterRole {
   required?: boolean
   /** 多选（仅 select / 组织树） */
   multi?: boolean
-  /** 默认值来源：fixed / currentUserOrg / currentUserDept / currentMonth */
+  /** 默认值来源：fixed / today / yesterday / thisWeek / last7Days / last30Days / thisMonth / currentMonth / lastMonth / thisQuarter / thisYear / lastYear / currentUserOrg / currentUserDept */
   defaultSource?: string
   /** defaultSource=fixed 时的默认值（多值逗号分隔） */
   defaultValue?: string
-  /** 选项来源：static（用 options）/ orgTree（组织树）/ datasetField（数据集字段去重值） */
+  /** 选项来源：static（用 options）/ orgTree（组织树）/ datasetField（数据集字段去重值；引用式参数可能带 labelField 两列取值） */
   optionsSource?: 'static' | 'orgTree' | 'datasetField'
   optionsDatasetId?: number
   optionsField?: string
+  // ---------- 以下为引用式参数（参数中心）在读取时补全出来的字段 ----------
+  /** 参数中心的参数编码（引用式筛选器才有；本地筛选器没有） */
+  paramCode?: string
+  /** 来自参数中心（保存时会被服务端还原成纯引用 {"id","param"}） */
+  isGlobal?: boolean
+  /** datasetColumns 来源的显示名字段（下拉显示 label、取值用 value） */
+  labelField?: string
+  /** 级联父参数编码（父参数变化时重新加载自己的选项） */
+  parentParam?: string
+  /** 引用的参数已被删除/停用：置灰不渲染控件 */
+  disabled?: boolean
 }
 
 export function defaultPanelDevices(legacyRefreshSeconds = 0): PanelDevicesConfig {
@@ -141,8 +152,7 @@ export function parsePanelConfig(configJson?: string | null): {
       })),
       linkageEnabled: true,
       devices
-    }
-  } catch {
+    }  } catch {
     return { version: 2, filterRoles: [], linkageEnabled: true, devices: defaultPanelDevices() }
   }
 }
