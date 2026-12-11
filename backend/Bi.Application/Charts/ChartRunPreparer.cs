@@ -1,3 +1,4 @@
+using Bi.Application.Params;
 using Bi.Application.Permissions;
 using Bi.Application.Sql;
 using Bi.Domain.Entities;
@@ -12,6 +13,9 @@ public sealed class ChartRun
     public Datasource Datasource = null!;
     public List<ChartFilterSpec> External = new();
     public ChartQueryPlan Plan = new();
+
+    /// <summary>参数解析时的说明（如"参数「院区」没有可用的字段，已忽略"）——带回前端让"没生效"看得见</summary>
+    public List<string> ParamHints = new();
 }
 
 /// <summary>
@@ -40,6 +44,9 @@ public sealed class ChartRunPreparer
     {
         var datasource = ds.Datasource;
         if (datasource == null) return (null, "图表或关联数据无效", null);
+
+        // SQL 参数数据集只能当下拉值域（参数中心）；图表的查询/预览/导出/门户在这里统一拦一道
+        if (DatasetSqlParamDef.HasSqlParams(ds.SqlParams)) return (null, DatasetSqlParamDef.OptionsOnlyMessage, null);
 
         // 禁用的数据源不能查，和 SQL 网关是同一条规则。必须放在这里：图表查询接口先读结果缓存、再走网关，
         // 只靠网关把关的话，禁用以后缓存里的结果还会被返回一段时间
@@ -74,7 +81,7 @@ public sealed class ChartRunPreparer
         if (!ChartRowPermission.IsEnforced(plan, rowDecision))
             return (null, $"行级数据权限未能生效，已拒绝{deniedVerb}。请联系管理员检查数据集的机构/科室字段设置。", null);
 
-        return (new ChartRun { Spec = spec, Ds = ds, Datasource = datasource, External = external, Plan = plan }, null, null);
+        return (new ChartRun { Spec = spec, Ds = ds, Datasource = datasource, External = external, Plan = plan, ParamHints = paramOutcome.Hints }, null, null);
     }
 
     /// <summary>构建数据集字段白名单（字段名 + 别名）</summary>

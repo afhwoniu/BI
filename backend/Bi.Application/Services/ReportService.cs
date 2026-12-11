@@ -63,7 +63,8 @@ public partial class ReportService : IReportService
             Name = report.Name,
             ReportType = report.ReportType,
             CoverImage = report.CoverImage,
-            ConfigJson = report.ConfigJson,
+            // 引用式参数（参数中心）：filterRoles 里的引用在读取时补全成完整定义（设计器与查看页同一份）
+            ConfigJson = await Bi.Application.Params.ParamFilterRef.ExpandAsync(_db, report.ConfigJson),
             Remark = report.Remark,
             IsPublished = report.IsPublished,
             PublishedAt = report.PublishedAt,
@@ -229,7 +230,8 @@ public partial class ReportService : IReportService
         if (name.Length == 0) throw new ReportValidationException("请填写报表名称");
         if (name.Length > 200) throw new ReportValidationException("报表名称不能超过 200 个字符");
 
-        var configJson = NormalizeJson(dto.ConfigJson, nullable: false, "报表设置")!;
+        var configJson = Bi.Application.Params.ParamFilterRef.Compress(
+            NormalizeJson(dto.ConfigJson, nullable: false, "报表设置")!)!;
         ValidateLogo(configJson);
         var pagesIn = dto.Pages ?? new List<ReportPageDocumentDto>();
         if (pagesIn.Count == 0) pagesIn.Add(new ReportPageDocumentDto { Title = "第1页" });
@@ -354,7 +356,9 @@ public partial class ReportService : IReportService
         report.Name = dto.Name;
         report.ReportType = dto.ReportType;
         report.CoverImage = dto.CoverImage;
-        report.ConfigJson = NormalizeJson(dto.ConfigJson, nullable: false, "报表设置")!;
+        // 引用式参数：带 isGlobal 标记的筛选器还原成纯引用，定义只在参数中心存一份
+        report.ConfigJson = Bi.Application.Params.ParamFilterRef.Compress(
+            NormalizeJson(dto.ConfigJson, nullable: false, "报表设置")!)!;
         report.Remark = dto.Remark;
         report.UpdatedAt = DateTime.UtcNow;
 
@@ -480,7 +484,8 @@ public partial class ReportService : IReportService
             Name = report.Name,
             ReportType = report.ReportType,
             CoverImage = report.CoverImage,
-            ConfigJson = report.ConfigJson,
+            // 引用式参数：报表设置与面板引用里的 filterRoles 引用都补全成完整定义（门户/查看页同一份）
+            ConfigJson = await Bi.Application.Params.ParamFilterRef.ExpandAsync(_db, report.ConfigJson),
             Pages = new List<ReportPageRenderDto>()
         };
 
@@ -525,7 +530,8 @@ public partial class ReportService : IReportService
                         Id = item.Panel.Id,
                         Name = item.Panel.Name,
                         PanelType = item.Panel.PanelType,
-                        ConfigJson = item.Panel.ConfigJson,
+                        // 面板引用在令牌模式（匿名门户）下是整份嵌入给 PanelViewer 的：引用式筛选器同样要补全
+                        ConfigJson = await Bi.Application.Params.ParamFilterRef.ExpandAsync(_db, item.Panel.ConfigJson),
                         Items = item.Panel.Items.OrderBy(pi => pi.SortOrder).Select(pi => new ReportPanelItemRenderDto
                         {
                             Id = pi.Id,

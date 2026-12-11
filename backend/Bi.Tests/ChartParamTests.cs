@@ -87,17 +87,21 @@ public class ChartParamTests
     // ---------- 时间参数 ----------
 
     [Fact]
-    public void Time_Param_Should_Build_Between_Filter()
+    public void Time_Param_Should_Build_HalfOpen_Range_Including_Full_Last_Day()
     {
         var ds = DatasetOf(("charge_time", "timestamp", "date"), ("dept_name", "text", "dim"));
         var outcome = Resolve(ds, new ChartParamInput { Key = "time", Role = "time", Value = Json("2026-02-01,2026-02-28") });
 
         Assert.Null(outcome.Error);
         Assert.Empty(outcome.Pending);
-        var f = Assert.Single(outcome.Filters);
-        Assert.Equal("charge_time", f.Field);
-        Assert.Equal("between", f.Operator);
-        Assert.Equal("""["2026-02-01","2026-02-28"]""", Raw(f.Value));
+        // 两条条件：>= 开始日 且 < 结束日次日（带时分秒的列也含结束日全天；参数中心的边界约定）
+        Assert.Equal(2, outcome.Filters.Count);
+        Assert.Equal("charge_time", outcome.Filters[0].Field);
+        Assert.Equal(">=", outcome.Filters[0].Operator);
+        Assert.Equal("2026-02-01", outcome.Filters[0].Value?.ToString());
+        Assert.Equal("charge_time", outcome.Filters[1].Field);
+        Assert.Equal("<", outcome.Filters[1].Operator);
+        Assert.Equal("2026-03-01", outcome.Filters[1].Value?.ToString());
     }
 
     [Fact]
@@ -105,13 +109,14 @@ public class ChartParamTests
     {
         var ds = DatasetOf(("d", "date", "date"));
         var range = Resolve(ds, new ChartParamInput { Key = "t", Role = "time", Value = JsonArr("2026-03-10", "2026-03-01") });
-        Assert.Contains("2026-03-01", Raw(range.Filters.Single().Value));
-        Assert.Contains("2026-03-10", Raw(range.Filters.Single().Value));
+        Assert.Equal(2, range.Filters.Count);
+        Assert.Equal("2026-03-01", range.Filters[0].Value?.ToString());
+        Assert.Equal("2026-03-11", range.Filters[1].Value?.ToString());   // 单日/结束日的次日
 
         var single = Resolve(ds, new ChartParamInput { Key = "t", Role = "time", Value = Json("2026-03-05") });
-        var f = single.Filters.Single();
-        Assert.Equal("between", f.Operator);
-        Assert.Contains("2026-03-05", Raw(f.Value));
+        Assert.Equal(2, single.Filters.Count);
+        Assert.Equal("2026-03-05", single.Filters[0].Value?.ToString());
+        Assert.Equal("2026-03-06", single.Filters[1].Value?.ToString());
     }
 
     [Fact]
@@ -131,9 +136,9 @@ public class ChartParamTests
         var outcome = Resolve(ds, new ChartParamInput { Key = "t", Role = "time", Required = true, DefaultSource = "currentMonth" });
         Assert.Null(outcome.Error);
         Assert.Empty(outcome.Pending);
-        var raw = Raw(outcome.Filters.Single().Value);
-        Assert.Contains(DateTime.Today.ToString("yyyy-MM-01"), raw);
-        Assert.Contains(DateTime.Today.ToString("yyyy-MM-dd"), raw);
+        Assert.Equal(2, outcome.Filters.Count);
+        Assert.Equal(DateTime.Today.ToString("yyyy-MM-01"), outcome.Filters[0].Value?.ToString());
+        Assert.Equal(DateTime.Today.AddDays(1).ToString("yyyy-MM-dd"), outcome.Filters[1].Value?.ToString()); // < 次日
     }
 
     // ---------- 机构/科室参数 ----------
@@ -364,7 +369,7 @@ public class ChartParamTests
             new ChartParamInput { Key = "dept", Role = "dept", Value = Json("9") },   // 科室参数传组织节点ID（节点9 = 内科/外科）
             new ChartParamInput { Key = "time", Role = "time", Value = Json("2026-02-01,2026-02-28") });
         Assert.Null(outcome.Error);
-        Assert.Equal(2, outcome.Filters.Count);
+        Assert.Equal(3, outcome.Filters.Count);   // 科室 IN + 时间两条（>= 开始 / < 结束日次日）
 
         var spec = new ChartSpecV2();
         spec.Dimensions.Add(new ChartSpecDimension { Field = "dept_name" });
@@ -372,7 +377,9 @@ public class ChartParamTests
         var allowed = new HashSet<string>(ds.Fields.Select(f => f.FieldName));
         var plan = ChartQueryEngine.BuildPlan(spec, "SELECT * FROM visit", "mysql", outcome.Filters, allowed);
         Assert.Contains("dept_name IN (@p0, @p1)", plan.MainSql);
-        Assert.Contains("BETWEEN @p2 AND @p3", plan.MainSql);
+        // 时间参数落成两条独立条件（>= 开始 且 < 结束日次日），参数顺序不变
+        Assert.Contains("charge_time >= @p2", plan.MainSql);
+        Assert.Contains("charge_time < @p3", plan.MainSql);
         Assert.Equal(4, plan.Parameters.Count);
     }
 }

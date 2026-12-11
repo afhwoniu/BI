@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Bi.Api.Auth;
+using Bi.Application.Params;
 using Bi.Application.Permissions;
 
 namespace Bi.Api.Controllers;
@@ -71,7 +72,9 @@ public class PanelController : ControllerBase
             Id = panel.Id,
             Name = panel.Name,
             PanelType = panel.PanelType,
-            ConfigJson = panel.ConfigJson,
+            // 引用式参数（参数中心）：filterRoles 里的 {"param":"dept"} 在读取时补全成完整定义，
+            // 设计器/预览/门户拿到的都是展开后的样子
+            ConfigJson = await ParamFilterRef.ExpandAsync(_db, panel.ConfigJson),
             Remark = panel.Remark,
             Items = panel.Items.OrderBy(i => i.SortOrder).Select(i => new PanelItemDto
             {
@@ -99,7 +102,8 @@ public class PanelController : ControllerBase
         {
             Name = dto.Name,
             PanelType = dto.PanelType,
-            ConfigJson = dto.ConfigJson,
+            // 引用式参数：带 isGlobal 标记的筛选器还原成纯引用，定义只在参数中心存一份
+            ConfigJson = ParamFilterRef.Compress(dto.ConfigJson),
             Remark = dto.Remark,
             CreatedAt = DateTime.UtcNow,
             UpdatedAt = DateTime.UtcNow
@@ -122,7 +126,8 @@ public class PanelController : ControllerBase
 
         entity.Name = dto.Name;
         entity.PanelType = dto.PanelType;
-        entity.ConfigJson = dto.ConfigJson;
+        // 引用式参数：带 isGlobal 标记的筛选器还原成纯引用
+        entity.ConfigJson = ParamFilterRef.Compress(dto.ConfigJson);
         entity.Remark = dto.Remark;
         entity.UpdatedAt = DateTime.UtcNow;
 

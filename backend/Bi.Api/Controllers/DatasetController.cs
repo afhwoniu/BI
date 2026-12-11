@@ -1,6 +1,7 @@
 using Bi.Api.Auth;
 using Bi.Api.Models;
 using Bi.Application.Charts;
+using Bi.Application.Params;
 using Bi.Application.Permissions;
 using Bi.Application.Services;
 using Bi.Application.Sql;
@@ -80,6 +81,8 @@ public partial class DatasetController : ControllerBase
             SqlText = ds.SqlText,
             ParamSchema = ds.ParamSchema,
             CalcFields = ds.CalcFields,
+            SqlParams = ds.SqlParams,
+            IsPublicOptions = ds.IsPublicOptions,
             Remark = ds.Remark,
             Fields = ds.Fields.OrderBy(f => f.SortOrder).Select(ToFieldDto).ToList(),
             PermissionFields = ToPermissionDto(ds.PermissionFields)
@@ -107,6 +110,29 @@ public partial class DatasetController : ControllerBase
     /// <summary>校验参数字段映射（阶段5 参数统一）；原样落库（null = 不动/清空由调用方决定）</summary>
     private static string? ValidateParamSchema(string? paramSchema)
         => string.IsNullOrWhiteSpace(paramSchema) ? null : DatasetParamMap.Validate(paramSchema);
+
+    /// <summary>
+    /// 校验 SQL 参数定义（参数中心·值域级联用）：JSON 形状、名字合法不重复、
+    /// SQL 里出现的 @占位 都有声明、声明的参数都在 SQL 里出现（声明了却不用，多半是漏改）。
+    /// </summary>
+    private static string? ValidateSqlParams(string? sqlParams, string sqlText)
+    {
+        var error = DatasetSqlParamDef.Validate(sqlParams);
+        if (error != null) return error;
+        var defs = DatasetSqlParamDef.Parse(sqlParams);
+        if (defs.Count == 0) return null;
+        var undeclared = DatasetSqlParamDef.FindUnDeclaredPlaceholder(sqlText, defs);
+        if (undeclared != null)
+            return $"SQL 里的参数 @{undeclared} 没有在\"SQL 参数\"里声明，请补充定义或从 SQL 里去掉";
+        // 反向：声明了但 SQL 里没用到
+        var placeholder = SqlSafetyValidator.NormalizeForInspectionPublic(sqlText, out _);
+        foreach (var def in defs)
+        {
+            if (!placeholder.Contains($"@{def.Name}", StringComparison.Ordinal))
+                return $"SQL 参数 \"{def.Name}\" 在 SQL 里没有用到，请去掉定义或在 SQL 里使用 @{def.Name}";
+        }
+        return null;
+    }
 
     /// <summary>
     // ---------- 可视化表关联（阶段8） ----------
@@ -281,12 +307,18 @@ public partial class DatasetController : ControllerBase
         var calcError = await ValidateCalcFieldsAsync(dto.CalcFields, dto.SqlText, dto.DatasourceId);
         if (calcError != null) return Ok(ApiResponse<long>.Fail(calcError));
 
+        // SQL 参数（参数中心·值域级联）：声明与占位互相核对
+        var sqlParamsError = ValidateSqlParams(dto.SqlParams, dto.SqlText);
+        if (sqlParamsError != null) return Ok(ApiResponse<long>.Fail(sqlParamsError));
+
         var entity = new Dataset
         {
             Name = dto.Name,
             DatasourceId = dto.DatasourceId,
             SqlText = dto.SqlText,
             ParamSchema = dto.ParamSchema,
+            SqlParams = string.IsNullOrWhiteSpace(dto.SqlParams) ? null : dto.SqlParams,
+            IsPublicOptions = dto.IsPublicOptions,
             Remark = dto.Remark,
             PermissionFields = permissionFields,
             CalcFields = string.IsNullOrWhiteSpace(dto.CalcFields) ? null : dto.CalcFields,
@@ -338,6 +370,10 @@ public partial class DatasetController : ControllerBase
             if (calcError != null) return Ok(ApiResponse<bool>.Fail(calcError));
         }
 
+        // SQL 参数（参数中心·值域级联）：声明与占位互相核对
+        var sqlParamsError = ValidateSqlParams(dto.SqlParams, dto.SqlText);
+        if (sqlParamsError != null) return Ok(ApiResponse<bool>.Fail(sqlParamsError));
+
         var entity = await _db.Datasets.Include(d => d.Fields).FirstOrDefaultAsync(d => d.Id == id);
         if (entity == null)
             return Ok(ApiResponse<bool>.Fail("数据集不存在", 404));
@@ -347,6 +383,8 @@ public partial class DatasetController : ControllerBase
         entity.DatasourceId = dto.DatasourceId;
         entity.SqlText = dto.SqlText;
         entity.ParamSchema = dto.ParamSchema;
+        entity.SqlParams = string.IsNullOrWhiteSpace(dto.SqlParams) ? null : dto.SqlParams;
+        entity.IsPublicOptions = dto.IsPublicOptions;
         entity.Remark = dto.Remark;
         entity.UpdatedAt = DateTime.UtcNow;
 
@@ -477,6 +515,9 @@ public partial class DatasetController : ControllerBase
             // 执行数据集 SQL 采样（50 行：列名/类型 + 值样本供编号列识别）。
             // 受数据范围限制的账号先按该数据集声明的机构/科室列过滤再采样：字段角色由值样本推断，不能用到范围外的行
             var sampleParameters = new List<BusinessSqlParam>();
+            // SQL 参数（值域数据集）：同步字段也按默认值绑定，不然带 @占位 的 SQL 执行不了
+            var syncBindings = DatasetSqlParamDef.Bind(dataset.SqlParams, null);
+            if (syncBindings != null) sampleParameters.AddRange(syncBindings);
             var sampleSql = await ApplyRowScopeAsync(dataset.SqlText, dataset.PermissionFields, datasource, sampleParameters, HttpContext.RequestAborted);
             var result = await _sqlGateway.ExecuteAsync(new BusinessQueryRequest
             {
@@ -613,6 +654,9 @@ public partial class DatasetController : ControllerBase
 
             // ★ 行级数据权限：受数据范围限制的账号，预览也要按表单里声明的机构/科室列过滤行（之前预览是整表原样返回）
             var parameters = new List<BusinessSqlParam>();
+            // SQL 参数（草稿）：按默认值绑定，不然带 @占位 的 SQL 执行不了
+            var draftBindings = DatasetSqlParamDef.Bind(dto.SqlParams, null);
+            if (draftBindings != null) parameters.AddRange(draftBindings);
             var declared = dto.PermissionFields == null
                 ? null
                 : PermissionFieldMap.ToJson(new PermissionFieldMap { Org = dto.PermissionFields.Org, Dept = dto.PermissionFields.Dept });
@@ -679,6 +723,9 @@ public partial class DatasetController : ControllerBase
         try
         {
             var parameters = new List<BusinessSqlParam>();
+            // SQL 参数（值域数据集）：取值也按默认值绑定
+            var valueBindings = DatasetSqlParamDef.Bind(dataset.SqlParams, null);
+            if (valueBindings != null) parameters.AddRange(valueBindings);
             var innerSql = await ApplyRowScopeAsync(dataset.SqlText, dataset.PermissionFields, dataset.Datasource, parameters, HttpContext.RequestAborted);
             var sql = $"SELECT DISTINCT {field} AS param_value FROM ({innerSql.Trim().TrimEnd(';')}) AS t WHERE {field} IS NOT NULL";
             sql = BusinessSqlLimiter.Apply(sql, dataset.Datasource.Type, maxRows, BusinessRowLimitMode.Append);

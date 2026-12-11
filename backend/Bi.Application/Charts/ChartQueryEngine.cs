@@ -124,7 +124,7 @@ public class ChartTableQuery
     }
 }
 
-/// <summary>日期范围（来自外部筛选的 between / >=+<= 组合）</summary>
+/// <summary>日期范围（来自外部筛选的 between / >=+< 组合）</summary>
 public class DateRangeInfo
 {
     public string DateField { get; set; } = string.Empty;
@@ -135,6 +135,12 @@ public class DateRangeInfo
 
     public DateTime? StartValue { get; set; }
     public DateTime? EndValue { get; set; }
+
+    /// <summary>
+    /// EndValue 是不是"排他"边界（true = 来自「&lt; 结束日次日」的条件，区间含 EndValue 前一天全天；
+    /// false = 来自 BETWEEN 的"含结束日"写法）。同环比的平移与环比步长按它区分，KPI 对比区间统一按含结束日全天算。
+    /// </summary>
+    public bool EndExclusive { get; set; }
 }
 
 /// <summary>KPI 同环比结果</summary>
@@ -306,6 +312,12 @@ public static class ChartQueryEngine
         }
 
         var whereParts = new List<string>();
+        // KPI（无维度）对比 SQL 的外层 WHERE：与主查询的 WHERE 相同，但不含"作为本期区间依据"的时间条件——
+        // 否则上期/去年同期会被外层条件夹回本期，三个区间全变成同一个数。
+        // 时间参数（主查询）照常带期间筛选，KPI 的本期值和图上数值一致（不再返回全量）。
+        var compareWhereParts = new List<string>();
+        var compareWhereParams = new List<BusinessSqlParam>();
+
         DateRangeInfo? dateRange = null;
 
         var allFilters = new List<ChartFilterSpec>();
@@ -321,13 +333,20 @@ public static class ChartQueryEngine
 
             if (isDateRangeFilter && dim == null)
             {
-                // KPI 场景：仅提取区间值
+                // KPI 场景：提取区间值；同时把条件带进主查询的 WHERE（图上数值与同环比的本期一致，导出不再是全量），
+                // 但不进对比 SQL 的外层 WHERE（见 compareWhereParts 的注释）
                 var r = ExtractDateRange(f);
                 if (r != null)
                 {
                     dateRange ??= new DateRangeInfo { DateField = compareDateField };
                     dateRange.StartValue ??= r.StartValue;
                     dateRange.EndValue ??= r.EndValue;
+                    dateRange.EndExclusive |= r.EndExclusive;
+                    if (ChartSqlBuilder.TryBuildCondition(f, allowedFields, parameters, ref paramIndex, out var kpiCond, out _))
+                    {
+                        whereParts.Add(kpiCond!);
+                        if (f.IsRowPermission) plan.RowPermissionFilters++;
+                    }
                     continue;
                 }
                 // 无法解析为区间的日期条件按普通筛选处理
@@ -337,6 +356,9 @@ public static class ChartQueryEngine
             if (ChartSqlBuilder.TryBuildCondition(f, allowedFields, parameters, ref paramIndex, out var cond, out var skip))
             {
                 whereParts.Add(cond!);
+                compareWhereParts.Add(cond!);
+                foreach (var p in parameters.Skip(indexBefore))
+                    compareWhereParams.Add(new BusinessSqlParam(p.Name, p.Value));
                 if (f.IsRowPermission) plan.RowPermissionFilters++;
 
                 if (isDateRangeFilter && dim != null)
@@ -403,7 +425,7 @@ public static class ChartQueryEngine
             // 无维度：整表聚合（一条 SQL 出全部度量）
             plan.MainSql = $"SELECT {string.Join(", ", measureParts)} FROM ({inner}) AS t";
             plan.Parameters = parameters;
-            BuildKpiCompareIfNeeded(spec, baseSql, dbType, allowedFields, plan, whereParts, parameters);
+            BuildKpiCompareIfNeeded(spec, baseSql, dbType, allowedFields, plan, compareWhereParts, compareWhereParams);
             return plan;
         }
 
@@ -894,7 +916,7 @@ public static class ChartQueryEngine
 
     private static void BuildKpiCompareIfNeeded(
         ChartSpecV2 spec, string baseSql, string dbType, HashSet<string>? allowedFields,
-        ChartQueryPlan plan, List<string> whereParts, List<BusinessSqlParam> whereParams)
+        ChartQueryPlan plan, List<string> compareWhereParts, List<BusinessSqlParam> compareWhereParams)
     {
         var cmp = spec.Compare;
         if (cmp == null || (!cmp.YoyEnabled && !cmp.MomEnabled)) return;
@@ -907,9 +929,13 @@ public static class ChartQueryEngine
 
         var dateCol = cmp.DateField;
         var start = plan.DateRange.StartValue.Value;
-        var end = plan.DateRange.EndValue.Value;
-        var span = end - start;
-        var pi = whereParams.Count;
+        // 本期区间统一按"含结束日全天"算：EndExclusive=true 时 EndValue 已是排他边界（来自「< 结束日次日」），
+        // 否则（旧 BETWEEN 写法）EndValue 是"含结束日"，排他边界再加一天——修掉"本期少算最后一天"的错。
+        var endEx = plan.DateRange.EndExclusive
+            ? plan.DateRange.EndValue.Value
+            : plan.DateRange.EndValue.Value.AddDays(1);
+        var span = endEx - start;
+        var pi = compareWhereParams.Count;
 
         var cs = $"@ks{pi}";
         var ce = $"@ke{pi}";
@@ -935,15 +961,15 @@ public static class ChartQueryEngine
             };
         }
 
-        // 期间筛选（与日期字段同名的条件）不进 WHERE，仅作为三区间的切分依据；
-        // 其他筛选（如科室）随 whereParts 生效于三个区间。
-        var whereSql = whereParts.Count > 0 ? $" WHERE {string.Join(" AND ", whereParts)}" : string.Empty;
+        // 外层 WHERE 只带非时间的筛选（如科室）；本期的时间条件只作三区间的切分依据——
+        // 不带进去的话上期/去年同期会被夹回本期。本期区间 = [start, endEx)，上期 = 前移一个等长区间，去年同期 = 平移一年。
+        var whereSql = compareWhereParts.Count > 0 ? $" WHERE {string.Join(" AND ", compareWhereParts)}" : string.Empty;
         plan.KpiCompareSql = $"SELECT {AggCase()} FROM ({baseSql.Trim().TrimEnd(';')}) AS t{whereSql}";
-        plan.KpiCompareParameters = new List<BusinessSqlParam>(whereParams)
+        plan.KpiCompareParameters = new List<BusinessSqlParam>(compareWhereParams)
         {
-            new(cs, start), new(ce, end),
-            new(ps, start - span), new(pe, end - span),
-            new(ys, start.AddYears(-1)), new(ye, end.AddYears(-1))
+            new(cs, start), new(ce, endEx),
+            new(ps, start - span), new(pe, endEx - span),
+            new(ys, start.AddYears(-1)), new(ye, endEx.AddYears(-1))
         };
     }
 
@@ -1361,6 +1387,8 @@ public static class ChartQueryEngine
             if (DateTime.TryParse(f.Value?.ToString(), out var e))
             {
                 range.EndValue = e;
+                // 「< 结束日次日」的写法（时间参数的统一落法）：EndValue 是排他边界，区间含结束日全天
+                range.EndExclusive = op == "<";
                 return range;
             }
         }

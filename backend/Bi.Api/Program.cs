@@ -50,6 +50,8 @@ builder.Services.AddScoped<ISlowQueryService, SlowQueryService>();
 builder.Services.AddScoped<IBusinessSqlGateway, BusinessSqlGateway>();
 // 阶段5 参数统一：图表查询的 params → 字段筛选（机构节点翻译、数据范围核对、必填校验）
 builder.Services.AddScoped<Bi.Application.Charts.ChartParamResolver>();
+// 参数中心：下拉选项解析（固定列表/组织树/数据集字段/数据集两列级联），60 秒缓存
+builder.Services.AddScoped<Bi.Application.Params.ParamOptionsResolver>();
 // 查询准备（定义、行级权限、参数 → 查询计划）与导出建表：图表查询/导出与报表导出共用同一段
 builder.Services.AddScoped<Bi.Application.Charts.ChartRunPreparer>();
 builder.Services.AddScoped<Bi.Application.Charts.ChartTableExportService>();

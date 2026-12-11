@@ -43,6 +43,9 @@ public class BackupData
 
     /// <summary>门户菜单的角色授权（2026-12 起）：按角色编码匹配，库里没有这个角色就跳过</summary>
     public List<RoleMenuAuthBackup> RoleMenuAuths { get; set; } = new();
+
+    /// <summary>参数中心的参数定义（2026-12 起）：按编码匹配，已存在且 overwrite 才覆盖</summary>
+    public List<ParamDefBackup> Params { get; set; } = new();
 }
 
 /// <summary>
@@ -61,6 +64,7 @@ public class ImportResult
     public int KpiDefinitionsImported { get; set; }
     public int PublishesImported { get; set; }
     public int RoleMenusImported { get; set; }
+    public int ParamsImported { get; set; }
 
     /// <summary>导入时跳过的内容说明（对象不在、角色不在等），拼进结果消息</summary>
     public List<string> Skipped { get; } = new();
@@ -84,6 +88,36 @@ public class DatasetBackup
     public string? ParamsJson { get; set; }
     public string? Remark { get; set; }
     public List<DatasetFieldBackup> Fields { get; set; } = new();
+
+    /// <summary>SQL 参数定义（参数中心·值域级联用）</summary>
+    public string? SqlParams { get; set; }
+
+    /// <summary>允许匿名门户取值（参数中心的下拉选项用）</summary>
+    public bool IsPublicOptions { get; set; }
+}
+
+/// <summary>参数中心的参数定义备份：按编码匹配（编码即引用，比编号稳）</summary>
+public class ParamDefBackup
+{
+    public string Code { get; set; } = "";
+    public string Name { get; set; } = "";
+    public string Role { get; set; } = "custom";
+    public string ControlType { get; set; } = "daterange";
+    public bool Required { get; set; }
+    public bool Multi { get; set; }
+    public string? DefaultSource { get; set; }
+    public string? DefaultValue { get; set; }
+
+    /// <summary>值域来源配置 JSON；数据集来源的 datasetId 导入时按 OptionsDatasetName 映射成新编号，映射不上跳过</summary>
+    public string? OptionsConfig { get; set; }
+
+    /// <summary>值域数据集的名称（导出时从 datasetId 解析；导入时按名字映射成新库的编号）</summary>
+    public string? OptionsDatasetName { get; set; }
+
+    public int SortOrder { get; set; }
+    public bool IsEnabled { get; set; } = true;
+    public bool IsPreset { get; set; }
+    public string? Remark { get; set; }
 }
 
 public class DatasetFieldBackup
@@ -151,6 +185,9 @@ public class MenuBackup
 
     /// <summary>挂的发布在 Publishes 列表里的序号（-1 或越界 = 没挂）</summary>
     public int PublishIndex { get; set; } = -1;
+
+    /// <summary>门户筛选组（参数中心）：这项菜单的筛选栏显示哪些参数编码</summary>
+    public List<string>? ParamCodes { get; set; }
 
     public string? Remark { get; set; }
 }
@@ -239,6 +276,8 @@ public class BackupService : IBackupService
             DatasourceName = d.Datasource?.Name ?? "",
             SqlText = d.SqlText,
             ParamsJson = d.ParamSchema,
+            SqlParams = d.SqlParams,
+            IsPublicOptions = d.IsPublicOptions,
             Remark = d.Remark,
             Fields = d.Fields.Select(f => new DatasetFieldBackup
             {
@@ -249,6 +288,30 @@ public class BackupService : IBackupService
                 AggType = f.AggType,
                 SortOrder = f.SortOrder
             }).ToList()
+        }).ToList();
+
+        // 导出参数定义（参数中心）；数据集来源的值域把 datasetId 解析成数据集名，导入时按名字映射回来
+        var datasetNameById = datasets.ToDictionary(d => d.Id, d => d.Name);
+        data.Params = (await _db.ParamDefs.OrderBy(p => p.SortOrder).ToListAsync()).Select(p =>
+        {
+            var cfg = Bi.Application.Params.ParamOptionsConfig.Parse(p.OptionsConfig);
+            return new ParamDefBackup
+            {
+                Code = p.Code,
+                Name = p.Name,
+                Role = p.Role,
+                ControlType = p.ControlType,
+                Required = p.IsRequired,
+                Multi = p.IsMulti,
+                DefaultSource = p.DefaultSource,
+                DefaultValue = p.DefaultValue,
+                OptionsConfig = p.OptionsConfig,
+                OptionsDatasetName = cfg?.DatasetId is > 0 ? datasetNameById.GetValueOrDefault(cfg.DatasetId.Value) : null,
+                SortOrder = p.SortOrder,
+                IsEnabled = p.IsEnabled,
+                IsPreset = p.IsPreset,
+                Remark = p.Remark
+            };
         }).ToList();
 
         // 导出图表
@@ -330,6 +393,9 @@ public class BackupService : IBackupService
             MenuType = m.MenuType,
             LinkUrl = m.LinkUrl,
             PublishIndex = m.PublishId != null && publishIndex.ContainsKey(m.PublishId.Value) ? publishIndex[m.PublishId.Value] : -1,
+            ParamCodes = string.IsNullOrWhiteSpace(m.ParamCodes)
+                ? null
+                : System.Text.Json.JsonSerializer.Deserialize<List<string>>(m.ParamCodes),
             Remark = m.Remark
         }).ToList();
 
@@ -416,20 +482,24 @@ public class BackupService : IBackupService
             await _db.SaveChangesAsync();
 
             // 导入数据集（需要先有数据源）
+            var datasetIdByName = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
             foreach (var ds in data.Datasets)
             {
                 var datasource = await _db.Datasources.FirstOrDefaultAsync(d => d.Name == ds.DatasourceName);
                 if (datasource == null) continue;
 
                 var existing = await _db.Datasets.Include(d => d.Fields).FirstOrDefaultAsync(d => d.Name == ds.Name);
-                if (existing != null && !overwrite) continue;
+                if (existing != null && !overwrite) { datasetIdByName[ds.Name] = existing.Id; continue; }
 
                 if (existing != null)
                 {
                     existing.DatasourceId = datasource.Id;
                     existing.SqlText = ds.SqlText;
                     existing.ParamSchema = ds.ParamsJson;
+                    existing.SqlParams = string.IsNullOrWhiteSpace(ds.SqlParams) ? null : ds.SqlParams;
+                    existing.IsPublicOptions = ds.IsPublicOptions;
                     existing.Remark = ds.Remark;
+                    datasetIdByName[ds.Name] = existing.Id;
                     _db.DatasetFields.RemoveRange(existing.Fields);
                     foreach (var f in ds.Fields)
                     {
@@ -453,10 +523,13 @@ public class BackupService : IBackupService
                         DatasourceId = datasource.Id,
                         SqlText = ds.SqlText,
                         ParamSchema = ds.ParamsJson,
+                        SqlParams = string.IsNullOrWhiteSpace(ds.SqlParams) ? null : ds.SqlParams,
+                        IsPublicOptions = ds.IsPublicOptions,
                         Remark = ds.Remark
                     };
                     _db.Datasets.Add(dataset);
                     await _db.SaveChangesAsync();
+                    datasetIdByName[ds.Name] = dataset.Id;
 
                     foreach (var f in ds.Fields)
                     {
@@ -475,6 +548,9 @@ public class BackupService : IBackupService
                 result.DatasetsImported++;
             }
             await _db.SaveChangesAsync();
+
+            // ---------- 参数中心的参数定义（2026-12 起备份里才有；按编码匹配，数据集来源按名字映射新编号） ----------
+            await ImportParamsAsync(data, overwrite, result, datasetIdByName);
 
             // ---------- 门户：发布记录、菜单、角色授权（2026-12 起备份里才有；旧备份没有这几段就跳过） ----------
             var publishIdByIndex = await ImportPublishesAsync(data, overwrite, result);
@@ -497,6 +573,78 @@ public class BackupService : IBackupService
     }
 
     // ---------- 门户的导入（发布 / 菜单 / 角色授权） ----------
+
+    /// <summary>
+    /// 导入参数定义：按编码匹配。已存在且不覆盖时跳过；值域是数据集来源时，
+    /// datasetId 按 OptionsDatasetName（导出时记录的数据集名）映射成新库的编号，映射不上就说明跳过原因。
+    /// </summary>
+    private async Task ImportParamsAsync(
+        BackupData data, bool overwrite, ImportResult result, Dictionary<string, long> datasetIdByName)
+    {
+        if (data.Params.Count == 0) return;
+        foreach (var pb in data.Params)
+        {
+            var optionsConfig = pb.OptionsConfig;
+            var cfg = Bi.Application.Params.ParamOptionsConfig.Parse(optionsConfig);
+            if (cfg is { Source: "datasetField" or "datasetColumns", DatasetId: > 0 })
+            {
+                // 优先按备份里记录的数据集名映射；没有名字（极老的备份）且编号对不上时提示重配
+                if (!string.IsNullOrEmpty(pb.OptionsDatasetName)
+                    && datasetIdByName.TryGetValue(pb.OptionsDatasetName, out var newId)
+                    && newId != cfg.DatasetId)
+                {
+                    cfg = cfg with { DatasetId = newId };
+                    optionsConfig = cfg.Serialize();
+                }
+                else if (string.IsNullOrEmpty(pb.OptionsDatasetName)
+                    || !datasetIdByName.ContainsKey(pb.OptionsDatasetName))
+                {
+                    result.Skipped.Add($"参数「{pb.Name}」的值域数据集「{pb.OptionsDatasetName ?? $"#{cfg.DatasetId}"}」不在库里，导入后请到参数中心重新选择数据集");
+                }
+            }
+
+            var existing = await _db.ParamDefs.FirstOrDefaultAsync(p => p.Code == pb.Code);
+            if (existing != null)
+            {
+                if (!overwrite) continue;
+                existing.Name = pb.Name;
+                existing.Role = pb.Role;
+                existing.ControlType = pb.ControlType;
+                existing.IsRequired = pb.Required;
+                existing.IsMulti = pb.Multi;
+                existing.DefaultSource = pb.DefaultSource;
+                existing.DefaultValue = pb.DefaultValue;
+                existing.OptionsConfig = optionsConfig;
+                existing.SortOrder = pb.SortOrder;
+                existing.IsEnabled = pb.IsEnabled;
+                existing.Remark = pb.Remark;
+                existing.UpdatedAt = DateTime.UtcNow;
+                result.ParamsImported++;
+                continue;
+            }
+
+            _db.ParamDefs.Add(new Bi.Domain.Entities.BiParamDef
+            {
+                Code = pb.Code,
+                Name = pb.Name,
+                Role = string.IsNullOrWhiteSpace(pb.Role) ? "custom" : pb.Role,
+                ControlType = string.IsNullOrWhiteSpace(pb.ControlType) ? "daterange" : pb.ControlType,
+                IsRequired = pb.Required,
+                IsMulti = pb.Multi,
+                DefaultSource = pb.DefaultSource,
+                DefaultValue = pb.DefaultValue,
+                OptionsConfig = optionsConfig,
+                SortOrder = pb.SortOrder,
+                IsEnabled = pb.IsEnabled,
+                IsPreset = pb.IsPreset,
+                Remark = pb.Remark,
+                CreatedAt = DateTime.UtcNow,
+                UpdatedAt = DateTime.UtcNow
+            });
+            result.ParamsImported++;
+        }
+        await _db.SaveChangesAsync();
+    }
 
     /// <summary>
     /// 导入发布记录。对象按 名称+类型 在库里找（面板/报表/图表本身不在这次导入范围，找不到就跳过并说明）；
@@ -610,6 +758,9 @@ public class BackupService : IBackupService
                     existing.LinkUrl = mb.LinkUrl ?? mb.Path;
                     existing.SortOrder = mb.SortOrder;
                     existing.IsVisible = mb.IsEnabled;
+                    existing.ParamCodes = mb.ParamCodes is { Count: > 0 }
+                        ? JsonSerializer.Serialize(mb.ParamCodes)
+                        : null;
                     existing.Remark = mb.Remark;
                     if (newFormat) existing.MenuType = menuType;
                     existing.UpdatedAt = DateTime.UtcNow;
@@ -628,6 +779,9 @@ public class BackupService : IBackupService
                 LinkUrl = mb.LinkUrl ?? mb.Path,
                 SortOrder = mb.SortOrder,
                 IsVisible = mb.IsEnabled,
+                ParamCodes = mb.ParamCodes is { Count: > 0 }
+                    ? JsonSerializer.Serialize(mb.ParamCodes)
+                    : null,
                 Remark = mb.Remark,
                 CreatedAt = DateTime.UtcNow
             };

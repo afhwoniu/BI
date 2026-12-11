@@ -32,6 +32,12 @@ public class DatasetDetailDto
 
     /// <summary>行级计算字段（阶段7）：JSON 数组 [{"name","expr"}]，详情原样带回</summary>
     public string? CalcFields { get; set; }
+
+    /// <summary>SQL 参数定义（参数中心·值域级联用）：[{"name","type","defaultValue","description"}]；声明了参数的数据集只能当值域用</summary>
+    public string? SqlParams { get; set; }
+
+    /// <summary>允许匿名门户取值（参数中心的下拉选项用）</summary>
+    public bool IsPublicOptions { get; set; }
 }
 
 /// <summary>
@@ -74,6 +80,12 @@ public class DatasetCreateDto
 
     /// <summary>行级计算字段（阶段7）：JSON 数组 [{"name","expr"}]，保存时校验并试运行</summary>
     public string? CalcFields { get; set; }
+
+    /// <summary>SQL 参数定义（参数中心·值域级联用）</summary>
+    public string? SqlParams { get; set; }
+
+    /// <summary>允许匿名门户取值（参数中心的下拉选项用）</summary>
+    public bool IsPublicOptions { get; set; }
 }
 
 /// <summary>
@@ -93,6 +105,12 @@ public class DatasetUpdateDto
 
     /// <summary>行级计算字段（阶段7）；传 null 表示不改</summary>
     public string? CalcFields { get; set; }
+
+    /// <summary>SQL 参数定义（参数中心·值域级联用）</summary>
+    public string? SqlParams { get; set; }
+
+    /// <summary>允许匿名门户取值（参数中心的下拉选项用）</summary>
+    public bool IsPublicOptions { get; set; }
 }
 
 /// <summary>
@@ -106,6 +124,9 @@ public class DatasetPreviewDto
 
     /// <summary>表单里当前选择的数据权限列：受数据范围限制的账号预览时按它过滤行</summary>
     public PermissionFieldDto? PermissionFields { get; set; }
+
+    /// <summary>表单里当前配置的 SQL 参数（草稿）：预览时按默认值绑定，不然带 @占位 的 SQL 执行不了</summary>
+    public string? SqlParams { get; set; }
 }
 
 /// <summary>

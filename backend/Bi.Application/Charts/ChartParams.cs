@@ -223,11 +223,20 @@ public static class ChartParamCore
                         continue;
                     }
                     if (s > e) (s, e) = (e, s);
+                    // 含开始日、含结束日全天：落成 >= 开始日 且 < 结束日次日。
+                    // 以前是 BETWEEN 结束日当天零点，带时分秒的列会漏掉结束日白天的数据（"今日/本月/今年"都受影响）。
+                    // 拆成两条独立条件后，查询引擎的日期区间提取（同环比平移用）按参数名各取一条，平移语义不变。
                     outcome.Filters.Add(new ChartFilterSpec
                     {
                         Field = field,
-                        Operator = "between",
-                        Value = JsonSerializer.SerializeToElement(new[] { s.ToString("yyyy-MM-dd"), e.ToString("yyyy-MM-dd") })
+                        Operator = ">=",
+                        Value = JsonSerializer.SerializeToElement(s.Date.ToString("yyyy-MM-dd"))
+                    });
+                    outcome.Filters.Add(new ChartFilterSpec
+                    {
+                        Field = field,
+                        Operator = "<",
+                        Value = JsonSerializer.SerializeToElement(e.Date.AddDays(1).ToString("yyyy-MM-dd"))
                     });
                     break;
                 }
@@ -385,25 +394,17 @@ public static class ChartParamCore
 
     private static (List<string> Values, string? Error) ResolveDefault(ChartParamInput input, string role, long? userOrgId)
     {
+        // 「当前用户」两类要查账号所属组织，在这里单独解析（其余规则交给 ParamDefaultValue 纯函数）
         switch ((input.DefaultSource ?? string.Empty).Trim().ToLowerInvariant())
         {
-            case "fixed":
-                var fixedValue = input.DefaultValue ?? string.Empty;
-                var values = fixedValue.Split(',').Select(x => x.Trim()).Where(x => x.Length > 0).ToList();
-                return (values, null);
             case "currentuserorg" or "currentuserdept":
                 if (role is not ("org" or "dept"))
                     return (new List<string>(), $"参数「{input.Label ?? input.Key}」的默认值来源是当前用户组织，但参数角色不是机构/科室");
                 if (userOrgId is null or <= 0)
                     return (new List<string>(), "当前账号没有所属组织，无法应用\"当前用户组织\"默认值");
                 return (new List<string> { userOrgId.Value.ToString() }, null);
-            case "currentmonth":
-                if (role != "time")
-                    return (new List<string>(), $"参数「{input.Label ?? input.Key}」的默认值来源是本月，但参数角色不是时间");
-                var today = DateTime.Today;
-                return (new List<string> { new DateTime(today.Year, today.Month, 1).ToString("yyyy-MM-dd"), today.ToString("yyyy-MM-dd") }, null);
             default:
-                return (new List<string>(), null);
+                return Bi.Application.Params.ParamDefaultValue.Resolve(input.DefaultSource, input.DefaultValue, role, DateTime.Today);
         }
     }
 

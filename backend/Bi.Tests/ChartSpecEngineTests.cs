@@ -412,11 +412,17 @@ public class ChartSpecAndEngineTests
 
         var plan = ChartQueryEngine.BuildPlan(spec, "SELECT 1", "mysql", external, Allowed);
 
-        // 非日期筛选（科室）必须生效于 KPI 的三个区间
+        // 非日期筛选（科室）必须生效于 KPI 的三个区间；期间条件只作区间切分依据、不再进对比 SQL 的外层 WHERE
+        // （主查询仍带期间筛选，见下），否则上期/去年同期会被夹回本期
         Assert.NotNull(plan.KpiCompareSql);
-        Assert.Contains("WHERE 科室 = @p0", plan.KpiCompareSql);
+        Assert.Contains("WHERE 科室 = @p2", plan.KpiCompareSql);   // @p0/@p1 是期间条件，不进对比 SQL
+        Assert.DoesNotContain("@p0", plan.KpiCompareSql);          // 外层 WHERE 不含期间条件（区间表达式里的日期列是三区间的切分依据，应当存在）
         Assert.Contains("内科", plan.KpiCompareParameters!.Select(x => x.Value).Cast<string>());
         Assert.Equal(7, plan.KpiCompareParameters!.Count); // 科室 1 个 + 区间 6 个
+
+        // 主查询照常带期间筛选：KPI 图上数值与同环比里的本期一致，不再返回全量。
+        // （这里喂的是静态 BETWEEN 筛选，落法仍是 BETWEEN；时间参数才落成 >= / < 结束日次日，见 ParamCenterTests）
+        Assert.Contains("就诊日期 BETWEEN @p0 AND @p1", plan.MainSql);
     }
 
     [Fact]

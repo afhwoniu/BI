@@ -67,6 +67,9 @@ public class BiDbContext : DbContext
     // 数据权限
     public DbSet<DataRule> DataRules => Set<DataRule>();
 
+    // 参数中心（参数统一定义）
+    public DbSet<BiParamDef> ParamDefs => Set<BiParamDef>();
+
     // RAG知识库
     public DbSet<KnowledgeCategory> KnowledgeCategories => Set<KnowledgeCategory>();
     public DbSet<KnowledgeDocument> KnowledgeDocuments => Set<KnowledgeDocument>();
@@ -107,6 +110,8 @@ public class BiDbContext : DbContext
             entity.Property(e => e.DatasourceId).HasColumnName("datasource_id");
             entity.Property(e => e.SqlText).HasColumnName("sql_text").IsRequired();
             entity.Property(e => e.ParamSchema).HasColumnName("param_schema").HasColumnType("jsonb");
+            entity.Property(e => e.SqlParams).HasColumnName("sql_params").HasColumnType("jsonb");
+            entity.Property(e => e.IsPublicOptions).HasColumnName("is_public_options").HasDefaultValue(false);
             entity.Property(e => e.Remark).HasColumnName("remark").HasMaxLength(500);
             entity.Property(e => e.PermissionFields).HasColumnName("permission_fields").HasMaxLength(200);
             entity.Property(e => e.CalcFields).HasColumnName("calc_fields").HasColumnType("jsonb");
@@ -421,6 +426,7 @@ public class BiDbContext : DbContext
             entity.Property(e => e.PublishId).HasColumnName("publish_id");
             entity.Property(e => e.SortOrder).HasColumnName("sort_order").HasDefaultValue(0);
             entity.Property(e => e.IsVisible).HasColumnName("is_visible").HasDefaultValue(true);
+            entity.Property(e => e.ParamCodes).HasColumnName("param_codes").HasColumnType("jsonb");
             entity.Property(e => e.Remark).HasColumnName("remark").HasMaxLength(500);
             entity.Property(e => e.CreatedAt).HasColumnName("created_at");
             entity.Property(e => e.UpdatedAt).HasColumnName("updated_at");
@@ -849,6 +855,31 @@ public class BiDbContext : DbContext
             entity.Property(e => e.CompletedAt).HasColumnName("completed_at");
             entity.Property(e => e.CreatedAt).HasColumnName("created_at");
             entity.HasComment("知识库测试运行记录表");
+        });
+
+        // 参数中心表配置（参数统一定义，面板/报表/门户按编码引用）
+        modelBuilder.Entity<BiParamDef>(entity =>
+        {
+            entity.ToTable("bi_param_def");
+            entity.HasKey(e => e.Id);
+            entity.Property(e => e.Id).HasColumnName("id");
+            entity.Property(e => e.Code).HasColumnName("code").HasMaxLength(64).IsRequired();
+            entity.Property(e => e.Name).HasColumnName("name").HasMaxLength(100).IsRequired();
+            entity.Property(e => e.Role).HasColumnName("role").HasMaxLength(20).HasDefaultValue("custom");
+            entity.Property(e => e.ControlType).HasColumnName("control_type").HasMaxLength(20).HasDefaultValue("daterange");
+            entity.Property(e => e.IsRequired).HasColumnName("is_required").HasDefaultValue(false);
+            entity.Property(e => e.IsMulti).HasColumnName("is_multi").HasDefaultValue(false);
+            entity.Property(e => e.DefaultSource).HasColumnName("default_source").HasMaxLength(30);
+            entity.Property(e => e.DefaultValue).HasColumnName("default_value").HasMaxLength(200);
+            entity.Property(e => e.OptionsConfig).HasColumnName("options_config").HasColumnType("jsonb");
+            entity.Property(e => e.SortOrder).HasColumnName("sort_order").HasDefaultValue(0);
+            entity.Property(e => e.IsEnabled).HasColumnName("is_enabled").HasDefaultValue(true);
+            entity.Property(e => e.IsPreset).HasColumnName("is_preset").HasDefaultValue(false);
+            entity.Property(e => e.Remark).HasColumnName("remark").HasMaxLength(500);
+            entity.Property(e => e.CreatedAt).HasColumnName("created_at");
+            entity.Property(e => e.UpdatedAt).HasColumnName("updated_at");
+            entity.HasIndex(e => e.Code).IsUnique();
+            entity.HasComment("参数定义表（参数中心）");
         });
     }
 }

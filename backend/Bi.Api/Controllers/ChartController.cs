@@ -1,5 +1,6 @@
 using Bi.Api.Models;
 using Bi.Application.Charts;
+using Bi.Application.Params;
 using Bi.Application.Services;
 using Bi.Application.Sql;
 using Bi.Domain.Entities;
@@ -116,6 +117,10 @@ public class ChartController : ControllerBase
     [HttpPost]
     public async Task<ActionResult<ApiResponse<long>>> Create([FromBody] ChartCreateDto dto)
     {
+        // SQL 参数数据集只能当下拉值域（参数中心），不能建图表
+        var optionsOnly = await RejectIfOptionsOnlyDatasetAsync(dto.DatasetId);
+        if (optionsOnly != null) return Ok(ApiResponse<long>.Fail(optionsOnly));
+
         var entity = new Chart
         {
             Name = dto.Name,
@@ -142,6 +147,10 @@ public class ChartController : ControllerBase
         var entity = await _db.Charts.FindAsync(id);
         if (entity == null)
             return Ok(ApiResponse<bool>.Fail("图表不存在", 404));
+
+        // SQL 参数数据集只能当下拉值域（参数中心），不能建图表
+        var optionsOnly = await RejectIfOptionsOnlyDatasetAsync(dto.DatasetId);
+        if (optionsOnly != null) return Ok(ApiResponse<bool>.Fail(optionsOnly));
 
         entity.Name = dto.Name;
         entity.DatasetId = dto.DatasetId;
@@ -338,7 +347,8 @@ public class ChartController : ControllerBase
                 Kpi = kpi,
                 Truncated = result2.Truncated,
                 SpecJson = ChartSpecV2Parser.Serialize(spec),
-                Skipped = plan.Skipped.Count > 0 ? plan.Skipped : null
+                Skipped = plan.Skipped.Count > 0 ? plan.Skipped : null,
+                IgnoredParams = run.ParamHints.Count > 0 ? run.ParamHints : null
             };
 
             // 表格类型：整理成表格模型（多维行、小计/合计、交叉表），渲染器直接按它画
@@ -409,7 +419,8 @@ public class ChartController : ControllerBase
                 Kpi = kpi,
                 Truncated = result2.Truncated,
                 SpecJson = ChartSpecV2Parser.Serialize(spec),
-                Skipped = plan.Skipped.Count > 0 ? plan.Skipped : null
+                Skipped = plan.Skipped.Count > 0 ? plan.Skipped : null,
+                IgnoredParams = run.ParamHints.Count > 0 ? run.ParamHints : null
             };
 
             if (ChartQueryEngine.IsTableType(dto.ChartType))
@@ -723,18 +734,30 @@ public class ChartController : ControllerBase
             yoy = (await ChartRowLoader.LoadShiftedAsync(rowSet, plan.DateRange, yearShift: -1, dayShift: 0, 5000, compareExec))?.Rows;
         if (spec.Compare.MomEnabled)
         {
+            // 环比步长 = 本期区间长度（天）。EndExclusive=true 时 EndValue 是排他边界，长度就是差值；
+            // 旧的 BETWEEN 写法 EndValue 含结束日，要再加一天
             var spanDays = plan.DateRange.StartValue.HasValue && plan.DateRange.EndValue.HasValue
-                ? (plan.DateRange.EndValue.Value - plan.DateRange.StartValue.Value).Days + 1
+                ? (int)Math.Ceiling((plan.DateRange.EndValue.Value - plan.DateRange.StartValue.Value).TotalDays)
+                    + (plan.DateRange.EndExclusive ? 0 : 1)
                 : 30;
             mom = (await ChartRowLoader.LoadShiftedAsync(rowSet, plan.DateRange, yearShift: 0, dayShift: -spanDays, 5000, compareExec))?.Rows;
         }
         return (yoy, mom);
     }
 
+    /// <summary>数据集声明了 SQL 参数（参数中心的值域数据集）时返回提示，不能建图表</summary>
+    private async Task<string?> RejectIfOptionsOnlyDatasetAsync(long datasetId)
+    {
+        var sqlParams = await _db.Datasets.AsNoTracking()
+            .Where(d => d.Id == datasetId)
+            .Select(d => d.SqlParams)
+            .FirstOrDefaultAsync();
+        return DatasetSqlParamDef.HasSqlParams(sqlParams) ? DatasetSqlParamDef.OptionsOnlyMessage : null;
+    }
+
     private async Task<BusinessQueryResult> ExecuteChartQueryAsync(
         string sql, List<BusinessSqlParam>? parameters, Datasource datasource, long? chartId, long? userId)
-    {
-        return await _sqlGateway.ExecuteAsync(new BusinessQueryRequest
+    {        return await _sqlGateway.ExecuteAsync(new BusinessQueryRequest
         {
             Sql = sql,
             Parameters = parameters,

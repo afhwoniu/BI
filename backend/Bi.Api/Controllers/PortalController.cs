@@ -26,14 +26,16 @@ public class PortalController : ControllerBase
     private readonly IBusinessSqlGateway _sqlGateway;
     private readonly IDataPermissionService _dataPermission;
     private readonly Bi.Application.Charts.ChartParamResolver _chartParamResolver;
+    private readonly Bi.Application.Params.ParamOptionsResolver _optionsResolver;
 
     public PortalController(BiDbContext db, IBusinessSqlGateway sqlGateway, IDataPermissionService dataPermission,
-        Bi.Application.Charts.ChartParamResolver chartParamResolver)
+        Bi.Application.Charts.ChartParamResolver chartParamResolver, Bi.Application.Params.ParamOptionsResolver optionsResolver)
     {
         _db = db;
         _sqlGateway = sqlGateway;
         _dataPermission = dataPermission;
         _chartParamResolver = chartParamResolver;
+        _optionsResolver = optionsResolver;
     }
 
     /// <summary>
@@ -179,7 +181,7 @@ public class PortalController : ControllerBase
     [HttpGet("settings")]
     public async Task<IActionResult> GetSettings()
     {
-        var keys = new[] { Bi.Api.Controllers.PortalSettings.NameKey, Bi.Api.Controllers.PortalSettings.LogoKey, Bi.Api.Controllers.PortalSettings.HomeMenuKey };
+        var keys = new[] { Bi.Api.Controllers.PortalSettings.NameKey, Bi.Api.Controllers.PortalSettings.LogoKey, Bi.Api.Controllers.PortalSettings.HomeMenuKey, Bi.Api.Controllers.PortalSettings.ParamsKey };
         var configs = await _db.SysConfigs.AsNoTracking()
             .Where(c => keys.Contains(c.ConfigKey))
             .ToDictionaryAsync(c => c.ConfigKey, c => c.ConfigValue);
@@ -194,9 +196,133 @@ public class PortalController : ControllerBase
                 Name = configs.GetValueOrDefault(Bi.Api.Controllers.PortalSettings.NameKey),
                 Logo = configs.GetValueOrDefault(Bi.Api.Controllers.PortalSettings.LogoKey),
                 HomeMenuId = homeMenuId,
+                // 门户筛选组（参数中心）：筛选栏显示哪些参数
+                ParamCodes = ParseParamCodes(configs.GetValueOrDefault(Bi.Api.Controllers.PortalSettings.ParamsKey)),
                 DefaultName = Bi.Api.Controllers.PortalSettings.DefaultName
             }
         });
+    }
+
+    /// <summary>
+    /// 门户筛选栏用的参数定义（匿名可读）：启用参数的编码、名称、控件、默认值、值域来源。
+    /// 选项值经 /portal/params/options 单独取（要发布令牌；数据集来源还要求"允许公开取值"）。
+    /// </summary>
+    [HttpGet("params")]
+    public async Task<IActionResult> GetPortalParams()
+    {
+        var defs = await _db.ParamDefs.AsNoTracking()
+            .Where(p => p.IsEnabled)
+            .OrderBy(p => p.SortOrder).ThenBy(p => p.Id)
+            .ToListAsync();
+        var data = defs.Select(d => new
+        {
+            d.Id, d.Code, d.Name, d.Role, d.ControlType,
+            Required = d.IsRequired,
+            Multi = d.IsMulti,
+            d.DefaultSource, d.DefaultValue,
+            Options = Bi.Application.Params.ParamOptionsConfig.Parse(d.OptionsConfig)
+        });
+        return Ok(new { code = 0, message = "success", data });
+    }
+
+    /// <summary>
+    /// 门户筛选栏的参数取值（匿名）：?token=发布令牌 &code=参数编码，父参数取值用 ?f.编码=值1,值2。
+    /// 令牌必须是有效发布（有访问密码的还要密码正确）；参数要在门户筛选组里（门户设置或可见菜单配过）；
+    /// 数据集来源的值域还要求该数据集开了"允许公开取值"——不然匿名访客能借下拉把取值拉一遍。
+    /// </summary>
+    [HttpGet("params/options")]
+    public async Task<IActionResult> GetPortalParamOptions([FromQuery] string? token, [FromQuery] string? code,
+        [FromHeader(Name = "X-Access-Password")] string? headerPassword, [FromQuery] string? password = null)
+    {
+        if (string.IsNullOrWhiteSpace(token) || string.IsNullOrWhiteSpace(code))
+            return Ok(new { code = -1, message = "缺少发布令牌或参数编码", data = (object?)null });
+
+        var publish = await _db.Publishes.FirstOrDefaultAsync(p => p.AccessToken == token);
+        if (publish == null || !publish.IsEnabled)
+            return Ok(new { code = -1, message = "内容不存在或链接已失效", data = (object?)null });
+        if (publish.ExpireAt.HasValue && publish.ExpireAt < DateTime.UtcNow)
+            return Ok(new { code = -1, message = "该链接已过期", data = (object?)null });
+        // 设了访问密码的：取值也要密码正确（与查看/取数同一套校验），不让密码门被下拉绕过去
+        var denied = await CheckAccessAsync(publish, password ?? headerPassword);
+        if (denied != null)
+            return Ok(new { code = -1, message = denied.Message, data = (object?)null });
+
+        // 参数要在门户筛选组里：门户设置配过，或当前可见的门户菜单（含上级目录）配过
+        var def = await _db.ParamDefs.AsNoTracking().FirstOrDefaultAsync(p => p.Code == code && p.IsEnabled);
+        if (def == null)
+            return Ok(new { code = -1, message = "参数不存在或已停用", data = (object?)null });
+        if (!await IsParamInPortalAsync(code))
+            return Ok(new { code = -1, message = "该参数不在门户筛选组里", data = (object?)null });
+
+        try
+        {
+            var parentValues = CollectParentValues();
+            var options = await _optionsResolver.ResolveAsync(def, parentValues, userId: null,
+                requirePublicOptions: true, ct: HttpContext.RequestAborted);
+            return Ok(new { code = 0, message = "success", data = options });
+        }
+        catch (Bi.Application.Params.ParamOptionsException ex)
+        {
+            return Ok(new { code = -1, message = ex.Message, data = (object?)null });
+        }
+        catch (BusinessSqlRejectException ex)
+        {
+            return Ok(new { code = -1, message = ex.Message, data = (object?)null });
+        }
+        catch (Exception ex)
+        {
+            return Ok(new { code = -1, message = $"取值失败: {ex.Message}", data = (object?)null });
+        }
+    }
+
+    /// <summary>参数是否在门户筛选组里：门户设置配过，或任何可见菜单（含上级目录）配过</summary>
+    private async Task<bool> IsParamInPortalAsync(string code)
+    {
+        var paramsJson = await _db.SysConfigs.AsNoTracking()
+            .Where(c => c.ConfigKey == Bi.Api.Controllers.PortalSettings.ParamsKey)
+            .Select(c => c.ConfigValue)
+            .FirstOrDefaultAsync();
+        if (ParseParamCodes(paramsJson).Contains(code, StringComparer.OrdinalIgnoreCase)) return true;
+
+        var menuCodes = await _db.Menus.AsNoTracking()
+            .Where(m => m.IsVisible && m.ParamCodes != null)
+            .Select(m => m.ParamCodes)
+            .ToListAsync();
+        return menuCodes.Any(json => ParseParamCodes(json).Contains(code, StringComparer.OrdinalIgnoreCase));
+    }
+
+    /// <summary>查询串里 f.开头的键收集成父参数取值（值按逗号拆）</summary>
+    private Dictionary<string, List<string>> CollectParentValues()
+    {
+        var result = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (key, values) in Request.Query)
+        {
+            if (!key.StartsWith("f.", StringComparison.Ordinal)) continue;
+            var paramCode = key[2..];
+            if (paramCode.Length == 0) continue;
+            var vals = values
+                .Where(v => !string.IsNullOrWhiteSpace(v))
+                .SelectMany(v => v.Split(','))
+                .Select(v => v.Trim())
+                .Where(v => v.Length > 0)
+                .ToList();
+            if (vals.Count > 0) result[paramCode] = vals;
+        }
+        return result;
+    }
+
+    /// <summary>解析 JSON 数组字符串为编码列表；坏格式返回空列表</summary>
+    private static List<string> ParseParamCodes(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return new List<string>();
+        try
+        {
+            return System.Text.Json.JsonSerializer.Deserialize<List<string>>(json) ?? new List<string>();
+        }
+        catch
+        {
+            return new List<string>();
+        }
     }
 
     /// <summary>
@@ -322,7 +448,9 @@ public class PortalController : ControllerBase
 
         return new
         {
-            panel.Id, panel.Name, panel.PanelType, panel.ConfigJson,
+            panel.Id, panel.Name, panel.PanelType,
+            // 引用式参数（参数中心）：filterRoles 里的引用补全成完整定义（匿名访客拿到的和登录侧一致）
+            ConfigJson = await Bi.Application.Params.ParamFilterRef.ExpandAsync(_db, panel.ConfigJson),
             Items = panel.Items.OrderBy(i => i.SortOrder).Select(i => new
             {
                 i.Id, i.ChartId, i.LayoutJson, i.ScreenLayoutJson, i.MobileLayoutJson, i.ConfigJson,
@@ -468,7 +596,9 @@ public class PortalController : ControllerBase
                 MomSeries = result2.MomSeries?.Select(s => new SeriesData { Name = s.Name, Data = s.Data }).ToList(),
                 Kpi = kpi,
                 SpecJson = ChartSpecV2Parser.Serialize(spec),
-                Truncated = result2.Truncated
+                Truncated = result2.Truncated,
+                // 被忽略的参数带回门户：卡片上标"未按 X 筛选"（匿名访客也能看见没生效）
+                IgnoredParams = paramOutcome.Hints.Count > 0 ? paramOutcome.Hints : null
             };
 
             // 表格类型：与登录侧查询同一套表格模型（多维行、小计/合计、交叉表）；补充查询沿用上面的筛选与行级约束
@@ -551,8 +681,10 @@ public class PortalController : ControllerBase
             yoy = (await ChartRowLoader.LoadShiftedAsync(rowSet, plan.DateRange, yearShift: -1, dayShift: 0, 5000, compareExec))?.Rows;
         if (spec.Compare.MomEnabled)
         {
+            // 环比步长 = 本期区间长度（天）；排他边界（来自「< 结束日次日」）不再加一，旧 BETWEEN 写法加一
             var spanDays = plan.DateRange.StartValue.HasValue && plan.DateRange.EndValue.HasValue
-                ? (plan.DateRange.EndValue.Value - plan.DateRange.StartValue.Value).Days + 1
+                ? (int)Math.Ceiling((plan.DateRange.EndValue.Value - plan.DateRange.StartValue.Value).TotalDays)
+                    + (plan.DateRange.EndExclusive ? 0 : 1)
                 : 30;
             mom = (await ChartRowLoader.LoadShiftedAsync(rowSet, plan.DateRange, yearShift: 0, dayShift: -spanDays, 5000, compareExec))?.Rows;
         }
@@ -567,11 +699,13 @@ public class PortalController : ControllerBase
             {
                 m.Id, m.Name, m.MenuType, m.Icon, m.LinkUrl,
                 m.PublishId, PublishToken = m.Publish?.AccessToken,
-                ObjectType = m.Publish?.ObjectType,
+                ObjectType = m.Publish?.ObjectId,
                 // 对象编号给前端：登录用户在门户里走登录态接口取数（能下钻、看明细）；令牌还是给匿名 / 设了密码的用
                 ObjectId = m.Publish?.ObjectId,
                 // 设了访问密码的内容不走登录态（密码是额外的一道门，登录了也不该绕过去）
                 HasPassword = !string.IsNullOrEmpty(m.Publish?.AccessPassword),
+                // 门户筛选组（参数中心）：这项菜单（或目录）的筛选栏显示哪些参数；null = 继承上级
+                ParamCodes = ParseParamCodes(m.ParamCodes),
                 Children = BuildTree(menus, m.Id)
             })
             .Cast<object>()

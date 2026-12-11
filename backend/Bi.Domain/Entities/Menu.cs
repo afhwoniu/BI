@@ -45,6 +45,11 @@ public class SysMenu : BaseEntity
     /// 是否可见
     /// </summary>
     public bool IsVisible { get; set; } = true;
+
+    /// <summary>
+    /// 门户筛选参数编码（JSON 数组，如 ["time","org","dept"]）。null = 继承上级目录/门户设置
+    /// </summary>
+    public string? ParamCodes { get; set; }
     
     /// <summary>
     /// 备注

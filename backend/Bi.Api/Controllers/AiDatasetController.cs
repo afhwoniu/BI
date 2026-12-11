@@ -1,6 +1,7 @@
 using Bi.Api.Auth;
 using Bi.Api.Models;
 using Bi.Application.Charts;
+using Bi.Application.Params;
 using Bi.Application.Permissions;
 using Bi.Application.Services;
 using Bi.Application.Sql;
@@ -54,6 +55,9 @@ public class AiDatasetController : ControllerBase
             return Ok(ApiResponse<AiDatasetChatResult>.Fail("请输入问题"));
         var dataset = await LoadDatasetAsync(request.DatasetId);
         if (dataset == null) return Ok(ApiResponse<AiDatasetChatResult>.Fail("数据集不存在"));
+        // SQL 参数数据集只能当下拉值域（参数中心），AI 问数不适用
+        if (DatasetSqlParamDef.HasSqlParams(dataset.SqlParams))
+            return Ok(ApiResponse<AiDatasetChatResult>.Fail(DatasetSqlParamDef.OptionsOnlyMessage));
 
         var userId = CurrentUser.Id(HttpContext);
         var userFilters = await _dataPermission.GetUserFiltersAsync(userId, HttpContext.RequestAborted);
@@ -95,6 +99,9 @@ public class AiDatasetController : ControllerBase
             return Ok(ApiResponse<AiDatasetPanelResult>.Fail("请描述想要的分析内容"));
         var dataset = await LoadDatasetAsync(request.DatasetId);
         if (dataset == null) return Ok(ApiResponse<AiDatasetPanelResult>.Fail("数据集不存在"));
+        // SQL 参数数据集只能当下拉值域（参数中心），AI 生成面板不适用
+        if (DatasetSqlParamDef.HasSqlParams(dataset.SqlParams))
+            return Ok(ApiResponse<AiDatasetPanelResult>.Fail(DatasetSqlParamDef.OptionsOnlyMessage));
 
         var userId = CurrentUser.Id(HttpContext);
         var userFilters = await _dataPermission.GetUserFiltersAsync(userId, HttpContext.RequestAborted);

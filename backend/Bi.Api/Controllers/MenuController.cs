@@ -126,6 +126,8 @@ public class MenuController : ControllerBase
             PublishId = publishId,
             SortOrder = dto.SortOrder,
             IsVisible = dto.IsVisible ?? true,
+            // 门户筛选组（参数中心）：这一项（或这个目录）的筛选栏显示哪些参数；空 = 继承上级
+            ParamCodes = SerializeParamCodes(dto.ParamCodes),
             Remark = type == "publish" || type == "screen" ? (publish?.Remark ?? dto.Remark) : dto.Remark,
             CreatedAt = DateTime.UtcNow
         };
@@ -168,6 +170,7 @@ public class MenuController : ControllerBase
         menu.LinkUrl = dto.LinkUrl;
         menu.SortOrder = dto.SortOrder;
         menu.IsVisible = dto.IsVisible ?? menu.IsVisible;
+        menu.ParamCodes = SerializeParamCodes(dto.ParamCodes);
         menu.Remark = dto.Remark;
         menu.UpdatedAt = DateTime.UtcNow;
 
@@ -298,6 +301,11 @@ public class MenuController : ControllerBase
         await UpsertConfigAsync(PortalSettings.LogoKey, dto.Logo);
         await UpsertConfigAsync(PortalSettings.HomeMenuKey,
             dto.HomeMenuId is long id && id > 0 ? id.ToString() : null);
+        // 门户筛选组（参数中心）：编码列表存 JSON 数组，空 = 清掉（筛选栏不显示）
+        var codes = (dto.ParamCodes ?? new List<string>())
+            .Where(c => !string.IsNullOrWhiteSpace(c)).Select(c => c.Trim()).Distinct().ToList();
+        await UpsertConfigAsync(PortalSettings.ParamsKey,
+            codes.Count == 0 ? null : System.Text.Json.JsonSerializer.Serialize(codes));
         return Ok(new { code = 0, message = "保存成功" });
     }
 
@@ -423,6 +431,8 @@ public class MenuController : ControllerBase
             {
                 m.Id, m.Name, m.ParentId, m.MenuType, m.Icon, m.LinkUrl,
                 m.PublishId, m.SortOrder, m.IsVisible, m.Remark,
+                // 门户筛选组（参数中心）：编辑表单里预填
+                ParamCodes = ParseParamCodes(m.ParamCodes),
                 Publish = m.Publish == null ? null : new
                 {
                     m.Publish.Id,
@@ -456,6 +466,31 @@ public class MenuController : ControllerBase
             return new List<long>();
         }
     }
+
+    /// <summary>门户筛选组：JSON 数组 → 编码列表（坏格式按未配置处理）</summary>
+    private static List<string> ParseParamCodes(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return new List<string>();
+        try
+        {
+            return System.Text.Json.JsonSerializer.Deserialize<List<string>>(json) ?? new List<string>();
+        }
+        catch
+        {
+            return new List<string>();
+        }
+    }
+
+    /// <summary>门户筛选组：编码列表 → JSON 数组落库（空 = 存 null，表示继承上级/门户设置）</summary>
+    private static string? SerializeParamCodes(List<string>? codes)
+    {
+        var list = (codes ?? new List<string>())
+            .Where(c => !string.IsNullOrWhiteSpace(c))
+            .Select(c => c.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        return list.Count == 0 ? null : System.Text.Json.JsonSerializer.Serialize(list);
+    }
 }
 
 public class MenuCreateDto
@@ -480,6 +515,9 @@ public class MenuCreateDto
 
     /// <summary>可见范围的角色编号：空 = 所有人（公开）；有值 = 指定角色（发布范围 + 菜单授权一次写齐）</summary>
     public List<long>? RoleIds { get; set; }
+
+    /// <summary>门户筛选组（参数中心）：这项菜单（或目录）的筛选栏显示哪些参数；空 = 继承上级/门户设置</summary>
+    public List<string>? ParamCodes { get; set; }
 }
 
 /// <summary>拖拽排序的一项：新父级 + 新顺序</summary>
@@ -501,6 +539,9 @@ public class PortalSettingsDto
 
     /// <summary>首页菜单编号（null 或 0 = 欢迎页）</summary>
     public long? HomeMenuId { get; set; }
+
+    /// <summary>门户筛选组（参数中心）：门户筛选栏默认显示哪些参数编码；空 = 不显示筛选栏</summary>
+    public List<string>? ParamCodes { get; set; }
 }
 
 /// <summary>门户设置的键名与默认值（读写共用）</summary>
@@ -509,6 +550,7 @@ public static class PortalSettings
     public const string NameKey = "portal.name";
     public const string LogoKey = "portal.logo";
     public const string HomeMenuKey = "portal.home_menu_id";
+    public const string ParamsKey = "portal.params";
 
     public const string DefaultName = "数据门户";
 
@@ -517,6 +559,7 @@ public static class PortalSettings
         NameKey => "门户名称",
         LogoKey => "门户图标",
         HomeMenuKey => "门户首页菜单",
+        ParamsKey => "门户筛选组",
         _ => key
     };
 }

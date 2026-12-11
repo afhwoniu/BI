@@ -9,9 +9,11 @@ using Bi.Application.Charts;
 using Bi.Application.Permissions;
 using Bi.Application.Reports;
 using Bi.Application.Services;
+using Bi.Application.Params;
 using Bi.Application.Sql;
 using Bi.Domain.Entities;
 using Bi.Infrastructure.Data;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -633,7 +635,8 @@ public class ReportTests
         });
         await db.SaveChangesAsync();
         var gateway = new RecordingGateway(Answer);
-        var portal = new PortalController(db, gateway, new StubDataPerm(), new ChartParamResolver(db))
+        var portal = new PortalController(db, gateway, new StubDataPerm(), new ChartParamResolver(db),
+            new ParamOptionsResolver(db, gateway, new StubDataPerm(), new MemoryCache(new MemoryCacheOptions())))
         { ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() } };
 
         // 报表自己的图表、面板引用里的图表都能取数

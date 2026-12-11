@@ -29,6 +29,9 @@ public static class PermissionCodes
     public const string OrgManage = "org.manage";
     public const string MenuManage = "menu.manage";
     public const string SystemManage = "system.manage";
+    // 参数中心（参数统一定义；查看进页面，管理增删改；取值接口只要登录，不然只读账号看面板时下拉会是空的）
+    public const string ParamView = "param.view";
+    public const string ParamManage = "param.manage";
 }
 
 /// <summary>
@@ -68,6 +71,8 @@ public static class PermissionCatalog
         new(PermissionCodes.OrgManage, "组织机构", "系统"),
         new(PermissionCodes.MenuManage, "菜单管理", "系统"),
         new(PermissionCodes.SystemManage, "系统配置与运维", "系统"),
+        new(PermissionCodes.ParamView, "查看参数", "数据"),
+        new(PermissionCodes.ParamManage, "管理参数", "数据"),
     };
 
     /// <summary>

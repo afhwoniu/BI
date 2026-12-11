@@ -5,9 +5,11 @@ using Bi.Application.Charts;
 using Bi.Application.Permissions;
 using Bi.Application.Portal;
 using Bi.Application.Services;
+using Bi.Application.Params;
 using Bi.Application.Sql;
 using Bi.Domain.Entities;
 using Bi.Infrastructure.Data;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -87,7 +89,8 @@ public class PortalMenuAccessTests
             var identity = new ClaimsIdentity(new[] { new Claim(ClaimTypes.NameIdentifier, userId.Value.ToString()) }, "TestAuth");
             http.User = new ClaimsPrincipal(identity);
         }
-        return new PortalController(db, gateway ?? new StubGateway(), new StubDataPerm(), new ChartParamResolver(db))
+        return new PortalController(db, gateway ?? new StubGateway(), new StubDataPerm(), new ChartParamResolver(db),
+            new ParamOptionsResolver(db, gateway ?? new StubGateway(), new StubDataPerm(), new MemoryCache(new MemoryCacheOptions())))
         {
             ControllerContext = new ControllerContext { HttpContext = http }
         };

@@ -121,6 +121,13 @@ public static class SqlSafetyValidator
     }
 
     /// <summary>
+    /// 供外部检查 SQL 文本用的规范化：去掉注释、字符串字面量与引号标识符的内容替换为占位（结构保留）。
+    /// 返回的文本仅用于校验，不能用于执行。
+    /// </summary>
+    public static string NormalizeForInspectionPublic(string sql, out bool balanced)
+        => NormalizeForInspection(sql, out balanced);
+
+    /// <summary>
     /// 规范化SQL用于检查：去掉注释、把字符串字面量与引号标识符的内容替换为占位。
     /// 返回的文本仅用于校验，不能用于执行。
     /// </summary>

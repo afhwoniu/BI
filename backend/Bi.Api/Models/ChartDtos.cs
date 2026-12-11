@@ -177,6 +177,9 @@ public class ChartQueryResult
     /// <summary>必填参数没有取到值（含默认值）：不执行查询，前端据此显示"请选择"</summary>
     public List<string>? PendingParams { get; set; }
 
+    /// <summary>本次查询被忽略的参数说明（如数据集接不住"院区"）：前端在卡片上标"未按 X 筛选"，让没生效看得见</summary>
+    public List<string>? IgnoredParams { get; set; }
+
     /// <summary>数据集的"角色 → 字段"映射（阶段6：点击联动据此把维度字段翻译成语义角色，跨数据集联动）</summary>
     public Dictionary<string, string>? ParamMap { get; set; }
 

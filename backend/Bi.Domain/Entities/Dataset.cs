@@ -43,6 +43,17 @@ public class Dataset : BaseEntity
     public string? CalcFields { get; set; }
 
     /// <summary>
+    /// SQL 参数定义（参数中心·值域级联用）：JSON 数组 [{"name":"dept","type":"string","defaultValue":"","description":"科室取值"}]。
+    /// SQL 里写 @名字 占位，执行时参数化绑定；定义了 SQL 参数的数据集只能当"值域"用，不能建图表
+    /// </summary>
+    public string? SqlParams { get; set; }
+
+    /// <summary>
+    /// 允许匿名门户取值（参数中心的下拉选项用）：默认关。开着才允许不登录的用户借发布令牌取这个数据集的值
+    /// </summary>
+    public bool IsPublicOptions { get; set; }
+
+    /// <summary>
     /// 关联数据源
     /// </summary>
     public virtual Datasource? Datasource { get; set; }
