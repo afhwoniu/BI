@@ -28,7 +28,10 @@ export const PERMISSIONS = {
   UserManage: 'user.manage',
   OrgManage: 'org.manage',
   MenuManage: 'menu.manage',
-  SystemManage: 'system.manage'
+  SystemManage: 'system.manage',
+  // 参数中心（参数统一定义；取值接口只要登录，不然只读账号看面板时下拉会是空的）
+  ParamView: 'param.view',
+  ParamManage: 'param.manage'
 } as const
 
 /**

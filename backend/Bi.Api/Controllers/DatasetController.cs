@@ -54,6 +54,8 @@ public partial class DatasetController : ControllerBase
                 DatasourceId = d.DatasourceId,
                 DatasourceName = d.Datasource != null ? d.Datasource.Name : null,
                 Remark = d.Remark,
+                // 声明了 SQL 参数的数据集只能当下拉值域用（前端在选择器里标"仅值域"并禁用）
+                HasSqlParams = d.SqlParams != null && d.SqlParams != "[]",
                 CreatedAt = d.CreatedAt,
                 UpdatedAt = d.UpdatedAt
             })

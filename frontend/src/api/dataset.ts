@@ -37,6 +37,8 @@ export interface Dataset {
   datasourceId: number
   datasourceName?: string
   remark?: string
+  /** 声明了 SQL 参数的数据集只能当下拉值域用（参数中心） */
+  hasSqlParams?: boolean
   createdAt: string
   updatedAt: string
 }
@@ -58,6 +60,10 @@ export interface DatasetDetail {
   /** 旧版本后端不返回 */
   permissionFields?: PermissionFields | null
   calcFields?: string
+  /** SQL 参数定义（参数中心·值域级联用）JSON：[{"name","type","defaultValue","description"}]；旧版本后端不返回 */
+  sqlParams?: string | null
+  /** 允许匿名门户取值 */
+  isPublicOptions?: boolean
 }
 
 export interface DatasetCreate {
@@ -70,6 +76,10 @@ export interface DatasetCreate {
   permissionFields?: PermissionFields | null
   /** 行级计算字段 JSON（阶段7）：[{"name","expr"}] */
   calcFields?: string | null
+  /** SQL 参数定义 JSON（参数中心·值域级联用）；声明了参数的数据集只能当值域 */
+  sqlParams?: string | null
+  /** 允许匿名门户取值 */
+  isPublicOptions?: boolean
 }
 
 export interface DatasetUpdate extends DatasetCreate {}
@@ -80,6 +90,8 @@ export interface DatasetPreview {
   maxRows?: number
   /** 表单里当前选择的机构/科室列：受数据范围限制的账号预览时按它过滤行 */
   permissionFields?: PermissionFields
+  /** 表单里当前配置的 SQL 参数（草稿）：预览时按默认值绑定 */
+  sqlParams?: string | null
 }
 
 export interface ColumnInfo {

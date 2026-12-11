@@ -158,6 +158,12 @@ const routes: RouteRecordRaw[] = [
         name: 'OrgManage',
         component: () => import('@/views/admin/OrgManage.vue'),
         meta: { title: '组织机构', permission: PERMISSIONS.OrgManage }
+      },
+      {
+        path: 'admin/params',
+        name: 'ParamCenter',
+        component: () => import('@/views/admin/ParamCenter.vue'),
+        meta: { title: '参数中心', permission: PERMISSIONS.ParamView }
       }
     ]
   },

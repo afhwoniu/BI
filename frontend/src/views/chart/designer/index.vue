@@ -837,11 +837,22 @@ const dsDialog = ref({
   remark: '',
   // 数据权限：哪个输出列是机构列 / 科室列
   permissionFields: { org: '', dept: '' } as PermissionFields,
+  // SQL 参数（参数中心·值域级联用）：SQL 里写 @名字；声明了参数的数据集只能当下拉值域
+  sqlParamRows: [] as { name: string; defaultValue: string; description: string }[],
+  isPublicOptions: false,
   running: false,
   saving: false,
   error: '',
   preview: null as PreviewResult | null
 })
+
+/** SQL 参数行 → 落库的 JSON（空行滤掉；没有参数时给 null） */
+function sqlParamsJson(): string | null {
+  const rows = dsDialog.value.sqlParamRows
+    .map(r => ({ name: r.name.trim(), type: 'string', defaultValue: r.defaultValue.trim(), description: r.description.trim() }))
+    .filter(r => r.name)
+  return rows.length ? JSON.stringify(rows) : null
+}
 const datasourceList = ref<Datasource[]>([])
 
 const dsDialogTitle = computed(() =>
@@ -861,7 +872,8 @@ async function openDatasetDialog(mode: 'preview' | 'edit' | 'create') {
     }
     dsDialog.value = {
       visible: true, mode, id: 0, name: '', datasourceId: 0, datasourceName: '', sqlText: '', paramSchema: '', remark: '',
-      permissionFields: { org: '', dept: '' }, running: false, saving: false, error: '', preview: null
+      permissionFields: { org: '', dept: '' }, sqlParamRows: [], isPublicOptions: false,
+      running: false, saving: false, error: '', preview: null
     }
     return
   }
@@ -878,9 +890,20 @@ async function openDatasetDialog(mode: 'preview' | 'edit' | 'create') {
     datasourceName: datasetList.value.find(x => x.id === d.id)?.datasourceName || '',
     sqlText: d.sqlText, paramSchema: d.paramSchema || '', remark: d.remark || '',
     permissionFields: { org: d.permissionFields?.org || '', dept: d.permissionFields?.dept || '' },
+    sqlParamRows: parseSqlParamRows(d.sqlParams),
+    isPublicOptions: !!d.isPublicOptions,
     running: false, saving: false, error: '', preview: null
   }
   if (mode === 'preview') runDatasetPreview()
+}
+
+/** 库里的 SQL 参数 JSON → 可编辑的行（坏格式按空处理） */
+function parseSqlParamRows(json?: string | null): { name: string; defaultValue: string; description: string }[] {
+  try {
+    const rows = JSON.parse(json || '[]')
+    if (!Array.isArray(rows)) return []
+    return rows.map((r: any) => ({ name: String(r.name || ''), defaultValue: String(r.defaultValue ?? ''), description: String(r.description ?? '') }))
+  } catch { return [] }
 }
 
 // 用弹窗里的 SQL 试运行（不保存）
@@ -896,7 +919,9 @@ async function runDatasetPreview() {
     const res = await previewDataset({
       datasourceId: d.datasourceId, sqlText: d.sqlText, maxRows: 50,
       // 受数据范围限制的账号预览时按声明的机构/科室列过滤
-      permissionFields: { org: d.permissionFields.org || undefined, dept: d.permissionFields.dept || undefined }
+      permissionFields: { org: d.permissionFields.org || undefined, dept: d.permissionFields.dept || undefined },
+      // SQL 参数按默认值绑定，不然带 @占位 的 SQL 执行不了
+      sqlParams: sqlParamsJson() || undefined
     })
     if (res.code === 0 && res.data) {
       d.preview = res.data
@@ -936,7 +961,10 @@ async function saveDatasetFromDialog() {
   d.saving = true
   try {
     if (d.mode === 'create') {
-      const res = await createDataset({ name: d.name.trim(), datasourceId: d.datasourceId, sqlText: d.sqlText, remark: d.remark })
+      const res = await createDataset({
+        name: d.name.trim(), datasourceId: d.datasourceId, sqlText: d.sqlText, remark: d.remark,
+        sqlParams: sqlParamsJson(), isPublicOptions: d.isPublicOptions
+      })
       if (res.code !== 0 || !res.data) {
         ElMessage.error(res.message || '创建失败')
         return
@@ -964,7 +992,9 @@ async function saveDatasetFromDialog() {
       paramSchema: d.paramSchema || undefined,
       remark: d.remark,
       fields: fields.value,
-      permissionFields: { org: d.permissionFields.org || null, dept: d.permissionFields.dept || null }
+      permissionFields: { org: d.permissionFields.org || null, dept: d.permissionFields.dept || null },
+      sqlParams: sqlParamsJson(),
+      isPublicOptions: d.isPublicOptions
     })
     if (res.code !== 0) {
       ElMessage.error(res.message || '保存失败')
@@ -1586,7 +1616,12 @@ const enableCompare = computed({
             </div>
           </template>
           <el-select v-model="datasetIdModel" placeholder="选择数据集" filterable style="width:100%" @change="onDatasetChange">
-            <el-option v-for="d in datasetList" :key="d.id" :label="d.name" :value="d.id" />
+            <el-option v-for="d in datasetList" :key="d.id" :label="d.name" :value="d.id" :disabled="d.hasSqlParams">
+              <div class="ds-option-wrap">
+                <span>{{ d.name }}</span>
+                <span v-if="d.hasSqlParams" class="ds-option-tag">仅值域</span>
+              </div>
+            </el-option>
           </el-select>
           <div v-if="userStore.can('dataset.design')" class="ds-actions">
             <el-button link type="primary" size="small" :disabled="!form.datasetId" @click="openDatasetDialog('preview')">预览数据</el-button>
@@ -2219,6 +2254,23 @@ const enableCompare = computed({
         <el-form-item v-if="dsDialog.mode !== 'create'" label="数据权限">
           <PermissionFieldSelects v-model="dsDialog.permissionFields" :fields="fields" :readonly="dsDialog.mode === 'preview'" />
         </el-form-item>
+        <!-- SQL 参数（参数中心·值域级联）：SQL 里写 @名字；声明了参数的数据集只能当下拉值域 -->
+        <el-form-item v-if="dsDialog.mode !== 'preview'" label="SQL 参数">
+          <div class="sql-param-editor">
+            <div v-for="(row, i) in dsDialog.sqlParamRows" :key="i" class="sql-param-row">
+              <el-input v-model="row.name" placeholder="@参数名，如 dept" style="width: 160px" />
+              <el-input v-model="row.defaultValue" placeholder="默认值（可选）" style="width: 160px" />
+              <el-input v-model="row.description" placeholder="说明（可选）" style="flex: 1" />
+              <el-button link type="danger" @click="dsDialog.sqlParamRows.splice(i, 1)">删除</el-button>
+            </div>
+            <el-button link type="primary" :icon="Plus" @click="dsDialog.sqlParamRows.push({ name: '', defaultValue: '', description: '' })">添加参数</el-button>
+            <div class="form-hint">声明了 SQL 参数的数据集只能用作下拉值域，不能再建图表；SQL 里写 @名字 接收，没传值时绑默认值或 NULL</div>
+          </div>
+        </el-form-item>
+        <el-form-item label="匿名取值">
+          <el-switch v-model="dsDialog.isPublicOptions" />
+          <span class="form-hint" style="margin-left: 8px">开了匿名访客才能在门户筛选栏里加载这个数据集的下拉选项（默认关，防止借下拉拉取业务取值）</span>
+        </el-form-item>
       </el-form>
 
       <div class="ds-result">
@@ -2433,6 +2485,11 @@ const enableCompare = computed({
 .ds-result-empty { padding: 20px 0; text-align: center; }
 .col-type { font-weight: 400; font-size: 11px; color: #a8abb2; }
 :deep(.sql-input textarea) { font-family: Consolas, "Courier New", monospace; font-size: 12px; line-height: 1.6; }
+.sql-param-editor { width: 100%; }
+.sql-param-row { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }
+.sql-param-editor .form-hint { margin-top: 4px; }
+.ds-option-wrap { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.ds-option-tag { font-size: 11px; color: #e6a23c; }
 // 图表区占满预览卡片的剩余高度（原来固定 360px，屏幕高时下面空一大块）
 .chart-area {
   min-height: 360px; flex: 1; display: flex; flex-direction: column; border-radius: 8px; transition: box-shadow .15s, background .15s;

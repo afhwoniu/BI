@@ -60,6 +60,7 @@ const menuGroups: { title?: string; items: MenuEntry[] }[] = [
       { path: '/admin/users', title: '用户管理', icon: 'User', permission: 'user.manage' },
       { path: '/admin/roles', title: '角色管理', icon: 'Avatar', permission: 'user.manage' },
       { path: '/admin/orgs', title: '组织机构', icon: 'OfficeBuilding', permission: 'org.manage' },
+      { path: '/admin/params', title: '参数中心', icon: 'SetUp', permission: 'param.view' },
       { path: '/system-config', title: '系统配置', icon: 'Setting', permission: 'system.manage' }
     ]
   }

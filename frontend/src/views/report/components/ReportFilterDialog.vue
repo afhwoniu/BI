@@ -2,11 +2,14 @@
 /**
  * 报表级筛选器（参数角色）的编辑弹窗。角色直接改在传入的数组上，保存报表时随报表配置落库。
  * 形状与面板的筛选器一致：机构/科室传组织节点，服务端翻译成业务取值并核对数据范围。
+ * 引用式参数（{"id","param"}）只展示一个标签——名称与默认值跟着参数中心走。
  */
+import { ref, onMounted } from 'vue'
 import { Close, Plus } from '@element-plus/icons-vue'
 import type { ReportFilterRole } from '@/views/report/reportConfig'
+import { getParams, type ParamDef } from '@/api/param'
 
-defineProps<{
+const props = defineProps<{
   modelValue: boolean
   roles: ReportFilterRole[]
 }>()
@@ -26,12 +29,35 @@ const defaultSourceOptions = [
   { label: '本月', value: 'currentMonth' }
 ]
 
+// ---------- 引用全局参数（参数中心） ----------
+
+const paramCenter = ref<ParamDef[]>([])
+const paramRefPick = ref('')
+
+async function loadParamCenter() {
+  if (paramCenter.value.length) return
+  try {
+    const res = await getParams()
+    if (res.code === 0) paramCenter.value = (res.data || []).filter(p => p.isEnabled)
+  } catch { /* 参数中心读不到：下拉为空 */ }
+}
+
+function addParamRef(code: string) {
+  paramRefPick.value = ''
+  if (!code) return
+  if (props.roles.some(fr => fr.param === code)) return
+  // 引用式条目：{"id":编码,"param":编码}，读取时服务端补全成完整定义
+  props.roles.push({ id: code, param: code } as ReportFilterRole)
+}
+
 function filterDefaultApplies(filter: ReportFilterRole, source: string): boolean {
   if (!source) return true
   if (source === 'currentMonth') return filter.type === 'date' || filter.type === 'daterange'
   if (source === 'currentUserOrg' || source === 'currentUserDept') return filter.role === 'org' || filter.role === 'dept'
   return true
 }
+
+onMounted(loadParamCenter)
 </script>
 
 <template>
@@ -44,6 +70,11 @@ function filterDefaultApplies(filter: ReportFilterRole, source: string): boolean
     </el-alert>
     <el-empty v-if="roles.length === 0" description="还没有筛选器" :image-size="60" />
     <div v-for="(filter, idx) in roles" :key="idx" class="report-filter-config">
+      <div v-if="filter.param" class="param-ref-tag">
+        全局参数「{{ filter.param }}」的引用：名称与默认值在参数中心里改
+        <el-icon class="remove-btn" title="取消引用，改为本地筛选器" @click="roles.splice(idx, 1)"><Close /></el-icon>
+      </div>
+      <template v-else>
       <div class="filter-row">
         <el-input v-model="filter.label" placeholder="显示标签" size="small" />
         <el-icon class="remove-btn" title="删除这个筛选器" @click="roles.splice(idx, 1)"><Close /></el-icon>
@@ -75,8 +106,23 @@ function filterDefaultApplies(filter: ReportFilterRole, source: string): boolean
         <el-option v-for="o in defaultSourceOptions.filter(o => filterDefaultApplies(filter, o.value))" :key="o.value" :label="o.label" :value="o.value" />
       </el-select>
       <el-input v-if="filter.defaultSource === 'fixed'" v-model="filter.defaultValue" placeholder="默认值（多值逗号分隔；机构/科室填组织节点ID）" size="small" style="margin-top: 4px" />
+      </template>
     </div>
-    <el-button type="primary" link size="small" :icon="Plus" @click="roles.push({ id: `fr_${Date.now()}`, label: '新筛选器', role: 'custom', type: 'input', options: [] })">添加筛选器</el-button>
+    <div class="add-row">
+      <el-button type="primary" link size="small" :icon="Plus" @click="roles.push({ id: `fr_${Date.now()}`, label: '新筛选器', role: 'custom', type: 'input', options: [] })">添加筛选器</el-button>
+      <el-select
+        v-model="paramRefPick" size="small" filterable clearable placeholder="引用全局参数…"
+        style="width: 170px"
+        @visible-change="(v: boolean) => v && loadParamCenter()"
+        @focus="loadParamCenter()"
+        @change="addParamRef"
+      >
+        <el-option
+          v-for="p in paramCenter.filter(x => !roles.some(fr => fr.param === x.code))"
+          :key="p.code" :label="`${p.name}（${p.code}）`" :value="p.code"
+        />
+      </el-select>
+    </div>
     <template #footer>
       <el-button @click="emit('update:modelValue', false)">完成</el-button>
     </template>
@@ -90,4 +136,12 @@ function filterDefaultApplies(filter: ReportFilterRole, source: string): boolean
 .filter-row .remove-btn:hover { color: #f56c6c; }
 .filter-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; margin-top: 4px; }
 .filter-flags { display: flex; gap: 12px; margin-top: 4px; }
+.add-row { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
+.param-ref-tag {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  background: #ecf5ff; border: 1px solid #d9ecff; color: #409eff;
+  border-radius: 4px; padding: 4px 8px; font-size: 12px;
+}
+.param-ref-tag .remove-btn { cursor: pointer; }
+.param-ref-tag .remove-btn:hover { color: #f56c6c; }
 </style>

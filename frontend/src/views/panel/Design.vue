@@ -27,6 +27,7 @@ import {
 } from '@/components/panel/panelLayout'
 import { PALETTE_PRESETS, SCREEN_BACKGROUNDS, resolveDeviceAppearance } from '@/components/panel/panelTheme'
 import ParamFilterBar from '@/components/params/ParamFilterBar.vue'
+import { getParams, type ParamDef } from '@/api/param'
 import { buildChartParams, applyParamDefaults, describeActiveParams, hasValue } from '@/utils/chartParams'
 import { chartTypeLabel } from '@/utils/chartTypes'
 import { useSplitLayout } from '@/composables/useSplitLayout'
@@ -207,6 +208,66 @@ function onFilterStructChanged() {
   applyParamDefaults(filterRoles.value, filterValues.value, userStore.orgId || undefined)
   markDirty()
   applyFilters()
+}
+
+// ---------- 引用全局参数（参数中心） ----------
+
+const paramCenter = ref<ParamDef[]>([])
+const paramRefPick = ref('')
+
+async function loadParamCenter() {
+  if (paramCenter.value.length) return
+  try {
+    const res = await getParams()
+    if (res.code === 0) paramCenter.value = (res.data || []).filter(p => p.isEnabled)
+  } catch { /* 参数中心读不到：下拉为空 */ }
+}
+
+/** 本地筛选器能收编成哪个全局参数：同语义角色、启用中的第一个 */
+const adoptCandidate = computed(() => {
+  const fr = editingFilter.value
+  if (!fr || fr.isGlobal || fr.paramCode) return null
+  return paramCenter.value.find(p => p.isEnabled && p.role === fr.role) || null
+})
+
+/** 引用全局参数：存 {"id":编码,"param":编码}，读取时服务端补全成完整定义（默认值/名称跟着参数中心走） */
+function addParamRef(code: string) {
+  paramRefPick.value = ''
+  if (!code) return
+  const p = paramCenter.value.find(x => x.code === code)
+  if (!p) return
+  if (filterRoles.value.some(fr => fr.paramCode === code || fr.id === code)) {
+    ElMessage.info('这个参数已经引用过了')
+    return
+  }
+  filterRoles.value.push({ id: p.code, param: p.code, isGlobal: true, disabled: false } as FilterRole)
+  editingFilterId.value = p.code
+  markDirty()
+  applyFilters()
+}
+
+/** 本地筛选器改用全局参数：各图表的绑定键一起改到新编号（参数编码），默认值改为跟随全局 */
+function adoptParam(index: number) {
+  const fr = filterRoles.value[index]
+  if (!fr || fr.paramCode) return
+  const p = paramCenter.value.find(x => x.isEnabled && x.role === fr.role)
+  if (!p) {
+    ElMessage.warning(`参数中心里还没有角色为「${roleLabel[fr.role] || fr.role}」的参数，先去参数中心建一个`)
+    return
+  }
+  const oldId = fr.id
+  for (const c of panelCharts.value) {
+    if (c.bindings[oldId]) {
+      c.bindings[p.code] = c.bindings[oldId]
+      delete c.bindings[oldId]
+    }
+  }
+  delete filterValues.value[oldId]
+  filterRoles.value.splice(index, 1, { id: p.code, param: p.code, isGlobal: true, disabled: false } as FilterRole)
+  if (editingFilterId.value === oldId) editingFilterId.value = p.code
+  markDirty()
+  applyFilters()
+  ElMessage.success(`已改用全局参数「${p.name}」，各图表的绑定跟着改了过去`)
 }
 
 const activeParams = computed(() => describeActiveParams(filterRoles.value, filterValues.value))
@@ -788,6 +849,7 @@ async function loadCharts() {
 onMounted(async () => {
   window.addEventListener('keydown', onKeydown)
   window.addEventListener('beforeunload', onBeforeUnload)
+  loadParamCenter() // 筛选器页签的「引用全局参数」与收编按钮要用
   clockTimer = setInterval(() => {
     nowText.value = new Date().toLocaleString('zh-CN')
   }, 1000)
@@ -1496,7 +1558,23 @@ watch(() => route.params.id, (id, old) => {
                 <el-icon class="rm" title="删除筛选器" @click.stop="removeGlobalFilter(idx)"><Close /></el-icon>
               </div>
             </div>
-            <el-button type="primary" link size="small" :icon="Plus" @click="addGlobalFilter">添加筛选器</el-button>
+            <div class="filter-add-row">
+              <el-button type="primary" link size="small" :icon="Plus" @click="addGlobalFilter">添加筛选器</el-button>
+              <el-select
+                v-model="paramRefPick"
+                size="small" filterable clearable
+                placeholder="引用全局参数…"
+                style="width: 150px"
+                @visible-change="(v: boolean) => v && loadParamCenter()"
+                @focus="loadParamCenter()"
+                @change="addParamRef"
+              >
+                <el-option
+                  v-for="p in paramCenter.filter(x => !filterRoles.some(fr => fr.paramCode === x.code || fr.id === x.code))"
+                  :key="p.code" :label="`${p.name}（${p.code}）`" :value="p.code"
+                />
+              </el-select>
+            </div>
 
             <el-form v-if="editingFilter" label-position="top" size="small" class="filter-form" @submit.prevent>
               <el-form-item label="显示名称">
@@ -1506,6 +1584,14 @@ watch(() => route.params.id, (id, old) => {
                 <el-select v-model="editingFilter.role" style="width: 100%" @change="onFilterStructChanged">
                   <el-option v-for="r in roleOptions" :key="r.value" :label="`角色：${r.label}`" :value="r.value" />
                 </el-select>
+                <div v-if="editingFilter.isGlobal" class="adopt-hint">这是全局参数「{{ editingFilter.param }}」的引用：名称/默认值在参数中心里改，这里不用配</div>
+                <el-button
+                  v-else-if="adoptCandidate"
+                  link type="primary" size="small"
+                  @click="adoptParam(filterRoles.indexOf(editingFilter!))"
+                >
+                  改用全局参数「{{ adoptCandidate.name }}」（各图表绑定一起改过去）
+                </el-button>
               </el-form-item>
               <el-form-item label="控件类型">
                 <el-select v-model="editingFilter.type" style="width: 100%" @change="onFilterStructChanged">
@@ -1906,6 +1992,8 @@ watch(() => route.params.id, (id, old) => {
   .rm { cursor: pointer; color: #909399; &:hover { color: #f56c6c; } }
 }
 .filter-form { margin-top: 12px; }
+.filter-add-row { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
+.adopt-hint { font-size: 12px; color: #909399; line-height: 1.5; }
 .filter-flags { display: flex; gap: 16px; margin-bottom: 12px; }
 .item-info { margin-bottom: 12px; }
 .item-name { font-size: 14px; font-weight: 600; color: #303133; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

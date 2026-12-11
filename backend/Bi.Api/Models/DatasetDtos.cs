@@ -10,6 +10,8 @@ public class DatasetDto
     public long DatasourceId { get; set; }
     public string? DatasourceName { get; set; }
     public string? Remark { get; set; }
+    /// <summary>声明了 SQL 参数的数据集只能当下拉值域用（参数中心）</summary>
+    public bool HasSqlParams { get; set; }
     public DateTime CreatedAt { get; set; }
     public DateTime UpdatedAt { get; set; }
 }

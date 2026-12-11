@@ -59,7 +59,9 @@ export interface FilterRole {
   optionsDatasetId?: number
   optionsField?: string
   // ---------- 以下为引用式参数（参数中心）在读取时补全出来的字段 ----------
-  /** 参数中心的参数编码（引用式筛选器才有；本地筛选器没有） */
+  /** 参数中心的参数编码（引用式筛选器才有；本地筛选器没有）。落库的原始键名就是 param */
+  param?: string
+  /** 参数中心的参数编码（补全后与 param 同值） */
   paramCode?: string
   /** 来自参数中心（保存时会被服务端还原成纯引用 {"id","param"}） */
   isGlobal?: boolean
