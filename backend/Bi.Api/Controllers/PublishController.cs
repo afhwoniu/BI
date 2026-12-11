@@ -28,7 +28,7 @@ public class PublishController : ControllerBase
     }
 
     /// <summary>
-    /// 获取发布列表
+    /// 获取发布列表（带「挂在哪个门户菜单」，发布管理页展示用）
     /// </summary>
     [HttpGet]
     public async Task<IActionResult> GetPublishList([FromQuery] string? objectType = null)
@@ -37,17 +37,25 @@ public class PublishController : ControllerBase
         if (!string.IsNullOrEmpty(objectType))
             query = query.Where(p => p.ObjectType == objectType);
 
-        var list = await query
+        var rows = await query
             .OrderByDescending(p => p.CreatedAt)
-            .Select(p => new
-            {
-                p.Id, p.Title, p.ObjectType, p.ObjectId, p.AccessScope,
-                p.AccessToken, p.AllowedRoles,
-                HasPassword = !string.IsNullOrEmpty(p.AccessPassword),
-                p.IsEnabled, p.ViewCount, p.LastViewedAt,
-                p.ExpireAt, p.CreatedAt, p.Remark
-            })
             .ToListAsync();
+        // 每条发布被哪些门户菜单挂着（一条发布可以被多个菜单引用）
+        var menuNames = await _db.Menus.Where(m => m.PublishId != null)
+            .Select(m => new { m.PublishId, m.Name })
+            .ToListAsync();
+        var menuByPublish = menuNames.GroupBy(m => m.PublishId!.Value)
+            .ToDictionary(g => g.Key, g => string.Join("、", g.Select(x => x.Name)));
+
+        var list = rows.Select(p => new
+        {
+            p.Id, p.Title, p.ObjectType, p.ObjectId, p.AccessScope,
+            p.AccessToken, p.AllowedRoles,
+            HasPassword = !string.IsNullOrEmpty(p.AccessPassword),
+            p.IsEnabled, p.ViewCount, p.LastViewedAt,
+            p.ExpireAt, p.CreatedAt, p.Remark,
+            MenuNames = menuByPublish.GetValueOrDefault(p.Id)
+        });
 
         return Ok(new { code = 0, message = "success", data = list });
     }

@@ -64,3 +64,13 @@ export function permissionSatisfies(granted: readonly (string | undefined)[], re
     return impliedBy.includes(code.toLowerCase())
   })
 }
+
+/**
+ * 一份权限码是不是「只读账号」：全都在查看类（*.view 和 ai.use）里（门户与菜单方案 3.7，
+ * 登录后先进门户还是工作台就按它判断）。'*'（全部权限）不算只读；
+ * 权限列表拿不到（旧后端）或为空时按不是只读处理（进工作台最安全）。
+ */
+export function isViewOnlyPermissionList(list: readonly (string | null | undefined)[] | null): boolean {
+  if (!list || list.length === 0) return false
+  return list.every(p => !p ? false : p === '*' ? false : p.toLowerCase().endsWith('.view') || p.toLowerCase() === 'ai.use')
+}

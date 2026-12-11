@@ -3,6 +3,7 @@ import { ElMessage } from 'element-plus'
 import { useUserStore } from '@/stores/user'
 import { PERMISSIONS } from '@/utils/permission'
 import { safeRedirect } from '@/utils/redirect'
+import { landingPath } from '@/utils/entry'
 
 /**
  * meta.permission：进入这个页面需要的功能权限码（不写 = 登录即可）。
@@ -16,9 +17,14 @@ const routes: RouteRecordRaw[] = [
     meta: { requiresAuth: false }
   },
   {
+    // 根地址：按角色决定去门户还是工作台（permissions 还没取到时先到 /entry，取完再跳）
     path: '/',
     component: () => import('@/layouts/MainLayout.vue'),
-    redirect: '/dashboard',
+    redirect: () => {
+      const store = useUserStore()
+      if (!store.isLoggedIn) return '/login'
+      return store.profileLoaded ? landingPath() : '/entry'
+    },
     meta: { requiresAuth: true },
     children: [
       {
@@ -155,6 +161,20 @@ const routes: RouteRecordRaw[] = [
       }
     ]
   },
+  // 登录后的落点：取一次用户信息再按角色决定去门户还是工作台（三处入口统一走 landingPath，见 utils/entry）
+  {
+    path: '/entry',
+    name: 'Entry',
+    // 守卫一定会改道，这个组件只是占位（vue-router 的类型不接受异步 redirect，运行时改用 beforeEnter）
+    component: () => import('@/views/Dashboard.vue'),
+    beforeEnter: async () => {
+      const store = useUserStore()
+      if (!store.isLoggedIn) return '/login'
+      if (!store.profileLoaded) await store.fetchUserInfo().catch(() => { /* 401 时拦截器已登出 */ })
+      if (!useUserStore().isLoggedIn) return '/login'
+      return landingPath()
+    }
+  },
   // 报表预览（独立页面）
   {
     path: '/report/view/:id',
@@ -269,7 +289,8 @@ router.beforeEach(async (to, from, next) => {
       // 如果来自桌面模式，返回桌面模式
       next({ name: 'DesktopAi' })
     } else {
-      next({ name: 'Dashboard' })
+      // 没带目标地址：按角色决定去门户还是工作台（profileLoaded 没好时先去 /entry 取）
+      next(userStore.profileLoaded ? landingPath() : '/entry')
     }
     return
   }
@@ -298,6 +319,29 @@ router.beforeEach(async (to, from, next) => {
   }
 
   next()
+})
+
+// 最近打开（工作台首页用）：看过的图表/面板/报表记在浏览器里，最多 8 条
+const RECENT_ROUTES: Record<string, 'chart' | 'panel' | 'report'> = {
+  ChartDesign: 'chart',
+  PanelDesign: 'panel',
+  PanelPreview: 'panel',
+  MobilePanel: 'panel',
+  ReportDesign: 'report',
+  ReportView: 'report'
+}
+router.afterEach((to) => {
+  const type = RECENT_ROUTES[to.name as string]
+  const id = Number(to.params.id)
+  if (!type || !id) return
+  try {
+    const raw = JSON.parse(localStorage.getItem('bi.recent') || '[]')
+    const list: { type: string; id: number; at: number }[] = Array.isArray(raw)
+      ? raw.filter((x: any) => !(x.type === type && x.id === id))
+      : []
+    list.unshift({ type, id, at: Date.now() })
+    localStorage.setItem('bi.recent', JSON.stringify(list.slice(0, 8)))
+  } catch { /* 存储不可用就忽略 */ }
 })
 
 export default router

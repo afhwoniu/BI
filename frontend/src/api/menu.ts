@@ -59,6 +59,8 @@ export interface PublishItem {
   expireAt?: string
   createdAt: string
   remark?: string
+  /** 挂在哪些门户菜单上（空 = 没有菜单在用） */
+  menuNames?: string | null
 }
 
 // 创建/更新菜单请求

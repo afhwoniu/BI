@@ -2,9 +2,10 @@
 import { ref, computed } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { Document } from '@element-plus/icons-vue'
+import { Document, ArrowRight } from '@element-plus/icons-vue'
 import { useUserStore } from '@/stores/user'
 import { updateProfile, changeMyPassword } from '@/api/auth'
+import { LANDING_PREF_KEY, MENU_GROUPS_KEY } from '@/utils/entry'
 import DevNotesDialog from '@/components/DevNotesDialog.vue'
 
 const router = useRouter()
@@ -14,30 +15,86 @@ const userStore = useUserStore()
 const isCollapse = ref(false)
 const showDevNotes = ref(false) // 开发说明弹窗
 
-/** permission：显示这个菜单需要的功能权限码（不写 = 登录即可见） */
-const menuItems = [
-  { path: '/dashboard', title: '工作台', icon: 'HomeFilled' },
-  { path: '/datasource', title: '数据源管理', icon: 'Connection', permission: 'datasource.view' },
-  { path: '/dataset', title: '数据集管理', icon: 'Grid', permission: 'dataset.view' },
-  { path: '/chart', title: '图表管理', icon: 'PieChart', permission: 'chart.view' },
-  { path: '/panel', title: '分析面板', icon: 'DataBoard', permission: 'panel.view' },
-  { path: '/report', title: '报表管理', icon: 'Document', permission: 'report.view' },
-  { path: '/ai-analysis', title: '智能分析', icon: 'ChatDotRound', permission: 'ai.use' },
-  { path: '/kpi', title: '指标知识库', icon: 'Collection', permission: 'kpi.view' },
-  { path: '/alert/rules', title: '预警规则', icon: 'Bell', permission: 'alert.manage' },
-  { path: '/alert/events', title: '预警事件', icon: 'Warning', permission: 'alert.view' },
-  { path: '/knowledge', title: '文档知识库', icon: 'Folder', permission: 'knowledge.view' },
-  { path: '/admin/knowledge-test', title: '知识库检索', icon: 'Aim', permission: 'knowledge.view' },
-  { path: '/admin/menu', title: '菜单管理', icon: 'Menu', permission: 'menu.manage' },
-  { path: '/admin/publish', title: '发布管理', icon: 'Share', permission: 'publish.view' },
-  { path: '/admin/users', title: '用户管理', icon: 'User', permission: 'user.manage' },
-  { path: '/admin/roles', title: '角色管理', icon: 'Avatar', permission: 'user.manage' },
-  { path: '/admin/orgs', title: '组织机构', icon: 'OfficeBuilding', permission: 'org.manage' },
-  { path: '/system-config', title: '系统配置', icon: 'Setting', permission: 'system.manage' }
+/** permission：显示这个菜单需要的功能权限码（不写 = 登录即可见）。分组见下方 menuGroups */
+interface MenuEntry { path: string; title: string; icon: string; permission?: string }
+
+/** 工作台侧边栏：工作台、门户单列在最上面，其余按用途分四组（门户与菜单方案 3.8；做成可配置只会增加出错余地，分组就够） */
+const menuGroups: { title?: string; items: MenuEntry[] }[] = [
+  {
+    items: [
+      { path: '/dashboard', title: '工作台', icon: 'HomeFilled' },
+      { path: '/portal', title: '门户', icon: 'DataAnalysis', permission: 'portal.view' }
+    ]
+  },
+  {
+    title: '数据准备',
+    items: [
+      { path: '/datasource', title: '数据源管理', icon: 'Connection', permission: 'datasource.view' },
+      { path: '/dataset', title: '数据集管理', icon: 'Grid', permission: 'dataset.view' }
+    ]
+  },
+  {
+    title: '分析设计',
+    items: [
+      { path: '/chart', title: '图表管理', icon: 'PieChart', permission: 'chart.view' },
+      { path: '/panel', title: '分析面板', icon: 'DataBoard', permission: 'panel.view' },
+      { path: '/report', title: '报表管理', icon: 'Document', permission: 'report.view' }
+    ]
+  },
+  {
+    title: '智能应用',
+    items: [
+      { path: '/ai-analysis', title: '智能分析', icon: 'ChatDotRound', permission: 'ai.use' },
+      { path: '/kpi', title: '指标知识库', icon: 'Collection', permission: 'kpi.view' },
+      { path: '/alert/rules', title: '预警规则', icon: 'Bell', permission: 'alert.manage' },
+      { path: '/alert/events', title: '预警事件', icon: 'Warning', permission: 'alert.view' },
+      { path: '/knowledge', title: '文档知识库', icon: 'Folder', permission: 'knowledge.view' },
+      { path: '/admin/knowledge-test', title: '知识库检索', icon: 'Aim', permission: 'knowledge.view' }
+    ]
+  },
+  {
+    title: '系统管理',
+    items: [
+      { path: '/admin/menu', title: '菜单管理', icon: 'Menu', permission: 'menu.manage' },
+      { path: '/admin/publish', title: '发布管理', icon: 'Share', permission: 'publish.view' },
+      { path: '/admin/users', title: '用户管理', icon: 'User', permission: 'user.manage' },
+      { path: '/admin/roles', title: '角色管理', icon: 'Avatar', permission: 'user.manage' },
+      { path: '/admin/orgs', title: '组织机构', icon: 'OfficeBuilding', permission: 'org.manage' },
+      { path: '/system-config', title: '系统配置', icon: 'Setting', permission: 'system.manage' }
+    ]
+  }
 ]
 
-// 侧边栏按当前账号的功能权限显示
-const visibleMenuItems = computed(() => menuItems.filter(item => !item.permission || userStore.can(item.permission)))
+// 侧边栏按当前账号的功能权限显示；没有可见项的分组不显示
+const visibleGroups = computed(() => menuGroups
+  .map(g => ({ ...g, items: g.items.filter(item => !item.permission || userStore.can(item.permission)) }))
+  .filter(g => g.items.length > 0))
+const flatItems = computed(() => visibleGroups.value.flatMap(g => g.items))
+
+// 分组折叠状态记在浏览器里；侧边栏收成窄条时不分组，只显示图标
+const collapsedGroups = ref<Set<string>>(new Set())
+try {
+  const saved = JSON.parse(localStorage.getItem(MENU_GROUPS_KEY) || '[]')
+  if (Array.isArray(saved)) collapsedGroups.value = new Set<string>(saved)
+} catch { /* 坏了就全展开 */ }
+function toggleGroup(title: string) {
+  const next = new Set(collapsedGroups.value)
+  if (next.has(title)) next.delete(title)
+  else next.add(title)
+  collapsedGroups.value = next
+  try { localStorage.setItem(MENU_GROUPS_KEY, JSON.stringify([...next])) } catch { /* 忽略 */ }
+}
+
+// 「下次登录先进门户 / 工作台」的个人偏好（记在浏览器里；不存 = 按角色）
+const landingPref = ref<string | null>(localStorage.getItem(LANDING_PREF_KEY))
+function setLanding(pref: 'portal' | 'workbench' | null) {
+  landingPref.value = pref
+  try {
+    if (pref) localStorage.setItem(LANDING_PREF_KEY, pref)
+    else localStorage.removeItem(LANDING_PREF_KEY)
+  } catch { /* 忽略 */ }
+  ElMessage.success(pref === 'portal' ? '下次登录先进门户' : pref === 'workbench' ? '下次登录先进工作台' : '下次登录按角色决定')
+}
 
 const activeMenu = computed(() => {
   // 设计器页（/chart/design/3）保持所属菜单高亮
@@ -64,6 +121,12 @@ function handleCommand(command: string) {
   } else if (command === 'password') {
     passwordForm.value = { oldPassword: '', newPassword: '', confirm: '' }
     passwordVisible.value = true
+  } else if (command === 'landing-portal') {
+    setLanding('portal')
+  } else if (command === 'landing-workbench') {
+    setLanding('workbench')
+  } else if (command === 'landing-auto') {
+    setLanding(null)
   }
 }
 
@@ -128,10 +191,33 @@ async function savePassword() {
         text-color="#bfcbd9"
         active-text-color="#409eff"
       >
-        <el-menu-item v-for="item in visibleMenuItems" :key="item.path" :index="item.path">
-          <el-icon><component :is="item.icon" /></el-icon>
-          <template #title>{{ item.title }}</template>
-        </el-menu-item>
+        <!-- 窄条：只显示图标，不分组 -->
+        <template v-if="isCollapse">
+          <el-menu-item v-for="item in flatItems" :key="item.path" :index="item.path">
+            <el-icon><component :is="item.icon" /></el-icon>
+            <template #title>{{ item.title }}</template>
+          </el-menu-item>
+        </template>
+        <!-- 展开：按分组显示，组头可折叠 -->
+        <template v-else>
+          <template v-for="group in visibleGroups" :key="group.title || '__top'">
+            <div v-if="group.title" class="menu-group" @click="toggleGroup(group.title)">
+              <span class="menu-group__title">{{ group.title }}</span>
+              <el-icon class="menu-group__arrow" :class="{ 'menu-group__arrow--open': !collapsedGroups.has(group.title!) }">
+                <ArrowRight />
+              </el-icon>
+            </div>
+            <el-menu-item
+              v-for="item in group.items"
+              v-show="!group.title || !collapsedGroups.has(group.title)"
+              :key="item.path"
+              :index="item.path"
+            >
+              <el-icon><component :is="item.icon" /></el-icon>
+              <template #title>{{ item.title }}</template>
+            </el-menu-item>
+          </template>
+        </template>
       </el-menu>
     </el-aside>
 
@@ -142,6 +228,8 @@ async function savePassword() {
           <component :is="isCollapse ? 'Expand' : 'Fold'" />
         </el-icon>
         <div class="header-right">
+          <!-- 门户入口（两个入口互通：门户页右上角有「进入工作台」） -->
+          <el-button v-if="userStore.can('portal.view')" size="small" plain @click="router.push('/portal')">门户</el-button>
           <!-- 开发说明按钮（开发/运维用的说明，保存需要系统管理权限） -->
           <el-tooltip v-if="userStore.can('system.manage')" content="开发说明" placement="bottom">
             <el-button
@@ -163,6 +251,9 @@ async function savePassword() {
               <el-dropdown-menu>
                 <el-dropdown-item command="profile">个人资料</el-dropdown-item>
                 <el-dropdown-item command="password">修改密码</el-dropdown-item>
+                <el-dropdown-item command="landing-portal" divided>下次登录先进门户{{ landingPref === 'portal' ? ' ✓' : '' }}</el-dropdown-item>
+                <el-dropdown-item command="landing-workbench">下次登录先进工作台{{ landingPref === 'workbench' ? ' ✓' : '' }}</el-dropdown-item>
+                <el-dropdown-item command="landing-auto">下次登录按角色{{ landingPref ? '' : ' ✓' }}</el-dropdown-item>
                 <el-dropdown-item command="logout" divided>退出登录</el-dropdown-item>
               </el-dropdown-menu>
             </template>
@@ -230,6 +321,13 @@ async function savePassword() {
     color: #fff; font-size: 18px; font-weight: bold; background: #263445;
   }
   .el-menu { border-right: none; }
+  .menu-group {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 12px 20px 4px; color: #8a9bb0; font-size: 12px; cursor: pointer; user-select: none;
+    &:hover { color: #bfcbd9; }
+    &__arrow { font-size: 12px; transition: transform 0.2s; transform: rotate(90deg); }
+    &__arrow--open { transform: rotate(0deg); }
+  }
 }
 .header {
   display: flex; align-items: center; justify-content: space-between;

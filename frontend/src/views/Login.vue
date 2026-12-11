@@ -4,6 +4,7 @@ import { useRouter, useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { useUserStore } from '@/stores/user'
 import { safeRedirect } from '@/utils/redirect'
+import { landingPath } from '@/utils/entry'
 
 const router = useRouter()
 const route = useRoute()
@@ -15,9 +16,10 @@ const form = reactive({
   password: ''
 })
 
-/** 登录后去的地址：带了的回到原页面（只认站内地址）；没带的，手机上回手机首页，电脑回工作台 */
+/** 登录后去的地址：带了的回到原页面（只认站内地址）；没带的按角色决定去门户还是工作台（utils/entry）。
+ *  这个计算属性在登录成功后才取值：那时权限已写进 store，按角色判断才是准的 */
 const redirectTarget = computed<string>(() =>
-  safeRedirect(route.query.redirect) || (window.matchMedia('(max-width: 768px)').matches ? '/m' : '/dashboard')
+  safeRedirect(route.query.redirect) || landingPath()
 )
 
 async function handleLogin() {

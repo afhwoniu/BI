@@ -16,6 +16,12 @@
           <span>{{ objectNameOf(row.objectType, row.objectId) }}</span>
         </template>
       </el-table-column>
+      <el-table-column label="挂在门户菜单" min-width="130" show-overflow-tooltip>
+        <template #default="{ row }">
+          <span v-if="row.menuNames">{{ row.menuNames }}</span>
+          <span v-else class="menu-none">—</span>
+        </template>
+      </el-table-column>
       <el-table-column prop="accessScope" label="访问范围" width="150">
         <template #default="{ row }">
           <div class="scope-cell">
@@ -347,4 +353,5 @@ function getScopeText(s: string) { return s === 'public' ? '公开' : s === 'pri
 .scope-cell { display: flex; align-items: center; gap: 6px; }
 .role-hint { font-size: 12px; color: #909399; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .link-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.menu-none { color: #c0c4cc; }
 </style>
