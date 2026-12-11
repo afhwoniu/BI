@@ -82,6 +82,7 @@ declare module 'vue' {
     PermissionFieldSelects: typeof import('./components/permission/PermissionFieldSelects.vue')['default']
     PortalContent: typeof import('./components/portal/PortalContent.vue')['default']
     PortalNav: typeof import('./components/portal/PortalNav.vue')['default']
+    PortalParamBar: typeof import('./components/portal/PortalParamBar.vue')['default']
     PptGenerator: typeof import('./components/PptGenerator.vue')['default']
     RouterLink: typeof import('vue-router')['RouterLink']
     RouterView: typeof import('vue-router')['RouterView']

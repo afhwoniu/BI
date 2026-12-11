@@ -16,6 +16,8 @@ export interface MenuItem {
   objectId?: number
   /** 发布有没有设访问密码（设了密码的内容不走登录态，密码是额外的一道门） */
   hasPassword?: boolean
+  /** 门户筛选组（参数中心）：这项菜单的筛选栏显示哪些参数编码；空 = 继承上级/门户设置 */
+  paramCodes?: string[] | null
   sortOrder: number
   isVisible: boolean
   remark?: string
@@ -79,6 +81,8 @@ export interface MenuCreate {
   objectId?: number
   /** 可见范围的角色编号：空 = 所有人（公开）；有值 = 指定角色（发布范围 + 菜单授权一次写齐） */
   roleIds?: number[]
+  /** 门户筛选组（参数中心）：这项菜单的筛选栏显示哪些参数编码；空 = 继承上级/门户设置 */
+  paramCodes?: string[]
 }
 
 /** 拖拽排序的一项：新父级 + 新顺序 */
@@ -88,11 +92,13 @@ export interface MenuReorderItem {
   sortOrder: number
 }
 
-/** 门户设置（名称、图标、首页菜单；存在系统配置里，首页空 = 欢迎页） */
+/** 门户设置（名称、图标、首页菜单、筛选组；存在系统配置里，首页空 = 欢迎页） */
 export interface PortalSettings {
   name?: string
   logo?: string
   homeMenuId?: number
+  /** 门户筛选组（参数中心）：门户筛选栏默认显示哪些参数编码 */
+  paramCodes?: string[]
   defaultName?: string
 }
 
@@ -140,7 +146,7 @@ export function reorderMenus(items: MenuReorderItem[]) {
 }
 
 // 门户设置：读是匿名的（GET /portal/settings，在下面），写要菜单管理权限
-export function savePortalSettings(data: { name?: string; logo?: string; homeMenuId?: number }) {
+export function savePortalSettings(data: { name?: string; logo?: string; homeMenuId?: number; paramCodes?: string[] }) {
   return request.put<void>('/menus/portal-settings', data)
 }
 

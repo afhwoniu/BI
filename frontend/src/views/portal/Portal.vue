@@ -41,6 +41,17 @@
         </div>
       </div>
 
+      <!-- 门户筛选栏（参数中心驱动）：取值写进地址，内容区跟着重查 -->
+      <PortalParamBar
+        v-if="current && current !== 'missing' && visiblePortalParams.length"
+        v-model="portalParamValues"
+        :params="visiblePortalParams"
+        :mode="userStore.token ? 'login' : 'token'"
+        :token="current.publishToken"
+        :access-password="accessPassword"
+        @apply="applyPortalParams"
+      />
+
       <div class="portal-content" v-loading="loading">
         <!-- 欢迎页：门户名称 + 顶层入口卡片 -->
         <div v-if="!current" class="portal-welcome">
@@ -78,6 +89,7 @@
           :token="current.publishToken"
           :access-password="accessPassword"
           :content-data="contentData"
+          :portal-param-codes="visiblePortalParams.map(p => p.code)"
           embedded
         />
       </div>
@@ -97,15 +109,17 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Menu as MenuIcon } from '@element-plus/icons-vue'
 import { getPortalMenus, getPortalUserMenus, getPortalSettings, viewByToken, type MenuItem } from '@/api/menu'
+import { getPortalParams, type ParamDef } from '@/api/param'
 import PortalNav from '@/components/portal/PortalNav.vue'
 import PortalContent from '@/components/portal/PortalContent.vue'
+import PortalParamBar from '@/components/portal/PortalParamBar.vue'
 import { useUserStore } from '@/stores/user'
 
 const route = useRoute()
 const router = useRouter()
 const userStore = useUserStore()
 
-const settings = ref<{ name?: string; logo?: string; homeMenuId?: number; defaultName?: string }>({})
+const settings = ref<{ name?: string; logo?: string; homeMenuId?: number; paramCodes?: string[]; defaultName?: string }>({})
 const menuTree = ref<MenuItem[]>([])
 const loadingMenus = ref(false)
 const loading = ref(false)
@@ -115,6 +129,63 @@ const openIds = ref(new Set<number>())
 const current = ref<MenuItem | 'missing' | null>(null)
 const accessPassword = ref('')
 const contentData = ref<any>(null)
+
+// ---------- 门户筛选组（参数中心） ----------
+const portalParams = ref<ParamDef[]>([])
+const portalParamValues = ref<Record<string, any>>({})
+
+/** 门户筛选栏要显示的参数：门户设置配的编码，按参数的排序排好 */
+const visiblePortalParams = computed<ParamDef[]>(() => {
+  const codes = settings.value.paramCodes || []
+  const byCode = new Map(portalParams.value.map(p => [p.code, p]))
+  return codes.map(code => byCode.get(code)).filter((p): p is ParamDef => !!p && p.isEnabled)
+})
+
+/** 把当前筛选取值转成地址上的 ?f.编码=值（多选/日期逗号拼接） */
+function portalParamQuery(): Record<string, string> {
+  const query: Record<string, string> = {}
+  for (const p of visiblePortalParams.value) {
+    const v = portalParamValues.value[p.code]
+    if (v === undefined || v === null || v === '') continue
+    if (Array.isArray(v)) {
+      if (v.length === 0) continue
+      query[`f.${p.code}`] = v.join(',')
+    } else {
+      query[`f.${p.code}`] = String(v)
+    }
+  }
+  return query
+}
+
+/** 地址 → 取值（刷新/前进后退/直接打开链接都从这里恢复） */
+function parsePortalValues() {
+  const values: Record<string, any> = {}
+  for (const p of visiblePortalParams.value) {
+    const raw = route.query[`f.${p.code}`]
+    if (typeof raw !== 'string' || !raw) continue
+    if (p.controlType === 'daterange' || p.role === 'time') {
+      const parts = raw.split(',')
+      if (parts.length === 2) values[p.code] = parts
+    } else if (p.multi) {
+      values[p.code] = raw.split(',').filter(Boolean)
+    } else {
+      values[p.code] = raw
+    }
+  }
+  portalParamValues.value = values
+}
+
+/** 筛选栏点"查询"/改取值：写进地址（可收藏、可转发；内容区监听地址变化自动重查） */
+function applyPortalParams() {
+  const kept: Record<string, any> = {}
+  for (const [k, v] of Object.entries(route.query)) if (!k.startsWith('f.')) kept[k] = v
+  router.replace({ query: { ...kept, ...portalParamQuery() } }).catch(() => {})
+}
+
+// 地址变化（含前进后退）：取值跟着地址走
+watch(() => JSON.stringify(route.query), () => {
+  if (route.name === 'Portal' || route.name === 'PortalMenu') parsePortalValues()
+})
 
 const VIEW_PERMISSION: Record<string, string> = { panel: 'panel.view', report: 'report.view', chart: 'chart.view' }
 
@@ -138,7 +209,12 @@ function flatten(items: MenuItem[], map: Map<number, { item: MenuItem; parents: 
 }
 const menuMap = ref(new Map<number, { item: MenuItem; parents: MenuItem[] }>())
 
-const breadcrumbs = computed(() => (current.value && current.value !== 'missing' ? menuMap.value.get(current.value.id)?.parents ?? [] : []))
+/** 面包屑：上级目录 + 当前项 */
+const breadcrumbs = computed(() => {
+  if (!current.value || current.value === 'missing') return []
+  const found = menuMap.value.get(current.value.id)
+  return found ? [...found.parents, found.item] : []
+})
 
 /** 展开到当前项的全部上级 */
 function expandTo(item: MenuItem) {
@@ -149,7 +225,8 @@ function expandTo(item: MenuItem) {
 // ---------- 加载 ----------
 
 onMounted(async () => {
-  await Promise.all([loadSettings(), loadMenus()])
+  await Promise.all([loadSettings(), loadMenus(), loadPortalParams()])
+  parsePortalValues()
   await resolveRoute()
 })
 
@@ -158,6 +235,14 @@ async function loadSettings() {
     const res = await getPortalSettings()
     if (res.code === 0) settings.value = res.data || {}
   } catch { /* 读不到就用默认名称 */ }
+}
+
+/** 门户筛选栏可用的参数定义（匿名接口，只有启用的） */
+async function loadPortalParams() {
+  try {
+    const res = await getPortalParams()
+    if (res.code === 0) portalParams.value = res.data || []
+  } catch { /* 加载失败：筛选栏为空 */ }
 }
 
 async function loadMenus() {
@@ -227,11 +312,12 @@ function onSelect(id: number) {
     return
   }
   if (item.menuType === 'screen') {
-    // 大屏整屏打开：登录的走编号（有返回按钮），没登录的走发布令牌
+    // 大屏整屏打开：登录的走编号（有返回按钮），没登录的走发布令牌；带上当前筛选条件
+    const paramQuery = portalParamQuery()
     if (userStore.token && userStore.can('panel.view') && item.objectId) {
-      router.push({ path: `/screen/${item.objectId}`, query: { from: 'portal' } })
+      router.push({ path: `/screen/${item.objectId}`, query: { ...paramQuery, from: 'portal' } })
     } else if (item.publishToken) {
-      router.push({ path: `/screen/t/${item.publishToken}`, query: { from: 'portal' } })
+      router.push({ path: `/screen/t/${item.publishToken}`, query: { ...paramQuery, from: 'portal' } })
     }
     return
   }

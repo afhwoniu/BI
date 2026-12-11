@@ -118,6 +118,12 @@
               <el-input-number v-model="form.sortOrder" :min="0" />
               <span class="form-hint" style="margin-left: 8px">同一层内按数字升序；也可以直接在左边拖拽</span>
             </el-form-item>
+            <el-form-item label="筛选组">
+              <el-select v-model="form.paramCodes" multiple clearable placeholder="继承上级目录 / 门户设置" style="width: 100%">
+                <el-option v-for="p in paramDefs" :key="p.code" :label="`${p.name}（${p.code}）`" :value="p.code" :disabled="!p.isEnabled" />
+              </el-select>
+              <div class="form-hint">这一项（或这个目录下的内容）的门户筛选栏显示哪些参数；留空 = 继承上级/门户设置</div>
+            </el-form-item>
             <el-form-item label="可见">
               <el-switch v-model="form.isVisible" />
             </el-form-item>
@@ -148,6 +154,12 @@
           </el-select>
           <div class="form-hint">打开 /portal 时直接进入这个菜单项；清空则显示欢迎页</div>
         </el-form-item>
+        <el-form-item label="筛选组">
+          <el-select v-model="settingsForm.paramCodes" multiple clearable placeholder="不显示筛选栏" style="width: 100%">
+            <el-option v-for="p in paramDefs" :key="p.code" :label="`${p.name}（${p.code}）`" :value="p.code" :disabled="!p.isEnabled" />
+          </el-select>
+          <div class="form-hint">门户筛选栏显示哪些参数（参数中心里定义）；菜单管理里还可以给单个目录/菜单项另配</div>
+        </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="settingsVisible = false">取消</el-button>
@@ -176,19 +188,21 @@ import { getPanelList } from '@/api/panel'
 import { getReportList } from '@/api/report'
 import { getChartList } from '@/api/chart'
 import { getRoleList, type RoleItem } from '@/api/system'
+import { getParams, type ParamDef } from '@/api/param'
 
 const menuTree = ref<AdminMenuItem[]>([])
 const panels = ref<{ id: number; name: string; panelType?: string }[]>([])
 const reports = ref<{ id: number; name: string }[]>([])
 const charts = ref<{ id: number; name: string }[]>([])
 const roles = ref<RoleItem[]>([])
+const paramDefs = ref<ParamDef[]>([])
 const editingMenu = ref<AdminMenuItem | null>(null)
 const saving = ref(false)
 
 const settings = ref<PortalSettings | null>(null)
 const settingsVisible = ref(false)
 const settingsSaving = ref(false)
-const settingsForm = ref<{ name: string; logo: string; homeMenuId?: number }>({ name: '', logo: '', homeMenuId: undefined })
+const settingsForm = ref<{ name: string; logo: string; homeMenuId?: number; paramCodes?: string[] }>({ name: '', logo: '', homeMenuId: undefined, paramCodes: [] })
 
 const form = ref({
   name: '',
@@ -200,6 +214,7 @@ const form = ref({
   objectId: undefined as number | undefined,
   scope: 'public',
   roleIds: [] as number[],
+  paramCodes: [] as string[],
   sortOrder: 0,
   isVisible: true,
   remark: ''
@@ -230,6 +245,10 @@ async function loadSettings() {
     const res = await getPortalSettings()
     if (res.code === 0) settings.value = res.data
   } catch { /* 读不到用默认 */ }
+  try {
+    const res = await getParams()
+    if (res.code === 0) paramDefs.value = res.data || []
+  } catch { /* 参数中心读不到：筛选组下拉为空 */ }
 }
 
 // ---------- 异常标记 ----------
@@ -280,6 +299,7 @@ function handleNodeClick(data: AdminMenuItem) {
     objectId: p?.objectId,
     scope: p ? (p.accessScope === 'role' ? 'role' : 'public') : 'public',
     roleIds: p?.allowedRoleIds ? [...p.allowedRoleIds] : [],
+    paramCodes: data.paramCodes ? [...data.paramCodes] : [],
     sortOrder: data.sortOrder,
     isVisible: data.isVisible,
     remark: data.remark || ''
@@ -306,6 +326,7 @@ function blankForm() {
     name: '', parentId: 0, menuType: 'folder', icon: '', linkUrl: '',
     objectType: 'panel', objectId: undefined as number | undefined,
     scope: 'public', roleIds: [] as number[],
+    paramCodes: [] as string[],
     sortOrder: 0, isVisible: true, remark: ''
   }
 }
@@ -338,7 +359,8 @@ async function handleSave() {
       objectId: form.value.menuType === 'publish' || form.value.menuType === 'screen' ? form.value.objectId : undefined,
       roleIds: form.value.menuType === 'publish' || form.value.menuType === 'screen'
         ? (form.value.scope === 'role' ? form.value.roleIds : [])
-        : undefined
+        : undefined,
+      paramCodes: form.value.paramCodes.length ? form.value.paramCodes : undefined
     }
     if (editingMenu.value) {
       await updateMenu(editingMenu.value.id, dto)
@@ -419,7 +441,8 @@ function openPortalSettings() {
   settingsForm.value = {
     name: settings.value?.name || '',
     logo: settings.value?.logo || '',
-    homeMenuId: settings.value?.homeMenuId || undefined
+    homeMenuId: settings.value?.homeMenuId || undefined,
+    paramCodes: settings.value?.paramCodes ? [...settings.value.paramCodes] : []
   }
   settingsVisible.value = true
 }
@@ -430,7 +453,8 @@ async function handleSaveSettings() {
     await savePortalSettings({
       name: settingsForm.value.name,
       logo: settingsForm.value.logo,
-      homeMenuId: settingsForm.value.homeMenuId || 0
+      homeMenuId: settingsForm.value.homeMenuId || 0,
+      paramCodes: settingsForm.value.paramCodes || []
     })
     ElMessage.success('门户设置已保存')
     settingsVisible.value = false

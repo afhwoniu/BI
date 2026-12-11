@@ -1,5 +1,6 @@
 <template>
-  <!-- 面板：面板查看器（完整布局、筛选、联动；登录态支持下钻和明细） -->
+  <!-- 面板：面板查看器（完整布局、筛选、联动；登录态支持下钻和明细）。
+       门户筛选栏接管筛选：面板自带头部（标题+筛选栏）不显示（标题在面包屑里），同编号新式筛选器隐藏、取值照常生效 -->
   <PanelViewer
     v-if="objectType === 'panel'"
     :key="contentKey"
@@ -8,8 +9,9 @@
     :panel-id="mode === 'login' ? objectId : undefined"
     :initial-panel="mode === 'token' ? panelInitialData : null"
     device="pc"
-    header="page"
+    header="none"
     :embedded="embedded"
+    :hide-param-codes="portalParamCodes"
   />
 
   <!-- 报表：真纸张版式 + 筛选栏 + 打印（与分享链接页同一个样子） -->
@@ -91,12 +93,15 @@ const props = withDefaults(defineProps<{
   contentData?: any
   /** 嵌入模式（门户菜单页里去掉自带的外边距和背景） */
   embedded?: boolean
+  /** 门户筛选栏的参数编码：面板里同编号新式筛选器隐藏（门户栏接管）；图表取数按这些编码收地址参数 */
+  portalParamCodes?: string[]
 }>(), {
   objectId: 0,
   token: '',
   accessPassword: '',
   contentData: null,
-  embedded: false
+  embedded: false,
+  portalParamCodes: () => []
 })
 
 const route = useRoute()
@@ -181,9 +186,13 @@ async function loadReport() {
   }
 }
 
-// 带着不同的参数回到同一份报表（应用内切换，路由记录没变）：筛选条件按新的 URL 取值
+// 门户筛选栏写地址后内容跟着重查：报表整份重载（图表元素随报表重挂重查）、单图表按新参数重查
+// （面板走 PanelViewer 自己的地址监听，不经这里）
 watch(() => JSON.stringify(route.query), () => {
-  if (reportData.value) fillReportValuesFromUrl()
+  const ready = props.mode === 'login' || !!props.contentData
+  if (!ready) return
+  if (props.objectType === 'report' && reportData.value) loadReport()
+  else if (props.objectType === 'chart') loadChart()
 })
 
 // ---------- 图表 ----------
@@ -195,18 +204,20 @@ const chartResult = ref<ChartQueryResult | null>(null)
 
 const urlParamKeys = ['time', 'org', 'dept', 'doctor', 'patient'] as const
 
+/** 门户筛选栏的参数编码 → 地址参数（f.编码=值；编码即语义角色或自定义参数，服务端按参数映射落到字段） */
 function collectUrlParams(): ChartParam[] {
   const result: ChartParam[] = []
-  for (const key of urlParamKeys) {
-    const raw = route.query[`f.${key}`]
-    if (typeof raw === 'string' && raw) {
-      result.push({
-        key: `f_${key}`,
-        role: key,
-        value: key === 'time' ? raw.split(',') : (raw.includes(',') ? raw.split(',').filter(Boolean) : raw),
-        label: key
-      })
-    }
+  const codes = props.portalParamCodes?.length ? props.portalParamCodes : [...urlParamKeys]
+  for (const code of codes) {
+    const raw = route.query[`f.${code}`]
+    if (typeof raw !== 'string' || !raw) continue
+    const parts = raw.split(',').filter(Boolean)
+    result.push({
+      key: code,
+      role: code,
+      value: parts.length > 1 ? parts : parts[0],
+      label: code
+    })
   }
   return result
 }

@@ -220,6 +220,7 @@ public class PortalController : ControllerBase
             Required = d.IsRequired,
             Multi = d.IsMulti,
             d.DefaultSource, d.DefaultValue,
+            IsEnabled = d.IsEnabled,
             Options = Bi.Application.Params.ParamOptionsConfig.Parse(d.OptionsConfig)
         });
         return Ok(new { code = 0, message = "success", data });
@@ -699,7 +700,7 @@ public class PortalController : ControllerBase
             {
                 m.Id, m.Name, m.MenuType, m.Icon, m.LinkUrl,
                 m.PublishId, PublishToken = m.Publish?.AccessToken,
-                ObjectType = m.Publish?.ObjectId,
+                ObjectType = m.Publish?.ObjectType,
                 // 对象编号给前端：登录用户在门户里走登录态接口取数（能下钻、看明细）；令牌还是给匿名 / 设了密码的用
                 ObjectId = m.Publish?.ObjectId,
                 // 设了访问密码的内容不走登录态（密码是额外的一道门，登录了也不该绕过去）
