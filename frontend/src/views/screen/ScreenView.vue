@@ -49,14 +49,22 @@
       :class="{ 'is-light': !appearance.dark }"
       :style="canvasStyle"
     >
-      <div class="screen-header" :class="`title-${appearance.titleStyle}`" :style="{ '--accent': appearance.accent }">
-        <div v-if="appearance.titleStyle === 'tech'" class="tech-wing left"></div>
-        <div class="title-inner">
-          <h1 class="screen-title">{{ panelName || '数据大屏' }}</h1>
-          <div class="screen-time">{{ currentTime }}</div>
-        </div>
-        <div v-if="appearance.titleStyle === 'tech'" class="tech-wing right"></div>
-      </div>
+      <!-- 标题 + 时间 + 筛选控件（位置由面板的大屏设置决定；取数在下面的面板查看器里） -->
+      <PanelScreenHeader
+        :title="panelName || '数据大屏'"
+        :time-text="currentTime"
+        :title-style="appearance.titleStyle"
+        :accent="appearance.accent"
+        :dark="appearance.dark"
+        :filter-position="screenCfg.filterPosition"
+        :filter-roles="viewerRoles"
+        :filter-values="viewerValues"
+        :token="effectiveToken"
+        :access-password="accessPassword"
+        @update:filter-values="setViewerValues"
+        @apply="viewerRef?.refresh()"
+        @reset="viewerRef?.resetFilters()"
+      />
 
       <div class="screen-body">
         <PanelViewer
@@ -86,13 +94,15 @@ import { useRoute, useRouter } from 'vue-router'
 import { Back, Refresh, FullScreen } from '@element-plus/icons-vue'
 import { defaultPanelDevices, type PanelDevicesConfig } from '@/api/panel'
 import PanelViewer from '@/components/panel/PanelViewer.vue'
+import PanelScreenHeader from '@/components/panel/PanelScreenHeader.vue'
 import { computeScreenTransform, resolveDeviceAppearance } from '@/components/panel/panelTheme'
 
 /**
  * 大屏展示页：
  *  - 支持 /screen/:id（登录态）、/screen/t/:token（免登录发布令牌通道）以及嵌入 ScreenCarousel 轮播；
  *  - 按 1920x1080 / 3840x2160 固定设计稿渲染并随窗口等比缩放（默认 contain 留黑边不变形，可切 stretch 铺满）；
- *  - 透传 DPR 倍率给 ECharts，放大到 100 寸 4K 屏时线条文字依然清晰。
+ *  - 透传 DPR 倍率给 ECharts，放大到 100 寸 4K 屏时线条文字依然清晰；
+ *  - 标题栏里带筛选控件（位置由面板的大屏设置决定）：取值状态在面板查看器里，这里经查看器暴露出来的接口读写。
  */
 const props = withDefaults(defineProps<{
   panelId?: number
@@ -115,6 +125,16 @@ const effectivePanelId = computed(() => {
 
 const viewportRef = ref<HTMLDivElement>()
 const viewerRef = ref<InstanceType<typeof PanelViewer>>()
+
+/** 标题栏筛选控件用的筛选器与取值：都在面板查看器里，这里只是转一手（查看器没挂载/没加载完时是空的） */
+const viewerRoles = computed(() => viewerRef.value?.filterRoles || [])
+const viewerValues = computed<Record<string, any>>({
+  get: () => viewerRef.value?.filterValues || {},
+  set: (v) => { if (viewerRef.value) viewerRef.value.filterValues = v }
+})
+function setViewerValues(v: Record<string, any>) {
+  viewerValues.value = v
+}
 
 const panelName = ref('')
 const devices = ref<PanelDevicesConfig>(defaultPanelDevices())
@@ -253,37 +273,6 @@ onBeforeUnmount(() => {
   padding: 12px;
   box-sizing: border-box;
   overflow: hidden;
-}
-.screen-header {
-  flex-shrink: 0;
-  display: flex; align-items: center; justify-content: center; gap: 20px;
-  padding: 6px 16px 10px;
-}
-.title-inner { text-align: center; }
-.screen-title {
-  margin: 0; color: var(--accent, #00d4ff); font-size: 28px; font-weight: 700; letter-spacing: 4px;
-}
-.screen-canvas.is-light .screen-title { color: #1e293b; }
-.screen-time {
-  font-size: 13px; color: rgba(203, 213, 225, 0.65); margin-top: 4px;
-}
-.screen-canvas.is-light .screen-time { color: #64748b; }
-
-/* 科技装饰标题栏 */
-.screen-header.title-tech .tech-wing {
-  flex: 1; height: 2px; max-width: 360px;
-  background: linear-gradient(90deg, transparent, var(--accent, #00d4ff));
-}
-.screen-header.title-tech .tech-wing.right {
-  background: linear-gradient(90deg, var(--accent, #00d4ff), transparent);
-}
-/* 居中大标题横幅 */
-.screen-header.title-center {
-  border-bottom: 1px solid color-mix(in srgb, var(--accent, #00d4ff) 35%, transparent);
-  margin-bottom: 6px;
-}
-.screen-header.title-center .screen-title {
-  font-size: 32px; letter-spacing: 6px;
 }
 
 .screen-body {

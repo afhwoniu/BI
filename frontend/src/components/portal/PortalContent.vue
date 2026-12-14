@@ -22,7 +22,14 @@
         <el-button type="primary" :icon="Printer" @click="print">打印 / 另存 PDF</el-button>
       </div>
       <div v-if="reportRoles.length" class="pcr-filter">
-        <ParamFilterBar v-model="reportDraft" :roles="reportRoles" @apply="applyReportFilters">
+        <!-- 匿名打开时带上发布令牌：筛选控件的下拉选项走门户接口（不调登录接口） -->
+        <ParamFilterBar
+          v-model="reportDraft"
+          :roles="reportRoles"
+          :token="mode === 'token' ? token : undefined"
+          :access-password="accessPassword"
+          @apply="applyReportFilters"
+        >
           <el-button type="primary" size="small" :icon="RefreshRight" @click="applyReportFilters">查询</el-button>
         </ParamFilterBar>
       </div>

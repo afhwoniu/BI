@@ -5,6 +5,25 @@
 
 export type PanelThemeMode = 'light' | 'dark'
 
+/**
+ * 大屏页面里筛选栏的位置：
+ *  - title：标题栏右侧（默认，不占额外高度）；
+ *  - below：标题下方单独一行（筛选器多时用，会占一行高度）；
+ *  - none：不显示（只按默认值或地址参数取数）。
+ */
+export type ScreenFilterPosition = 'title' | 'below' | 'none'
+
+export const SCREEN_FILTER_POSITIONS: { value: ScreenFilterPosition; label: string }[] = [
+  { value: 'title', label: '标题栏右侧' },
+  { value: 'below', label: '标题下方' },
+  { value: 'none', label: '不显示' }
+]
+
+/** 解析保存的筛选栏位置；没存过或存了认不出的值一律按"标题栏右侧" */
+export function resolveScreenFilterPosition(raw: unknown): ScreenFilterPosition {
+  return raw === 'below' || raw === 'none' ? raw : 'title'
+}
+
 export interface PcDeviceConfig {
   enabled: boolean
   theme: PanelThemeMode
@@ -24,6 +43,8 @@ export interface ScreenDeviceConfig {
   background: string
   /** 自动刷新间隔（秒，0 = 关闭） */
   refreshSeconds: number
+  /** 筛选栏位置（面板有筛选器时，大屏页面里显示筛选控件） */
+  filterPosition: ScreenFilterPosition
 }
 
 export interface MobileDeviceConfig {
@@ -86,7 +107,8 @@ export function defaultPanelDevices(legacyRefreshSeconds = 0): PanelDevicesConfi
       titleStyle: 'simple',
       cardStyle: 'tech',
       background: '#0a1628',
-      refreshSeconds: legacyRefreshSeconds
+      refreshSeconds: legacyRefreshSeconds,
+      filterPosition: 'title'
     },
     mobile: { enabled: true, theme: 'light', palette: 'default' }
   }
@@ -112,7 +134,8 @@ function mergeDevices(raw: any, legacyRefreshSeconds: number): PanelDevicesConfi
       titleStyle: raw.screen?.titleStyle === 'tech' || raw.screen?.titleStyle === 'center' ? raw.screen.titleStyle : 'simple',
       cardStyle: raw.screen?.cardStyle === 'plain' || raw.screen?.cardStyle === 'glow' ? raw.screen.cardStyle : 'tech',
       background: typeof raw.screen?.background === 'string' && raw.screen.background ? raw.screen.background : base.screen.background,
-      refreshSeconds: Number(raw.screen?.refreshSeconds) >= 0 ? Number(raw.screen.refreshSeconds) : base.screen.refreshSeconds
+      refreshSeconds: Number(raw.screen?.refreshSeconds) >= 0 ? Number(raw.screen.refreshSeconds) : base.screen.refreshSeconds,
+      filterPosition: resolveScreenFilterPosition(raw.screen?.filterPosition)
     },
     mobile: {
       enabled: raw.mobile?.enabled !== false,

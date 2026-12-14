@@ -14,7 +14,9 @@ import {
   type PanelItem, type PanelItemUpdate, type FilterRole, type PanelDevicesConfig
 } from '@/api/panel'
 import PanelCard from '@/components/panel/PanelCard.vue'
-import { bindingCellState, countMissingBindings } from '@/components/panel/panelConfig'
+import PanelScreenHeader from '@/components/panel/PanelScreenHeader.vue'
+import PanelMobileHeader from '@/components/panel/PanelMobileHeader.vue'
+import { bindingCellState, countMissingBindings, SCREEN_FILTER_POSITIONS } from '@/components/panel/panelConfig'
 import {
   PC_MAX_SCALE, PC_MIN_SCALE, PC_WIDTH_OPTIONS, PC_WIDTH_STORAGE_KEY, clampPcScale, formatScale, parsePcCanvasWidth, pcFitScale,
   pcZoomStep, type PcCanvasWidth
@@ -29,6 +31,7 @@ import { PALETTE_PRESETS, SCREEN_BACKGROUNDS, resolveDeviceAppearance } from '@/
 import ParamFilterBar from '@/components/params/ParamFilterBar.vue'
 import { getParams, type ParamDef } from '@/api/param'
 import { buildChartParams, applyParamDefaults, describeActiveParams, hasValue } from '@/utils/chartParams'
+import { renderedFilterRoles } from '@/utils/filterControls'
 import { chartTypeLabel } from '@/utils/chartTypes'
 import { useSplitLayout } from '@/composables/useSplitLayout'
 import { useUserStore } from '@/stores/user'
@@ -39,7 +42,9 @@ import { useUserStore } from '@/stores/user'
  *  - 共用图表、筛选器和字段绑定；
  *  - 大屏和手机默认按电脑布局自动派生，拖动/调尺寸/隐藏后成为该端独立布局，互不影响；
  *  - 大屏画布按固定设计稿（1920x1080 或 3840x2160）等比缩小显示，拖动通过 transformScale 跟手；
- *  - 电脑端画布默认也按固定参考宽度（1280）排布再整体缩放，可以切回「自适应」（见 panelCanvas.ts）。
+ *  - 电脑端画布默认也按固定参考宽度（1280）排布再整体缩放，可以切回「自适应」（见 panelCanvas.ts）；
+ *  - 三端画布的页头都按实际页面的样子画，筛选控件直接在画布上操作：
+ *    电脑是页头筛选栏，大屏在标题栏里（位置可配），手机收在顶栏「筛选」按钮的抽屉里。
  */
 const route = useRoute()
 const router = useRouter()
@@ -207,6 +212,16 @@ function removeGlobalFilter(index: number) {
 function onFilterStructChanged() {
   applyParamDefaults(filterRoles.value, filterValues.value, userStore.orgId || undefined)
   markDirty()
+  applyFilters()
+}
+
+/** 画布上画出来的筛选器：引用的参数已被删除/停用的不画（与实际页面一致） */
+const canvasFilterRoles = computed(() => renderedFilterRoles(filterRoles.value))
+
+/** 清空筛选取值（回到各筛选器的默认值）并重新取数——画布上大屏标题栏、手机抽屉里的「重置」用 */
+function resetFilters() {
+  filterValues.value = {}
+  applyParamDefaults(filterRoles.value, filterValues.value, userStore.orgId || undefined)
   applyFilters()
 }
 
@@ -413,20 +428,54 @@ const scrollWidth = ref(1000)
 const scrollHeight = ref(600)
 let scrollResizeObserver: ResizeObserver | null = null
 
-const screenScale = computed(() => {
-  if (activeDevice.value !== 'screen') return 1
+/** 适应中间区域的大屏缩放比例：按设计稿宽缩到放得下（不超过 1） */
+const screenFitScale = computed(() => {
   const avail = Math.max(320, scrollWidth.value - 32)
   return Math.min(1, Math.max(0.2, avail / devices.value.screen.designWidth))
 })
 
+/** 手动调过的大屏缩放比例；null = 适应中间区域（画布缩得小、看不清标题栏里的筛选控件时可以放大） */
+const screenZoom = ref<number | null>(null)
+
+const screenScale = computed(() => {
+  if (activeDevice.value !== 'screen') return 1
+  return screenZoom.value === null ? screenFitScale.value : clampPcScale(screenZoom.value)
+})
+const screenScaleText = computed(() => formatScale(screenScale.value))
+
+function zoomScreen(direction: 1 | -1) {
+  screenZoom.value = pcZoomStep(screenScale.value, direction)
+}
+
+/**
+ * 大屏画布上标题栏的实测高度（未缩放的像素）。筛选栏在标题栏右侧折行、或放在标题下方时标题栏会变高，
+ * "超出一屏"的提示和画布高度按实测值算，不用固定估值。
+ */
+const screenHeaderRef = ref<HTMLDivElement>()
+const screenHeaderHeight = ref(84)
+let screenHeaderResizeObserver: ResizeObserver | null = null
+
+function measureScreenHeader() {
+  if (screenHeaderRef.value) screenHeaderHeight.value = screenHeaderRef.value.offsetHeight || 84
+}
+
+watch(screenHeaderRef, (el) => {
+  screenHeaderResizeObserver?.disconnect()
+  screenHeaderResizeObserver = null
+  measureScreenHeader()
+  if (!el || typeof ResizeObserver === 'undefined') return
+  screenHeaderResizeObserver = new ResizeObserver(measureScreenHeader)
+  screenHeaderResizeObserver.observe(el)
+})
+
 const screenPageHeight = computed(() => {
   const designH = devices.value.screen.designHeight
-  const contentH = screenContentHeight(canvasItems.value)
+  const contentH = screenContentHeight(canvasItems.value, screenHeaderHeight.value)
   return Math.max(designH, contentH)
 })
 
 const screenOverflow = computed(() =>
-  activeDevice.value === 'screen' && isScreenOverflow(canvasItems.value, devices.value.screen.designHeight)
+  activeDevice.value === 'screen' && isScreenOverflow(canvasItems.value, devices.value.screen.designHeight, screenHeaderHeight.value)
 )
 
 const screenStageStyle = computed(() => {
@@ -918,6 +967,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('beforeunload', onBeforeUnload)
   scrollResizeObserver?.disconnect()
   pageResizeObserver?.disconnect()
+  screenHeaderResizeObserver?.disconnect()
   if (clockTimer) clearInterval(clockTimer)
   results.value.clear()
 })
@@ -1225,9 +1275,18 @@ watch(() => route.params.id, (id, old) => {
           <div class="tool-left">
             <el-switch v-model="canvasEditable.isDraggable" active-text="可拖拽" inline-prompt size="small" />
             <el-switch v-model="canvasEditable.isResizable" active-text="可调整" inline-prompt size="small" />
-            <span v-if="activeDevice === 'screen'" class="scale-badge">
-              {{ devices.screen.designWidth }}×{{ devices.screen.designHeight }} · {{ Math.round(screenScale * 100) }}%
-            </span>
+            <!-- 大屏缩放：默认适应中间区域；画布小、看不清标题栏里的筛选控件时可以放大（中间区域可滚动） -->
+            <template v-if="activeDevice === 'screen'">
+              <el-button-group size="small" class="pc-zoom">
+                <el-button :icon="ZoomOut" title="缩小" :disabled="screenScale <= PC_MIN_SCALE" @click="zoomScreen(-1)" />
+                <el-button
+                  :class="{ 'is-fit': screenZoom === null }"
+                  :title="screenZoom === null ? `适应中间区域：${screenScaleText}` : `当前 ${screenScaleText}，点这里回到适应中间区域`"
+                  @click="screenZoom = null"
+                >{{ devices.screen.designWidth }}×{{ devices.screen.designHeight }} · {{ screenScaleText }}</el-button>
+                <el-button :icon="ZoomIn" title="放大" :disabled="screenScale >= PC_MAX_SCALE" @click="zoomScreen(1)" />
+              </el-button-group>
+            </template>
             <template v-else-if="activeDevice === 'pc'">
               <el-select
                 :model-value="pcCanvasWidth"
@@ -1261,7 +1320,6 @@ watch(() => route.params.id, (id, old) => {
               :icon="RefreshLeft"
               @click="resetDeviceFromPc(activeDevice)"
             >按电脑版重新生成</el-button>
-            <ParamFilterBar v-if="activeDevice !== 'pc' && filterRoles.length > 0" v-model="filterValues" :roles="filterRoles" @apply="applyFilters" />
             <el-button size="small" :icon="RefreshRight" :loading="refreshing" @click="applyFilters">刷新数据</el-button>
           </div>
         </div>
@@ -1300,25 +1358,51 @@ watch(() => route.params.id, (id, old) => {
               :style="canvasPageStyle"
               @mousedown.self="selectedKey = ''"
             >
-              <div
-                v-if="activeDevice === 'screen'"
-                class="page-header screen-header"
-                :class="`title-${activeAppearance.titleStyle}`"
-                :style="{ '--accent': activeAppearance.accent }"
-              >
-                <div v-if="activeAppearance.titleStyle === 'tech'" class="tech-wing left"></div>
-                <div class="screen-title-inner">
-                  <h2 class="screen-title">{{ form.name || '大屏标题' }}</h2>
-                  <div class="screen-time">{{ nowText }}</div>
-                </div>
-                <div v-if="activeAppearance.titleStyle === 'tech'" class="tech-wing right"></div>
+              <!-- 大屏：标题栏 + 筛选控件。和实际大屏页面是同一个组件，位置跟着右侧「筛选栏位置」设置变 -->
+              <div v-if="activeDevice === 'screen'" ref="screenHeaderRef">
+                <PanelScreenHeader
+                  :title="form.name || '大屏标题'"
+                  :time-text="nowText"
+                  :title-style="activeAppearance.titleStyle"
+                  :accent="activeAppearance.accent"
+                  :dark="activeAppearance.dark"
+                  :filter-position="devices.screen.filterPosition"
+                  :filter-roles="canvasFilterRoles"
+                  :filter-values="filterValues"
+                  @update:filter-values="(v: any) => (filterValues = v)"
+                  @apply="applyFilters"
+                  @reset="resetFilters"
+                />
               </div>
+
+              <!-- 手机：顶栏（标题 + 「筛选」按钮，点开是底部抽屉）+ 当前生效的筛选条件，和实际手机页面一致 -->
+              <PanelMobileHeader
+                v-else-if="activeDevice === 'mobile'"
+                v-model="filterValues"
+                :title="form.name || '未命名面板'"
+                :roles="canvasFilterRoles"
+                :tags="activeParams"
+                :dark="activeAppearance.dark"
+                :sticky="false"
+                @apply="applyFilters"
+                @refresh="applyFilters"
+                @reset="resetFilters"
+              />
+
+              <!-- 电脑：标题 + 筛选栏 + 生效参数 -->
               <div v-else class="page-header">
                 <h2>{{ form.name || '未命名面板' }}</h2>
-                <ParamFilterBar v-if="activeDevice === 'pc'" v-model="filterValues" :roles="filterRoles" @apply="applyFilters">
+                <ParamFilterBar
+                  v-model="filterValues"
+                  :roles="canvasFilterRoles"
+                  :dark="activeAppearance.dark"
+                  :accent="activeAppearance.accent"
+                  @apply="applyFilters"
+                >
                   <el-button type="primary" size="small" :icon="RefreshRight" @click="applyFilters">查询</el-button>
+                  <el-button size="small" link @click="resetFilters">重置</el-button>
                 </ParamFilterBar>
-                <div v-if="activeDevice === 'pc' && missingRequired.length" class="design-hint">
+                <div v-if="missingRequired.length" class="design-hint">
                   必填筛选器（{{ missingRequired.join('、') }}）还没选值：实际页面会提示先选择，设计器里照常显示数据
                 </div>
                 <div v-if="activeParams.length" class="active-params">
@@ -1482,6 +1566,11 @@ watch(() => route.params.id, (id, old) => {
                   </el-select>
                 </el-form-item>
 
+                <!-- 手机：筛选控件收在顶栏「筛选」按钮里，这里说明一下省得找不到 -->
+                <div v-if="activeDevice === 'mobile' && canvasFilterRoles.length" class="hint" style="margin: -2px 0 8px; line-height: 1.6">
+                  手机页面里，筛选控件收在顶栏「筛选」按钮里（点开是底部抽屉）；画布上点「筛选」就能试
+                </div>
+
                 <template v-if="activeDevice === 'screen'">
                   <el-form-item label="大屏设计尺寸" size="small" style="margin-bottom: 8px">
                     <el-select v-model="screenSizeKey" style="width: 100%">
@@ -1503,6 +1592,19 @@ watch(() => route.params.id, (id, old) => {
                       <el-radio-button value="tech">科技装饰</el-radio-button>
                       <el-radio-button value="center">居中大标题</el-radio-button>
                     </el-radio-group>
+                  </el-form-item>
+
+                  <!-- 筛选栏位置：面板有筛选器时，大屏页面里按这里选的位置显示筛选控件 -->
+                  <el-form-item label="筛选栏位置" size="small" style="margin-bottom: 8px">
+                    <el-radio-group v-model="devices.screen.filterPosition" size="small">
+                      <el-radio-button v-for="o in SCREEN_FILTER_POSITIONS" :key="o.value" :value="o.value">{{ o.label }}</el-radio-button>
+                    </el-radio-group>
+                    <div class="hint" style="line-height: 1.6; margin-top: 4px">
+                      <template v-if="canvasFilterRoles.length">
+                        面板有 {{ canvasFilterRoles.length }} 个筛选器，大屏页面里按这里的位置显示，取值一变图表跟着刷新；筛选器多、标题栏右侧放不下时选「标题下方」
+                      </template>
+                      <template v-else>面板还没有筛选器；在「筛选器」页签里添加后，大屏页面里按这里的位置显示筛选控件</template>
+                    </div>
                   </el-form-item>
 
                   <el-form-item label="卡片边框样式" size="small" style="margin-bottom: 8px">
@@ -1844,9 +1946,6 @@ watch(() => route.params.id, (id, old) => {
   .tool-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .hint-icon { vertical-align: -2px; margin-right: 3px; }
 }
-.scale-badge {
-  font-size: 12px; color: #409eff; background: #ecf5ff; padding: 2px 8px; border-radius: 4px;
-}
 .canvas-banner {
   display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
   padding: 6px 12px; font-size: 12px; border-left: 1px solid #e4e7ed; border-right: 1px solid #e4e7ed;
@@ -1888,29 +1987,11 @@ watch(() => route.params.id, (id, old) => {
   .design-hint { margin-top: 8px; font-size: 12px; color: #e6a23c; }
   .active-params { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 6px; }
 }
-.panel-page.is-dark-page .page-header:not(.screen-header) {
+.panel-page.is-dark-page .page-header {
   background: #1e293b; color: #f1f5f9; border-bottom: 1px solid #334155;
 }
-.is-mobile .page-header { padding: 12px 12px 10px; border-radius: 18px 18px 0 0; }
-.screen-header {
-  display: flex; align-items: center; justify-content: center; gap: 20px;
-  text-align: center; padding: 8px 16px 12px; background: transparent; margin-bottom: 0;
-  .screen-title { margin: 0; color: var(--accent, #00d4ff); font-size: 28px; font-weight: 700; letter-spacing: 4px; }
-  .screen-time { font-size: 13px; color: rgba(203, 213, 225, 0.65); margin-top: 4px; }
-  &.title-tech .tech-wing {
-    flex: 1; height: 2px; max-width: 360px;
-    background: linear-gradient(90deg, transparent, var(--accent, #00d4ff));
-    &.right { background: linear-gradient(90deg, var(--accent, #00d4ff), transparent); }
-  }
-  &.title-center {
-    border-bottom: 1px solid color-mix(in srgb, var(--accent, #00d4ff) 35%, transparent);
-    .screen-title { font-size: 32px; letter-spacing: 6px; }
-  }
-}
-.panel-page:not(.is-dark-page) .screen-header {
-  .screen-title { color: #1e293b; }
-  .screen-time { color: #64748b; }
-}
+// 手机画布：顶栏（与实际手机页面同一个组件）贴着手机外框的圆角
+.panel-page.is-mobile :deep(.mobile-header) { border-radius: 18px 18px 0 0; }
 .palette-opt {
   display: flex; align-items: center; justify-content: space-between; width: 100%;
   .swatches { display: inline-flex; gap: 3px; i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; } }

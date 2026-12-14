@@ -94,8 +94,26 @@ public sealed class ParamOptionsResolver(
         IEnumerable<(long Id, string Name, long ParentId)> source = orgs
             .Select(o => (o.Id, o.OrgName, o.ParentId));
         if (parentIds != null) source = source.Where(o => parentIds.Contains(o.ParentId));
-        return source
-            .Select(o => new ParamOption(o.Id.ToString(), o.Name))
+        var nodes = source.ToList();
+
+        // 两个医院都有"呼吸内科"：不选院区时下拉里出现两个同名选项，分不清是哪家的——重名的带上上级名称
+        var duplicated = nodes.GroupBy(o => o.Name, StringComparer.OrdinalIgnoreCase)
+            .Where(g => g.Count() > 1)
+            .Select(g => g.Key)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var parentNames = new Dictionary<long, string>();
+        if (duplicated.Count > 0)
+        {
+            var parentIdsToName = nodes.Where(o => duplicated.Contains(o.Name)).Select(o => o.ParentId).Distinct().ToList();
+            parentNames = await db.Orgs.AsNoTracking()
+                .Where(o => parentIdsToName.Contains(o.Id))
+                .ToDictionaryAsync(o => o.Id, o => o.OrgName, ct);
+        }
+        return nodes
+            .Select(o => new ParamOption(o.Id.ToString(),
+                duplicated.Contains(o.Name) && parentNames.TryGetValue(o.ParentId, out var parentName)
+                    ? $"{parentName}·{o.Name}"
+                    : o.Name))
             .ToList();
     }
 

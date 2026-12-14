@@ -84,6 +84,7 @@ import { computed, ref, watch } from 'vue'
 import { Filter, ArrowDown } from '@element-plus/icons-vue'
 import { getParamOptions, getPortalParamOptions, type ParamDef, type ParamOption } from '@/api/param'
 import { dateRangeShortcuts } from '@/utils/chartParams'
+import { clearCascadeChildren } from '@/utils/filterControls'
 
 const props = defineProps<{
   /** 要显示的参数定义（已按门户筛选组过滤、按排序排好） */
@@ -136,8 +137,15 @@ const activeShortcut = computed(() => {
   return ''
 })
 
+/** 级联关系（参数编码 → 父参数编码）：父级取值变了要清下游用 */
+const cascadeNodes = computed(() => props.params.map(p => ({
+  id: p.code, parentParam: p.options?.parentParam, multi: p.multi, type: p.controlType
+})))
+
 function setValue(code: string, value: any) {
-  emit('update:modelValue', { ...props.modelValue, [code]: value })
+  const next = { ...props.modelValue, [code]: value }
+  // 级联：院区变了，已选的科室/医生清掉，不留下"院区 B + 甲医院的内科"这种对不上的组合
+  emit('update:modelValue', clearCascadeChildren(cascadeNodes.value, next, code) ?? next)
 }
 
 function emitApply() {

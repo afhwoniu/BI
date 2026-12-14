@@ -227,8 +227,10 @@ public class PortalController : ControllerBase
     }
 
     /// <summary>
-    /// 门户筛选栏的参数取值（匿名）：?token=发布令牌 &code=参数编码，父参数取值用 ?f.编码=值1,值2。
-    /// 令牌必须是有效发布（有访问密码的还要密码正确）；参数要在门户筛选组里（门户设置或可见菜单配过）；
+    /// 匿名页面的参数取值：?token=发布令牌 &code=参数编码，父参数取值用 ?f.编码=值1,值2。
+    /// 门户筛选栏、匿名打开的大屏/报表里自带的筛选控件都走这里。
+    /// 令牌必须是有效发布（有访问密码的还要密码正确）；参数要在门户筛选组里（门户设置或可见菜单配过），
+    /// 或者这个令牌发布的内容（面板/报表的筛选器）确实在用；
     /// 数据集来源的值域还要求该数据集开了"允许公开取值"——不然匿名访客能借下拉把取值拉一遍。
     /// </summary>
     [HttpGet("params/options")]
@@ -252,8 +254,10 @@ public class PortalController : ControllerBase
         var def = await _db.ParamDefs.AsNoTracking().FirstOrDefaultAsync(p => p.Code == code && p.IsEnabled);
         if (def == null)
             return Ok(new { code = -1, message = "参数不存在或已停用", data = (object?)null });
-        if (!await IsParamInPortalAsync(code))
-            return Ok(new { code = -1, message = "该参数不在门户筛选组里", data = (object?)null });
+        // …或者这个令牌发布的内容（面板/报表的筛选器）确实在用：单独发布的大屏、报表链接不经过门户菜单，
+        // 匿名页面上也得能取到自己筛选器的选项
+        if (!await IsParamInPortalAsync(code) && !await IsParamUsedByPublishAsync(publish, code))
+            return Ok(new { code = -1, message = "该参数不在门户筛选组里，这个发布内容也没有用到它", data = (object?)null });
 
         try
         {
@@ -290,6 +294,46 @@ public class PortalController : ControllerBase
             .Select(m => m.ParamCodes)
             .ToListAsync();
         return menuCodes.Any(json => ParseParamCodes(json).Contains(code, StringComparer.OrdinalIgnoreCase));
+    }
+
+    /// <summary>
+    /// 参数是否被这个发布内容用到：面板/报表自己的筛选器引用了它；报表里引用的面板，面板的筛选器也算。
+    /// 图表类发布没有筛选器，一律不算。
+    /// </summary>
+    private async Task<bool> IsParamUsedByPublishAsync(Bi.Domain.Entities.BiPublish publish, string code)
+    {
+        switch (publish.ObjectType)
+        {
+            case "panel":
+            {
+                var config = await _db.Panels.AsNoTracking()
+                    .Where(p => p.Id == publish.ObjectId)
+                    .Select(p => p.ConfigJson)
+                    .FirstOrDefaultAsync();
+                return Bi.Application.Params.ParamFilterRef.ReferencesParam(config, code);
+            }
+            case "report":
+            {
+                var config = await _db.Reports.AsNoTracking()
+                    .Where(r => r.Id == publish.ObjectId)
+                    .Select(r => r.ConfigJson)
+                    .FirstOrDefaultAsync();
+                if (Bi.Application.Params.ParamFilterRef.ReferencesParam(config, code)) return true;
+                var panelIds = await _db.ReportItems.AsNoTracking()
+                    .Where(i => i.Page!.ReportId == publish.ObjectId && i.PanelId != null)
+                    .Select(i => i.PanelId!.Value)
+                    .Distinct()
+                    .ToListAsync();
+                if (panelIds.Count == 0) return false;
+                var panelConfigs = await _db.Panels.AsNoTracking()
+                    .Where(p => panelIds.Contains(p.Id))
+                    .Select(p => p.ConfigJson)
+                    .ToListAsync();
+                return panelConfigs.Any(c => Bi.Application.Params.ParamFilterRef.ReferencesParam(c, code));
+            }
+            default:
+                return false;
+        }
     }
 
     /// <summary>查询串里 f.开头的键收集成父参数取值（值按逗号拆）</summary>

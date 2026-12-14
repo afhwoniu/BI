@@ -7,7 +7,7 @@
 import { ref, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { RefreshRight, Refresh, Filter, Connection } from '@element-plus/icons-vue'
+import { RefreshRight, Connection } from '@element-plus/icons-vue'
 import {
   getPanelDetail, parsePanelConfig, parseItemBindings, defaultPanelDevices,
   type PanelItem, type FilterRole, type PanelDevicesConfig
@@ -22,6 +22,7 @@ import {
 import { resolveDeviceAppearance } from '@/components/panel/panelTheme'
 import ChartDetailDialog from '@/components/chart/ChartDetailDialog.vue'
 import ParamFilterBar from '@/components/params/ParamFilterBar.vue'
+import PanelMobileHeader from '@/components/panel/PanelMobileHeader.vue'
 import { parseParamUrlQuery, buildChartParams, applyParamDefaults, describeActiveParams, expandGranularityValue } from '@/utils/chartParams'
 import { useUserStore } from '@/stores/user'
 
@@ -350,7 +351,6 @@ const linkageLabel = computed(() => {
 })
 
 const activeParams = computed(() => describeActiveParams(filterRoles.value, filterValues.value))
-const filterDrawer = ref(false)
 
 // ---------- 加载与渲染 ----------
 
@@ -566,6 +566,8 @@ watch(() => JSON.stringify(props.extraParams || []), (next, prev) => {
 defineExpose({
   reload: loadPanel,
   refresh: applyFilters,
+  /** 清空筛选取值（回到默认值）并重新取数 */
+  resetFilters,
   panelName,
   loading,
   devices,
@@ -589,8 +591,17 @@ defineExpose({
         <div class="pv-actions"><slot name="actions" /></div>
       </div>
       <div class="filter-bar">
-        <ParamFilterBar v-model="filterValues" :roles="visibleFilterRoles" @apply="applyFilters">
+        <ParamFilterBar
+          v-model="filterValues"
+          :roles="visibleFilterRoles"
+          :dark="appearance.dark"
+          :accent="appearance.accent"
+          :token="token"
+          :access-password="accessPassword"
+          @apply="applyFilters"
+        >
           <el-button type="primary" size="small" :icon="RefreshRight" @click="applyFilters">查询</el-button>
+          <el-button size="small" link @click="resetFilters">重置</el-button>
         </ParamFilterBar>
       </div>
       <div v-if="activeParams.length" class="active-params">
@@ -606,31 +617,29 @@ defineExpose({
       </div>
     </div>
 
-    <!-- 手机端头部：精简顶栏，筛选收进底部抽屉 -->
-    <div v-else-if="header === 'mobile'" class="pv-m-header">
-      <div class="m-bar">
-        <slot name="title-prefix" />
-        <span class="m-title">{{ panelName }}</span>
-        <button v-if="visibleFilterRoles.length" type="button" class="m-btn" @click="filterDrawer = true">
-          <el-icon><Filter /></el-icon>
-          <span>筛选</span>
-          <span v-if="activeParams.length" class="m-count">{{ activeParams.length }}</span>
-        </button>
-        <button type="button" class="m-btn" title="刷新" @click="applyFilters">
-          <el-icon><Refresh /></el-icon>
-        </button>
-        <slot name="actions" />
-      </div>
-      <div v-if="activeParams.length || linkage" class="m-tags">
-        <template v-if="visibleFilterRoles.length">
-          <el-tag v-for="p in activeParams" :key="p.id" size="small" type="info" effect="plain" class="m-tag"
-                  @click="filterDrawer = true">{{ p.label }}：{{ p.text }}</el-tag>
-        </template>
+    <!-- 手机端头部：标题 + 「筛选」按钮（控件在底部抽屉里）+ 当前生效的筛选条件 -->
+    <PanelMobileHeader
+      v-else-if="header === 'mobile'"
+      v-model="filterValues"
+      :title="panelName"
+      :roles="visibleFilterRoles"
+      :tags="activeParams"
+      :dark="appearance.dark"
+      :has-extra-tags="!!linkage"
+      :token="token"
+      :access-password="accessPassword"
+      @apply="applyFilters"
+      @refresh="applyFilters"
+      @reset="resetFilters"
+    >
+      <template #title-prefix><slot name="title-prefix" /></template>
+      <template #actions><slot name="actions" /></template>
+      <template #tags-extra>
         <el-tag v-if="linkage" size="small" type="warning" closable class="m-tag" @close="clearLinkage">
           联动：{{ linkageLabel }}
         </el-tag>
-      </div>
-    </div>
+      </template>
+    </PanelMobileHeader>
 
     <!-- 网格：按当前端设计好的位置排布 -->
     <div
@@ -673,18 +682,6 @@ defineExpose({
         </PanelCard>
       </div>
     </div>
-
-    <!-- 手机端筛选抽屉 -->
-    <el-drawer v-if="header === 'mobile'" v-model="filterDrawer" direction="btt" size="auto" class="m-filter-drawer">
-      <template #header><span class="m-drawer-title">筛选条件</span></template>
-      <ParamFilterBar v-model="filterValues" :roles="visibleFilterRoles" stacked @apply="applyFilters" />
-      <template #footer>
-        <div class="m-drawer-footer">
-          <el-button @click="resetFilters">重置</el-button>
-          <el-button type="primary" @click="filterDrawer = false">完成</el-button>
-        </div>
-      </template>
-    </el-drawer>
 
     <!-- 查看明细（阶段6） -->
     <ChartDetailDialog
@@ -739,54 +736,6 @@ defineExpose({
 .drill-crumbs { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
 .drill-crumbs .crumb { cursor: pointer; }
 
-/* 手机端头部 */
-.pv-m-header {
-  position: sticky; top: 0; z-index: 20;
-  background: #fff; border-bottom: 1px solid #ebeef5;
-}
-.panel-viewer.is-dark .pv-m-header {
-  background: #1e293b; border-bottom-color: #334155;
-}
-.panel-viewer.is-dark .m-title,
-.panel-viewer.is-dark .m-btn { color: #f1f5f9; }
-.m-bar {
-  display: flex; align-items: center; gap: 8px;
-  height: 44px; padding: 0 10px;
-}
-.m-title {
-  flex: 1; min-width: 0;
-  font-size: 16px; font-weight: 600; color: #303133;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-}
-.m-btn {
-  flex-shrink: 0;
-  display: inline-flex; align-items: center; gap: 3px;
-  height: 32px; min-width: 32px; padding: 0 6px;
-  border: 0; border-radius: 4px; background: transparent;
-  color: #606266; font-size: 13px; cursor: pointer;
-}
-.m-btn:active { background: #f0f2f5; }
-.m-count {
-  display: inline-flex; align-items: center; justify-content: center;
-  min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px;
-  background: #409eff; color: #fff; font-size: 11px; line-height: 1;
-}
-.m-tags {
-  display: flex; gap: 6px;
-  padding: 0 10px 8px;
-  overflow-x: auto; white-space: nowrap;
-  scrollbar-width: none;
-}
-.m-tags::-webkit-scrollbar { display: none; }
+/* 手机端顶栏与筛选抽屉在 PanelMobileHeader 里；这里只留透传出去的联动标签 */
 .m-tag { max-width: 240px; cursor: pointer; }
-
-/* 手机端筛选抽屉 */
-.m-drawer-title { font-size: 15px; font-weight: 600; }
-.m-drawer-footer { display: flex; gap: 12px; }
-.m-drawer-footer .el-button { flex: 1; }
-:deep(.m-filter-drawer) { max-height: 80vh; }
-:deep(.m-filter-drawer .el-drawer__body) {
-  padding: 12px 16px;
-  overflow-y: auto;
-}
 </style>

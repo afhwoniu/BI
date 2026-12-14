@@ -526,6 +526,124 @@ public class ParamCenterTests
         Assert.Equal("张医生", Prop(Prop(allowed, "data")[0], "value").GetString());
     }
 
+    // ---------- 匿名取值：发布内容自己用到的参数（单独发布的大屏/报表链接不经过门户菜单） ----------
+
+    [Fact]
+    public void FilterRef_ReferencesParam_MatchesReferenceAndLegacyOrgRoles()
+    {
+        const string config = "{\"version\":2,\"filterRoles\":[" +
+            "{\"id\":\"time\",\"param\":\"time\"}," +
+            "{\"id\":\"fr_dept\",\"param\":\"dept\"}," +
+            "{\"id\":\"fr_org\",\"label\":\"机构\",\"role\":\"org\",\"type\":\"select\"}," +
+            "{\"id\":\"fr_x\",\"label\":\"备注\",\"role\":\"custom\",\"type\":\"input\"}]}";
+        // 引用式条目：条目编号与参数编码不同也认
+        Assert.True(ParamFilterRef.ReferencesParam(config, "time"));
+        Assert.True(ParamFilterRef.ReferencesParam(config, "dept"));
+        Assert.True(ParamFilterRef.ReferencesParam(config, "TIME"));      // 编码不分大小写
+        // 旧式机构/科室筛选器：匿名页面上借用同名预置参数的值域
+        Assert.True(ParamFilterRef.ReferencesParam(config, "org"));
+        // 自定义角色、别的参数编码、没有筛选器的配置、坏 JSON 都不算
+        Assert.False(ParamFilterRef.ReferencesParam(config, "ward"));
+        Assert.False(ParamFilterRef.ReferencesParam(config, "fr_x"));
+        Assert.False(ParamFilterRef.ReferencesParam("{}", "time"));
+        Assert.False(ParamFilterRef.ReferencesParam("not json", "time"));
+        Assert.False(ParamFilterRef.ReferencesParam(null, "time"));
+    }
+
+    [Fact]
+    public async Task AnonymousOptions_ParamUsedByPublishedContent_IsAllowedOutsidePortalGroup()
+    {
+        var db = CreateDb();
+        // 两个公司（顶级）节点，各带科室；科室里"呼吸内科"两家重名
+        var orgA = new SysOrg { OrgName = "医共体医院A", ParentId = 0, OrgType = "company", IsEnabled = true };
+        var orgB = new SysOrg { OrgName = "医共体医院B", ParentId = 0, OrgType = "company", IsEnabled = true };
+        db.Orgs.AddRange(orgA, orgB);
+        await db.SaveChangesAsync();
+        // 两个医院都有"呼吸内科"：不选院区时下拉里要带上级名称区分开
+        db.Orgs.AddRange(
+            new SysOrg { OrgName = "呼吸内科", ParentId = orgA.Id, IsEnabled = true },
+            new SysOrg { OrgName = "呼吸内科", ParentId = orgB.Id, IsEnabled = true },
+            new SysOrg { OrgName = "内科", ParentId = orgA.Id, IsEnabled = true });
+        db.ParamDefs.AddRange(
+            new BiParamDef { Code = "org", Name = "院区", Role = "org", ControlType = "select", OptionsConfig = "{\"source\":\"orgTree\"}" },
+            new BiParamDef { Code = "dept", Name = "科室", Role = "dept", ControlType = "select", OptionsConfig = "{\"source\":\"orgTree\",\"parentParam\":\"org\"}" },
+            new BiParamDef { Code = "ward", Name = "病区", Role = "custom", ControlType = "select", OptionsConfig = "{\"source\":\"static\",\"options\":[{\"value\":\"一病区\"}]}" });
+
+        // 单独发布的大屏：筛选器引用了 org/dept（dept 的条目编号与编码不同）
+        var screen = new Panel
+        {
+            Name = "门诊大屏",
+            ConfigJson = "{\"version\":2,\"filterRoles\":[{\"id\":\"org\",\"param\":\"org\"},{\"id\":\"fr_dept\",\"param\":\"dept\"}]}"
+        };
+        // 只有本地建的旧式机构筛选器的面板
+        var legacy = new Panel
+        {
+            Name = "旧面板",
+            ConfigJson = "{\"version\":2,\"filterRoles\":[{\"id\":\"fr_org\",\"label\":\"机构\",\"role\":\"org\",\"type\":\"select\"}]}"
+        };
+        // 被报表引用的面板：报表自己没筛选器，参数是它在用
+        var referenced = new Panel
+        {
+            Name = "被引用的面板",
+            ConfigJson = "{\"version\":2,\"filterRoles\":[{\"id\":\"ward\",\"param\":\"ward\"}]}"
+        };
+        var page = new BiReportPage { Title = "第 1 页" };
+        var report = new BiReport { Name = "月报", Pages = { page } };
+        db.Panels.AddRange(screen, legacy, referenced);
+        db.Reports.Add(report);
+        await db.SaveChangesAsync();
+        db.ReportItems.Add(new BiReportItem { PageId = page.Id, ItemType = "panel", PanelId = referenced.Id });
+        db.Publishes.AddRange(
+            new BiPublish { Title = "门诊大屏", ObjectType = "panel", ObjectId = screen.Id, AccessScope = "public", AccessToken = "tok_screen", IsEnabled = true, PublishedBy = 1 },
+            new BiPublish { Title = "旧面板", ObjectType = "panel", ObjectId = legacy.Id, AccessScope = "public", AccessToken = "tok_legacy", IsEnabled = true, PublishedBy = 1 },
+            new BiPublish { Title = "月报", ObjectType = "report", ObjectId = report.Id, AccessScope = "public", AccessToken = "tok_report", IsEnabled = true, PublishedBy = 1 });
+        await db.SaveChangesAsync();
+
+        var ctrl = new PortalController(db, new StubGateway(), new StubDataPerm(), new ChartParamResolver(db),
+            new ParamOptionsResolver(db, new StubGateway(), new StubDataPerm(), new MemoryCache(new MemoryCacheOptions())))
+        {
+            ControllerContext = new ControllerContext { HttpContext = HttpContextWith(null) }
+        };
+        async Task<JsonElement> Options(string token, string code, string? query = null)
+        {
+            var http = HttpContextWith(null);
+            http.Request.QueryString = new QueryString(query ?? $"?token={token}&code={code}");
+            ctrl.ControllerContext = new ControllerContext { HttpContext = http };
+            return ToResultJson(await ctrl.GetPortalParamOptions(token, code, headerPassword: null));
+        }
+
+        // 没配门户筛选组：内容自己引用的参数可以取；院区只列顶级节点
+        var org = await Options("tok_screen", "org");
+        Assert.Equal(0, Prop(org, "code").GetInt32());
+        Assert.Equal(2, Prop(org, "data").GetArrayLength());
+
+        var dept = await Options("tok_screen", "dept");
+        Assert.Equal(0, Prop(dept, "code").GetInt32());
+        var labels = Prop(dept, "data").EnumerateArray().Select(x => Prop(x, "label").GetString()).ToList();
+        Assert.Equal(3, labels.Count);
+        Assert.Contains("医共体医院A·呼吸内科", labels);                   // 重名的带上级名称
+        Assert.Contains("医共体医院B·呼吸内科", labels);
+        Assert.Contains("内科", labels);                                  // 不重名的不加
+
+        // 级联：选了院区 A → 只列 A 的科室
+        var cascaded = await Options("tok_screen", "dept", $"?token=tok_screen&code=dept&f.org={orgA.Id}");
+        Assert.Equal(2, Prop(cascaded, "data").GetArrayLength());
+        Assert.DoesNotContain(Prop(cascaded, "data").EnumerateArray(), x => Prop(x, "label").GetString()!.Contains("医共体医院B"));
+
+        // 内容没用到、也不在门户筛选组里的参数：不给取
+        var denied = await Options("tok_screen", "ward");
+        Assert.Equal(-1, Prop(denied, "code").GetInt32());
+        Assert.Contains("没有用到", Prop(denied, "message").GetString());
+
+        // 旧式机构筛选器：借用预置参数 org 的值域；没建的科室不给
+        Assert.Equal(0, Prop(await Options("tok_legacy", "org"), "code").GetInt32());
+        Assert.Equal(-1, Prop(await Options("tok_legacy", "dept"), "code").GetInt32());
+
+        // 报表：自己没筛选器，引用的面板用到的参数也能取；面板没用到的不给
+        Assert.Equal(0, Prop(await Options("tok_report", "ward"), "code").GetInt32());
+        Assert.Equal(-1, Prop(await Options("tok_report", "dept"), "code").GetInt32());
+    }
+
     // ---------- 备份带参数定义 ----------
 
     [Fact]

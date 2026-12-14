@@ -7,6 +7,7 @@
  */
 import type { ChartParam, FilterCondition } from '@/api/chart'
 import type { FilterRole } from '@/api/panel'
+import { optionLabelOf } from './filterControls'
 
 /** 语义角色（与后端 ChartParamInput 一致） */
 const STANDARD_ROLES = ['time', 'org', 'dept', 'doctor', 'patient']
@@ -242,7 +243,8 @@ export function describeActiveParams(roles: FilterRole[], values: Record<string,
   for (const fr of roles || []) {
     const val = values[fr.id]
     if (!hasValue(val, fr)) continue
-    const text = Array.isArray(val) ? val.join(' ~ ') : String(val)
+    // 下拉类取值显示选项的名称而不是节点编号（院区：医共体医院A，而不是院区：47）
+    const text = Array.isArray(val) ? val.map(v => optionLabelOf(fr.id, v)).join(' ~ ') : optionLabelOf(fr.id, val)
     result.push({ id: fr.id, label: fr.label, text })
   }
   return result

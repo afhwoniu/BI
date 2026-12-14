@@ -153,6 +153,30 @@ public static class ParamFilterRef
         }
     }
 
+    /// <summary>
+    /// 这份面板/报表配置是否用到某个参数：筛选器引用了它（条目的 param 等于参数编码），
+    /// 或旧式机构/科室筛选器的语义角色就是它（匿名页面上这类筛选器借用同名预置参数的值域）。
+    /// 匿名取值的门用：不在门户筛选组里的参数，只要这个发布内容确实在用，也可以取。
+    /// </summary>
+    public static bool ReferencesParam(string? configJson, string code)
+    {
+        if (string.IsNullOrWhiteSpace(configJson) || string.IsNullOrWhiteSpace(code)) return false;
+        try
+        {
+            if (JsonNode.Parse(configJson) is not JsonObject root || root["filterRoles"] is not JsonArray roles) return false;
+            static bool Is(JsonNode? node, string code)
+                => node?.GetValue<string>() is { Length: > 0 } v && string.Equals(v, code, StringComparison.OrdinalIgnoreCase);
+            var roleAllowsLegacy = code is "org" or "dept";
+            return roles.Any(node => node is JsonObject role
+                && (Is(role[ParamKey], code) || (roleAllowsLegacy && Is(role["role"], code))));
+        }
+        catch
+        {
+            // 配置不是合法 JSON：按没用到处理
+            return false;
+        }
+    }
+
     /// <summary>某参数编码被面板/报表的筛选器引用的次数（删除参数前检查用；jsonb 列不能 LIKE，取回内存判断）</summary>
     public static async Task<int> CountReferencesAsync(Bi.Infrastructure.Data.BiDbContext db, string code, CancellationToken ct = default)
     {

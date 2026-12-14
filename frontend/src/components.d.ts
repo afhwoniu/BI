@@ -77,6 +77,8 @@ declare module 'vue' {
     ElUpload: typeof import('element-plus/es')['ElUpload']
     MobileLinkDialog: typeof import('./components/panel/MobileLinkDialog.vue')['default']
     PanelCard: typeof import('./components/panel/PanelCard.vue')['default']
+    PanelMobileHeader: typeof import('./components/panel/PanelMobileHeader.vue')['default']
+    PanelScreenHeader: typeof import('./components/panel/PanelScreenHeader.vue')['default']
     PanelViewer: typeof import('./components/panel/PanelViewer.vue')['default']
     ParamFilterBar: typeof import('./components/params/ParamFilterBar.vue')['default']
     PermissionFieldSelects: typeof import('./components/permission/PermissionFieldSelects.vue')['default']
